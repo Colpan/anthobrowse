@@ -1,10 +1,12 @@
 use crate::engine::AnthoEngine;
 use crate::proxy::UpstreamProxy;
 use crate::session::{
-    DynamicLoadOptions, ImageFormat, ScreenshotOptions, ScrollTarget, SessionOptions,
-    SessionTelemetry,
+    CapturedNetworkResponse, CrawlStep, DynamicLoadOptions, ImageFormat, ScreenshotOptions,
+    ScrollTarget, SessionOptions, SessionTelemetry, StepOutput,
 };
-use crate::visibility::{ElementVisibility, VisibleExtractOptions, VisiblePageExtraction};
+use crate::visibility::{
+    ElementVisibility, HtmlExtractOptions, VisibleExtractOptions, VisiblePageExtraction,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -15,7 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DaemonScreenshotSpec {
     #[serde(default = "default_png")]
     pub format: String,
@@ -25,6 +27,8 @@ pub struct DaemonScreenshotSpec {
     pub strip_overlays: bool,
     #[serde(default = "default_true")]
     pub hydrate_blocked_images: bool,
+    #[serde(default)]
+    pub full_page: bool,
     #[serde(default)]
     pub scroll_to: Option<ScrollTarget>,
     #[serde(default)]
@@ -44,6 +48,7 @@ impl DaemonScreenshotSpec {
             format,
             strip_overlays: self.strip_overlays,
             hydrate_blocked_images: self.hydrate_blocked_images,
+            full_page: self.full_page,
             scroll_to: self.scroll_to.clone(),
             selector_clip: self.selector_clip.clone(),
         }
@@ -61,24 +66,50 @@ fn default_true() -> bool {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DaemonScreenshotSlice {
+    pub step_index: usize,
+    pub byte_offset: usize,
+    pub byte_len: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DaemonCrawlRequest {
+    #[serde(default)]
     pub url: String,
     #[serde(default)]
     pub selectors: Vec<String>,
     #[serde(default)]
     pub ready_js: Option<String>,
     #[serde(default)]
+    pub ready_selector: Option<String>,
+    #[serde(default)]
     pub extract_js: Option<String>,
     #[serde(default)]
     pub extract_visible: Option<VisibleExtractOptions>,
+    #[serde(default)]
+    pub extract_html: Option<HtmlExtractOptions>,
     #[serde(default)]
     pub force_dynamic: Option<DynamicLoadOptions>,
     #[serde(default)]
     pub accelerate_timers: bool,
     #[serde(default)]
+    pub block_fonts: bool,
+    #[serde(default)]
+    pub block_trackers: bool,
+    #[serde(default)]
+    pub navigation_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub ready_timeout_ms: Option<u64>,
+    #[serde(default)]
     pub proxy: Option<String>,
     #[serde(default)]
     pub proxy_bypass_list: Option<String>,
+    #[serde(default)]
+    pub extra_blocked_urls: Vec<String>,
+    #[serde(default)]
+    pub capture_url_patterns: Vec<String>,
+    #[serde(default)]
+    pub steps: Vec<CrawlStep>,
     #[serde(default)]
     pub screenshot: Option<DaemonScreenshotSpec>,
 }
@@ -88,11 +119,21 @@ pub struct DaemonCrawlMeta {
     pub ok: bool,
     pub error: Option<String>,
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_html: Option<String>,
     pub extracted: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible_page: Option<VisiblePageExtraction>,
     #[serde(default)]
     pub visibility: Vec<ElementVisibility>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captured_responses: Vec<CapturedNetworkResponse>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_results: Vec<StepOutput>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_screenshots: Vec<DaemonScreenshotSlice>,
     pub telemetry: Option<SessionTelemetry>,
 }
 
@@ -102,9 +143,14 @@ impl DaemonCrawlMeta {
             ok: false,
             error: Some(msg.into()),
             title: None,
+            html: None,
+            visible_html: None,
             extracted: None,
             visible_page: None,
             visibility: Vec::new(),
+            captured_responses: Vec::new(),
+            step_results: Vec::new(),
+            step_screenshots: Vec::new(),
             telemetry: None,
         }
     }
@@ -209,21 +255,123 @@ async fn execute_crawl_request(
 ) -> (DaemonCrawlMeta, Vec<u8>) {
     let run = async {
         let proxy = req.proxy.as_deref().map(UpstreamProxy::parse).transpose()?;
+        let has_captures = !req.capture_url_patterns.is_empty();
+        let accelerate_timers = req.accelerate_timers
+            || req.force_dynamic.is_some()
+            || req
+                .steps
+                .iter()
+                .any(|s| matches!(s, CrawlStep::ForceDynamic { .. }));
+        let defaults = SessionOptions::default();
         let sess = engine
             .new_session(SessionOptions {
                 proxy,
                 stealth: None,
                 block_media_during_crawl: true,
-                accelerate_timers: req.accelerate_timers || req.force_dynamic.is_some(),
+                block_fonts: req.block_fonts,
+                block_trackers: req.block_trackers,
+                accelerate_timers,
                 proxy_bypass_list: req.proxy_bypass_list.unwrap_or_default(),
+                navigation_timeout_ms: req
+                    .navigation_timeout_ms
+                    .unwrap_or(defaults.navigation_timeout_ms),
+                ready_timeout_ms: req.ready_timeout_ms.unwrap_or(defaults.ready_timeout_ms),
+                extra_blocked_urls: req.extra_blocked_urls,
+                capture_url_patterns: req.capture_url_patterns,
             })
             .await?;
 
-        sess.goto(&req.url, req.ready_js.as_deref()).await?;
+        let (
+            html,
+            visible_html,
+            extracted,
+            visible_page,
+            visibility,
+            step_results,
+            step_screenshots,
+            img_bytes,
+        ) = if req.steps.is_empty() {
+            sess.goto_ready(
+                &req.url,
+                req.ready_js.as_deref(),
+                req.ready_selector.as_deref(),
+            )
+            .await?;
 
-        if let Some(ref dl_opts) = req.force_dynamic {
-            sess.force_dynamic_load(dl_opts).await?;
-        }
+            if let Some(ref dl_opts) = req.force_dynamic {
+                sess.force_dynamic_load(dl_opts).await?;
+            }
+
+            let html_res = match req.extract_html {
+                Some(ref opts) if opts.include_html || opts.include_visible_html => {
+                    Some(sess.extract_html(opts.clone()).await?)
+                }
+                _ => None,
+            };
+
+            let extracted = match req.extract_js {
+                Some(ref expr) => Some(sess.evaluate(expr).await?),
+                None => None,
+            };
+
+            let visible_page = match req.extract_visible {
+                Some(ref opts) => Some(sess.extract_visible(opts.clone()).await?),
+                None => None,
+            };
+
+            let visibility = if req.selectors.is_empty() {
+                Vec::new()
+            } else {
+                let refs: Vec<&str> = req.selectors.iter().map(String::as_str).collect();
+                sess.query_visibility(&refs).await?
+            };
+
+            let img_bytes = match req.screenshot {
+                Some(ref spec) => sess.capture_screenshot(spec.to_options()).await?,
+                None => Vec::new(),
+            };
+
+            (
+                html_res.as_ref().and_then(|r| r.html.clone()),
+                html_res.and_then(|r| r.visible_html),
+                extracted,
+                visible_page,
+                visibility,
+                Vec::new(),
+                Vec::new(),
+                img_bytes,
+            )
+        } else {
+            let (steps_out, raw_shots) = sess.run_steps(&req.steps).await?;
+            let mut slices = Vec::with_capacity(raw_shots.len());
+            let total_bytes: usize = raw_shots.iter().map(Vec::len).sum();
+            let mut packed = Vec::with_capacity(total_bytes);
+
+            for step in &steps_out {
+                if let Some(shot_idx) = step.screenshot_index {
+                    if let Some(bytes) = raw_shots.get(shot_idx) {
+                        let offset = packed.len();
+                        packed.extend_from_slice(bytes);
+                        slices.push(DaemonScreenshotSlice {
+                            step_index: step.step_index,
+                            byte_offset: offset,
+                            byte_len: bytes.len(),
+                        });
+                    }
+                }
+            }
+
+            (
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                steps_out,
+                slices,
+                packed,
+            )
+        };
 
         let title = sess
             .evaluate("document.title")
@@ -231,26 +379,10 @@ async fn execute_crawl_request(
             .ok()
             .and_then(|v| v.as_str().map(str::to_string));
 
-        let extracted = match req.extract_js {
-            Some(ref expr) => Some(sess.evaluate(expr).await?),
-            None => None,
-        };
-
-        let visible_page = match req.extract_visible {
-            Some(ref opts) => Some(sess.extract_visible(opts.clone()).await?),
-            None => None,
-        };
-
-        let visibility = if req.selectors.is_empty() {
-            Vec::new()
+        let captured_responses = if has_captures {
+            sess.take_captured_responses().await?
         } else {
-            let refs: Vec<&str> = req.selectors.iter().map(String::as_str).collect();
-            sess.query_visibility(&refs).await?
-        };
-
-        let img_bytes = match req.screenshot {
-            Some(ref spec) => sess.capture_screenshot(spec.to_options()).await?,
-            None => Vec::new(),
+            Vec::new()
         };
 
         let telemetry = sess.telemetry();
@@ -261,9 +393,14 @@ async fn execute_crawl_request(
                 ok: true,
                 error: None,
                 title,
+                html,
+                visible_html,
                 extracted,
                 visible_page,
                 visibility,
+                captured_responses,
+                step_results,
+                step_screenshots,
                 telemetry: Some(telemetry),
             },
             img_bytes,

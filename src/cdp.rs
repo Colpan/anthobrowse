@@ -10,36 +10,83 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
 
+#[derive(Clone, Debug)]
+pub struct CapturedResponseMeta {
+    pub request_id: String,
+    pub url: String,
+    pub status: u16,
+    pub mime_type: String,
+}
+
 struct TrackerState {
     in_flight: HashSet<String>,
     last_activity: Instant,
+    capture_patterns: Vec<String>,
+    pending_captures: HashMap<String, CapturedResponseMeta>,
+    finished_captures: Vec<CapturedResponseMeta>,
 }
 
 pub struct SessionNetworkTracker {
     state: Mutex<TrackerState>,
 }
 
-impl Default for SessionNetworkTracker {
-    fn default() -> Self {
+impl SessionNetworkTracker {
+    pub fn new(capture_patterns: Vec<String>) -> Self {
         Self {
             state: Mutex::new(TrackerState {
                 in_flight: HashSet::new(),
                 last_activity: Instant::now(),
+                capture_patterns,
+                pending_captures: HashMap::new(),
+                finished_captures: Vec::new(),
             }),
         }
     }
-}
 
-impl SessionNetworkTracker {
     fn update(&self, req_id: &str, started: bool) {
         if let Ok(mut guard) = self.state.lock() {
             if started {
                 guard.in_flight.insert(req_id.to_string());
             } else {
                 guard.in_flight.remove(req_id);
+                if let Some(meta) = guard.pending_captures.remove(req_id) {
+                    if guard.finished_captures.len() < 100 {
+                        guard.finished_captures.push(meta);
+                    }
+                }
             }
             guard.last_activity = Instant::now();
         }
+    }
+
+    fn on_response_received(&self, req_id: &str, url: &str, status: u16, mime_type: &str) {
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.capture_patterns.is_empty() || guard.finished_captures.len() >= 100 {
+                return;
+            }
+            let matched = guard
+                .capture_patterns
+                .iter()
+                .any(|p| wildcard_match(p, url));
+            if matched {
+                guard.pending_captures.insert(
+                    req_id.to_string(),
+                    CapturedResponseMeta {
+                        request_id: req_id.to_string(),
+                        url: url.to_string(),
+                        status,
+                        mime_type: mime_type.to_string(),
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn drain_finished_captures(&self) -> Vec<CapturedResponseMeta> {
+        self.state
+            .lock()
+            .map(|mut g| std::mem::take(&mut g.finished_captures))
+            .unwrap_or_default()
     }
 
     pub async fn wait_quiescent(
@@ -163,8 +210,12 @@ impl CdpConnection {
         }))
     }
 
-    pub fn register_network_tracker(&self, session_id: &str) -> Arc<SessionNetworkTracker> {
-        let tracker = Arc::new(SessionNetworkTracker::default());
+    pub fn register_network_tracker(
+        &self,
+        session_id: &str,
+        capture_patterns: Vec<String>,
+    ) -> Arc<SessionNetworkTracker> {
+        let tracker = Arc::new(SessionNetworkTracker::new(capture_patterns));
         if let Ok(mut map) = self.net_trackers.lock() {
             map.insert(session_id.to_string(), tracker.clone());
         }
@@ -263,9 +314,81 @@ fn dispatch_network_event(
             }
             tracker.update(req_id, true);
         }
+        "Network.responseReceived" => {
+            let rtype = val
+                .pointer("/params/type")
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            let mime = val
+                .pointer("/params/response/mimeType")
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            let url = val
+                .pointer("/params/response/url")
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            let status = val
+                .pointer("/params/response/status")
+                .and_then(|n| n.as_u64())
+                .unwrap_or(0) as u16;
+            if matches!(rtype, "XHR" | "Fetch") || mime.contains("json") {
+                tracker.on_response_received(req_id, url, status, mime);
+            }
+        }
         "Network.loadingFinished" | "Network.loadingFailed" | "Network.requestServedFromCache" => {
             tracker.update(req_id, false);
         }
         _ => {}
+    }
+}
+
+/// Case-insensitive `*` wildcard matcher; falls back to substring matching if pattern has no `*`.
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.to_ascii_lowercase();
+    let t = text.to_ascii_lowercase();
+    if !p.contains('*') {
+        return t.contains(&p);
+    }
+    let parts: Vec<&str> = p.split('*').collect();
+    let mut pos = 0usize;
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if i == 0 && !p.starts_with('*') {
+            if !t[pos..].starts_with(part) {
+                return false;
+            }
+            pos += part.len();
+        } else if i == parts.len() - 1 && !p.ends_with('*') {
+            return t[pos..].ends_with(part);
+        } else if let Some(found) = t[pos..].find(part) {
+            pos += found + part.len();
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wildcard_match;
+
+    #[test]
+    fn wildcard_matches_api_urls() {
+        assert!(wildcard_match(
+            "/api/pricing",
+            "https://site.com/api/pricing?v=2"
+        ));
+        assert!(wildcard_match("*graphql*", "https://site.com/v1/GraphQL"));
+        assert!(wildcard_match(
+            "https://site.com/*.json",
+            "https://site.com/data.json"
+        ));
+        assert!(!wildcard_match(
+            "https://site.com/*.json",
+            "https://site.com/data.html"
+        ));
     }
 }

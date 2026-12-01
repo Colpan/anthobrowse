@@ -2,9 +2,9 @@ mod batch;
 mod demo_server;
 
 use anthobrowse::{
-    serve_tcp, AnthoEngine, DaemonClient, DaemonCrawlRequest, DaemonScreenshotSpec,
-    DynamicLoadOptions, EngineConfig, ImageFormat, ScreenshotOptions, ScrollTarget, SessionOptions,
-    UpstreamProxy, VisibleExtractOptions,
+    serve_tcp, AnthoEngine, BrowserMode, CrawlStep, DaemonClient, DaemonCrawlRequest,
+    DaemonScreenshotSpec, DynamicLoadOptions, EngineConfig, HtmlExtractOptions, ImageFormat,
+    ScreenshotOptions, ScrollTarget, SessionOptions, UpstreamProxy, VisibleExtractOptions,
 };
 use anyhow::{bail, Context, Result};
 use batch::{run_batch, BatchConfig};
@@ -32,8 +32,8 @@ async fn main() -> Result<()> {
             println!("Usage:");
             println!("  anthobrowse verify");
             println!("  anthobrowse batch [urls.txt] [--workers 2] [--concurrency 16] [--recycle-every 40] [--screenshots 4]");
-            println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--workers 2] [--recycle-every 500]");
-            println!("  anthobrowse crawl <url> [--selector <css>]... [--visible-only] [--force-dynamic] [--scroll-to <css>] [--screenshot <out.png>] [--strip-overlays] [--clip <css>] [--proxy <url>]");
+            println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--workers 2] [--recycle-every 500] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--force-dynamic] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
             Ok(())
         }
     }
@@ -90,6 +90,9 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
     let mut unix_sock: Option<String> = None;
     let mut workers = 2usize;
     let mut recycle_every = 500u64;
+    let mut headed = false;
+    let mut display: Option<String> = None;
+    let mut chrome_bin: Option<std::path::PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -110,15 +113,30 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
                 recycle_every = args[i + 1].parse().unwrap_or(500);
                 i += 1;
             }
+            "--headed" => headed = true,
+            "--display" if i + 1 < args.len() => {
+                display = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--chrome-bin" if i + 1 < args.len() => {
+                chrome_bin = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
             _ => {}
         }
         i += 1;
     }
 
+    let browser_mode = if headed {
+        BrowserMode::HeadedChrome { display }
+    } else {
+        BrowserMode::HeadlessShell0Fps
+    };
     let engine = AnthoEngine::launch(EngineConfig {
-        binary_path: None,
+        binary_path: chrome_bin,
         worker_processes: workers,
         max_crawls_per_worker: recycle_every,
+        browser_mode,
     })
     .await?;
 
@@ -144,13 +162,27 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
 async fn run_crawl_cli(args: &[String]) -> Result<()> {
     let mut url: Option<String> = None;
     let mut selectors: Vec<String> = Vec::new();
+    let mut ready_selector: Option<String> = None;
+    let mut extra_blocked_urls: Vec<String> = Vec::new();
+    let mut capture_url_patterns: Vec<String> = Vec::new();
     let mut scroll_selector: Option<String> = None;
     let mut screenshot_path: Option<String> = None;
     let mut strip_overlays = false;
+    let mut full_page = false;
     let mut clip_selector: Option<String> = None;
     let mut proxy_raw: Option<String> = None;
     let mut visible_only = false;
+    let mut include_html = false;
+    let mut include_visible_html = false;
+    let mut compact_html = false;
     let mut force_dynamic = false;
+    let mut block_fonts = false;
+    let mut block_trackers = false;
+    let mut nav_timeout_ms: Option<u64> = None;
+    let mut ready_timeout_ms: Option<u64> = None;
+    let mut headed = false;
+    let mut display: Option<String> = None;
+    let mut chrome_bin: Option<std::path::PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -159,8 +191,34 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
                 selectors.push(args[i + 1].clone());
                 i += 1;
             }
+            "--ready-selector" if i + 1 < args.len() => {
+                ready_selector = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--block-url" if i + 1 < args.len() => {
+                extra_blocked_urls.push(args[i + 1].clone());
+                i += 1;
+            }
+            "--capture-url" if i + 1 < args.len() => {
+                capture_url_patterns.push(args[i + 1].clone());
+                i += 1;
+            }
+            "--html" => include_html = true,
+            "--visible-html" => include_visible_html = true,
+            "--compact-html" => compact_html = true,
             "--visible-only" => visible_only = true,
             "--force-dynamic" => force_dynamic = true,
+            "--block-fonts" => block_fonts = true,
+            "--block-trackers" => block_trackers = true,
+            "--full-page" => full_page = true,
+            "--nav-timeout-ms" if i + 1 < args.len() => {
+                nav_timeout_ms = args[i + 1].parse().ok();
+                i += 1;
+            }
+            "--ready-timeout-ms" if i + 1 < args.len() => {
+                ready_timeout_ms = args[i + 1].parse().ok();
+                i += 1;
+            }
             "--scroll-to" if i + 1 < args.len() => {
                 scroll_selector = Some(args[i + 1].clone());
                 i += 1;
@@ -178,6 +236,15 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
                 proxy_raw = Some(args[i + 1].clone());
                 i += 1;
             }
+            "--headed" => headed = true,
+            "--display" if i + 1 < args.len() => {
+                display = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--chrome-bin" if i + 1 < args.len() => {
+                chrome_bin = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
             arg if !arg.starts_with('-') && url.is_none() => url = Some(arg.to_string()),
             _ => {}
         }
@@ -185,18 +252,37 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     }
 
     let target_url = url.context("Missing <url> for `anthobrowse crawl <url>`")?;
-    let engine = AnthoEngine::launch(EngineConfig::default()).await?;
+    let engine = AnthoEngine::launch(EngineConfig {
+        binary_path: chrome_bin,
+        browser_mode: if headed {
+            BrowserMode::HeadedChrome { display }
+        } else {
+            BrowserMode::HeadlessShell0Fps
+        },
+        ..Default::default()
+    })
+    .await?;
 
     let proxy = proxy_raw.as_deref().map(UpstreamProxy::parse).transpose()?;
+    let has_captures = !capture_url_patterns.is_empty();
+    let defaults = SessionOptions::default();
     let session = engine
         .new_session(SessionOptions {
             proxy,
             accelerate_timers: force_dynamic,
-            ..Default::default()
+            block_fonts,
+            block_trackers,
+            navigation_timeout_ms: nav_timeout_ms.unwrap_or(defaults.navigation_timeout_ms),
+            ready_timeout_ms: ready_timeout_ms.unwrap_or(defaults.ready_timeout_ms),
+            extra_blocked_urls,
+            capture_url_patterns,
+            ..defaults
         })
         .await?;
 
-    session.goto(&target_url, None).await?;
+    session
+        .goto_ready(&target_url, None, ready_selector.as_deref())
+        .await?;
     if force_dynamic {
         session
             .force_dynamic_load(&DynamicLoadOptions::default())
@@ -210,11 +296,12 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
         .unwrap_or("")
         .to_string();
 
-    let sel_refs: Vec<&str> = if selectors.is_empty() && !visible_only {
-        vec!["body"]
-    } else {
-        selectors.iter().map(String::as_str).collect()
-    };
+    let sel_refs: Vec<&str> =
+        if selectors.is_empty() && !visible_only && !include_html && !include_visible_html {
+            vec!["body"]
+        } else {
+            selectors.iter().map(String::as_str).collect()
+        };
     let visibility = if sel_refs.is_empty() {
         Vec::new()
     } else {
@@ -229,6 +316,20 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     } else {
         None
     };
+    let html_res = if include_html || include_visible_html {
+        Some(
+            session
+                .extract_html(HtmlExtractOptions {
+                    include_html,
+                    include_visible_html,
+                    compact_attributes: compact_html,
+                    ..Default::default()
+                })
+                .await?,
+        )
+    } else {
+        None
+    };
 
     let saved_screenshot = match screenshot_path {
         Some(path) => {
@@ -237,6 +338,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
                     format: ImageFormat::from_path(&path),
                     strip_overlays,
                     hydrate_blocked_images: true,
+                    full_page,
                     scroll_to: scroll_selector.map(ScrollTarget::Selector),
                     selector_clip: clip_selector,
                 })
@@ -247,6 +349,12 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
         None => None,
     };
 
+    let captured_responses = if has_captures {
+        session.take_captured_responses().await?
+    } else {
+        Vec::new()
+    };
+
     let telemetry = session.telemetry();
     session.close().await?;
 
@@ -254,8 +362,11 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
         "url": target_url,
         "title": title,
         "telemetry": telemetry,
+        "html": html_res.as_ref().and_then(|r| r.html.as_ref()),
+        "visible_html": html_res.as_ref().and_then(|r| r.visible_html.as_ref()),
         "visibility": visibility,
         "visible_page": visible_page,
+        "captured_responses": captured_responses,
         "screenshot": saved_screenshot,
     });
     println!("{}", serde_json::to_string_pretty(&output)?);
@@ -273,12 +384,13 @@ async fn run_verify_suite() -> Result<()> {
         binary_path: None,
         worker_processes: 1,
         max_crawls_per_worker: 4,
+        ..Default::default()
     })
     .await?;
 
     let initial_pids = engine.worker_pids().await;
     println!(
-        "[1/4] Launched `chrome-headless-shell` ({}) — Initial PID: {:?}",
+        "[1/5] Launched `chrome-headless-shell` ({}) — Initial PID: {:?}",
         engine.chrome_version().await,
         initial_pids
     );
@@ -287,6 +399,7 @@ async fn run_verify_suite() -> Result<()> {
     verify_force_dynamic(&engine, &base_url).await?;
     let (proxy_url, proxy_hits) = verify_dual_proxy_and_cookies(&engine, &base_url).await?;
     verify_daemon_and_recycle(&engine, &base_url, &proxy_url, &proxy_hits, &initial_pids).await?;
+    verify_shadow_iframe_capture_and_steps(&engine, &base_url).await?;
 
     println!("\nALL CHECKS PASSED!");
     Ok(())
@@ -297,7 +410,7 @@ async fn verify_visible_extract_and_spot_shot(
     server: &VerifyServer,
     base_url: &str,
 ) -> Result<()> {
-    println!("\n[2/4] Verifying 0-FPS Visible-Only Extraction + Below-the-Fold Spot Screenshot...");
+    println!("\n[2/5] Verifying 0-FPS Visible-Only Extraction + Below-the-Fold Spot Screenshot...");
     let suite_url = format!("{base_url}/suite");
     let sess = engine.new_session(SessionOptions::default()).await?;
     sess.goto(&suite_url, Some("window.__HYDRATED__ === true"))
@@ -356,9 +469,23 @@ async fn verify_visible_extract_and_spot_shot(
             hydrate_blocked_images: true,
             scroll_to: None,
             selector_clip: Some("#deep-spot-card".to_string()),
+            ..Default::default()
         })
         .await?;
     let (dw, dh) = verify_png_signature(&deep_crop)?;
+    let full_page_png = sess
+        .capture_screenshot(ScreenshotOptions {
+            format: ImageFormat::Png,
+            strip_overlays: true,
+            hydrate_blocked_images: false,
+            full_page: true,
+            ..Default::default()
+        })
+        .await?;
+    let (fw, fh) = verify_png_signature(&full_page_png)?;
+    if fw < 1920 || fh <= 1500 {
+        bail!("Expected full_page PNG taller than 1500px, got {fw}x{fh}");
+    }
     let deep_after = sess.evaluate("!!window.__DEEP_INTERSECTED__").await?;
     let top_imgs = server.top_image_hits.load(Ordering::Relaxed);
     let deep_imgs = server.deep_image_hits.load(Ordering::Relaxed);
@@ -373,13 +500,14 @@ async fn verify_visible_extract_and_spot_shot(
         vis.stats.occluded_elements_skipped
     );
     println!(
-        "      Spot Crop ({dw}x{dh}, {} bytes) | painted_frames={} | img_hits(deep={deep_imgs}, offscreen_top={top_imgs})",
+        "      Spot Crop ({dw}x{dh}, {} bytes) | Full-Page ({fw}x{fh}, {} bytes) | painted_frames={} | img_hits(deep={deep_imgs}, offscreen_top={top_imgs})",
         deep_crop.len(),
+        full_page_png.len(),
         tel.painted_frames
     );
-    if deep_after != Value::Bool(true) || deep_imgs != 1 || top_imgs != 0 || tel.painted_frames != 1
+    if deep_after != Value::Bool(true) || deep_imgs != 1 || top_imgs != 0 || tel.painted_frames != 2
     {
-        bail!("Spot capture or viewport-scoped image hydration failed");
+        bail!("Spot/full-page capture or viewport-scoped image hydration failed");
     }
     Ok(())
 }
@@ -426,7 +554,7 @@ async fn verify_dual_proxy_and_cookies(
     engine: &Arc<AnthoEngine>,
     base_url: &str,
 ) -> Result<(String, Arc<std::sync::atomic::AtomicU64>)> {
-    println!("\n[3/4] Verifying Simultaneous HTTP + SOCKS5 Proxies & Cookie/Storage Isolation...");
+    println!("\n[3/5] Verifying Simultaneous HTTP + SOCKS5 Proxies & Cookie/Storage Isolation...");
     let (addr_a, hits_a) = start_mock_authenticated_proxy("user1:pass1").await?;
     let (addr_b, hits_b) = start_mock_socks5_proxy("user2", "pass2").await?;
     let proxy_a = format!("http://user1:pass1@127.0.0.1:{}", addr_a.port());
@@ -492,7 +620,7 @@ async fn verify_daemon_and_recycle(
     proxy_hits: &Arc<std::sync::atomic::AtomicU64>,
     initial_pids: &[u32],
 ) -> Result<()> {
-    println!("\n[4/4] Verifying Multiplexed Binary Daemon + Zero-Downtime Auto-Recycle...");
+    println!("\n[4/5] Verifying Multiplexed Binary Daemon + Zero-Downtime Auto-Recycle...");
     let daemon_addr = serve_tcp("127.0.0.1:0", engine.clone()).await?;
     let client = DaemonClient::connect_tcp(daemon_addr).await?;
     let suite_url = format!("{base_url}/suite");
@@ -509,10 +637,7 @@ async fn verify_daemon_and_recycle(
                 url: u,
                 selectors: vec!["#target-visible-hero".to_string()],
                 ready_js: Some("window.__HYDRATED__ === true".to_string()),
-                extract_js: None,
                 extract_visible: (idx == 1).then(VisibleExtractOptions::default),
-                force_dynamic: None,
-                accelerate_timers: false,
                 proxy: (idx == 0).then_some(p_url),
                 proxy_bypass_list: (idx == 0).then(|| "<-loopback>".to_string()),
                 screenshot: want_shot.then(|| DaemonScreenshotSpec {
@@ -520,9 +645,10 @@ async fn verify_daemon_and_recycle(
                     quality: 82,
                     strip_overlays: true,
                     hydrate_blocked_images: false,
-                    scroll_to: None,
                     selector_clip: Some("#hero-card".to_string()),
+                    ..Default::default()
                 }),
+                ..Default::default()
             };
             let res = cli.crawl(&req).await?;
             if !res.meta.ok {
@@ -565,5 +691,201 @@ async fn verify_daemon_and_recycle(
     if recycles == 0 || initial_pids == final_pids {
         bail!("Expected worker process to auto-recycle and rotate PID");
     }
+    Ok(())
+}
+
+async fn verify_shadow_iframe_capture_and_steps(
+    engine: &Arc<AnthoEngine>,
+    base_url: &str,
+) -> Result<()> {
+    println!(
+        "\n[5/5] Verifying Shadow DOM / Same-Origin Iframe, Ready Selector, URL Blocking, XHR JSON Capture, and Multi-Step Pipeline..."
+    );
+    let daemon_addr = serve_tcp("127.0.0.1:0", engine.clone()).await?;
+    let client = DaemonClient::connect_tcp(daemon_addr).await?;
+    let page_url = format!("{base_url}/multi-step-shadow");
+
+    let req = DaemonCrawlRequest {
+        extra_blocked_urls: vec!["*/blocked-tracker.js*".to_string()],
+        capture_url_patterns: vec!["*/api/search*".to_string()],
+        steps: vec![
+            CrawlStep::Goto {
+                url: page_url,
+                ready_js: None,
+                ready_selector: Some("#ready-target".to_string()),
+            },
+            CrawlStep::QueryVisibility {
+                selectors: vec![
+                    "#shadow-title".to_string(),
+                    "#iframe-badge".to_string(),
+                    "#ready-target".to_string(),
+                ],
+            },
+            CrawlStep::Fill {
+                selector: "#query-input".to_string(),
+                value: "lens-50mm".to_string(),
+            },
+            CrawlStep::Select {
+                selector: "#tier-select".to_string(),
+                value: "pro".to_string(),
+            },
+            CrawlStep::Click {
+                selector: "#submit-search".to_string(),
+            },
+            CrawlStep::WaitForSelector {
+                selector: "#result-banner".to_string(),
+                timeout_ms: 4000,
+            },
+            CrawlStep::Evaluate {
+                expression: "({ tracker: Boolean(window.__TRACKER_LOADED__), gtm: Boolean(window.__GTM_POPUP_READY__) })".to_string(),
+            },
+            CrawlStep::ExtractVisible {
+                options: VisibleExtractOptions::default(),
+            },
+            CrawlStep::ExtractHtml {
+                options: HtmlExtractOptions {
+                    include_html: true,
+                    include_visible_html: true,
+                    compact_attributes: false,
+                    ..Default::default()
+                },
+            },
+            CrawlStep::CaptureScreenshot {
+                format: "png".to_string(),
+                quality: 82,
+                strip_overlays: false,
+                hydrate_blocked_images: false,
+                full_page: false,
+                scroll_to: None,
+                selector_clip: Some("#shadow-card".to_string()),
+            },
+        ],
+        ..Default::default()
+    };
+
+    let res = client.crawl(&req).await?;
+    if !res.meta.ok {
+        bail!("Multi-step pipeline error: {:?}", res.meta.error);
+    }
+
+    let vis_step = res
+        .meta
+        .step_results
+        .get(1)
+        .context("Missing QueryVisibility step")?;
+    for v in &vis_step.visibility {
+        if v.state != anthobrowse::VisibilityState::Visible {
+            bail!(
+                "Expected pierced element {} to be Visible, got {:?}",
+                v.selector,
+                v.state
+            );
+        }
+    }
+
+    let script_flags = res
+        .meta
+        .step_results
+        .get(6)
+        .and_then(|s| s.extracted.as_ref())
+        .context("Missing script flags step")?;
+    if script_flags.get("tracker").and_then(Value::as_bool) != Some(false) {
+        bail!("Expected extra_blocked_urls to block /blocked-tracker.js: {script_flags}");
+    }
+    if script_flags.get("gtm").and_then(Value::as_bool) != Some(true) {
+        bail!("Expected GTM script to NOT be blocked by default: {script_flags}");
+    }
+
+    let visible_text = res
+        .meta
+        .step_results
+        .get(7)
+        .and_then(|s| s.visible_page.as_ref())
+        .map(|p| {
+            p.main_blocks
+                .iter()
+                .map(|b| b.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    for needle in [
+        "Shadow Component Visible Title",
+        "Slotted Offer Badge",
+        "Embedded Iframe Widget: Synced",
+        "Hydrated Ready Target",
+        "Result: lens-50mm [pro] $499",
+    ] {
+        if !visible_text.contains(needle) {
+            bail!("Expected visible extraction to contain `{needle}`, got:\n{visible_text}");
+        }
+    }
+
+    let html_res = res
+        .meta
+        .step_results
+        .get(8)
+        .and_then(|s| s.html_result.as_ref())
+        .context("Missing ExtractHtml step result")?;
+    let all_html = html_res.html.as_deref().unwrap_or("");
+    let vis_html = html_res.visible_html.as_deref().unwrap_or("");
+    for needle in [
+        "Hidden CMS SEO Junk",
+        "<template shadowrootmode=\"open\">",
+        "Shadow Component Visible Title",
+        "data-anthobrowse-frame=\"same-origin\"",
+        "Embedded Iframe Widget: Synced",
+    ] {
+        if !all_html.contains(needle) {
+            bail!("Expected full HTML to contain `{needle}`");
+        }
+    }
+    for needle in [
+        "<template shadowrootmode=\"open\">",
+        "Shadow Component Visible Title",
+        "Slotted Offer Badge",
+        "data-anthobrowse-frame=\"same-origin\"",
+        "Embedded Iframe Widget: Synced",
+        "Result: lens-50mm [pro] $499",
+    ] {
+        if !vis_html.contains(needle) {
+            bail!("Expected visible HTML to contain `{needle}`");
+        }
+    }
+    if vis_html.contains("Hidden CMS SEO Junk") {
+        bail!("Expected visible HTML to prune display:none #hidden-seo");
+    }
+
+    let api_capture = res
+        .meta
+        .captured_responses
+        .iter()
+        .find(|c| c.url.contains("/api/search"))
+        .context("Expected /api/search response in captured_responses")?;
+    if api_capture
+        .json
+        .as_ref()
+        .and_then(|j| j.get("tier"))
+        .and_then(Value::as_str)
+        != Some("pro")
+    {
+        bail!("Unexpected captured JSON payload: {:?}", api_capture.json);
+    }
+
+    let slice = res
+        .meta
+        .step_screenshots
+        .first()
+        .context("Expected CaptureScreenshot slice in step_screenshots")?;
+    let png = &res.screenshot_bytes[slice.byte_offset..slice.byte_offset + slice.byte_len];
+    verify_png_signature(png)?;
+
+    println!(
+        "      Shadow + Slot + Iframe pierced | GTM kept by default=true, custom tracker blocked=true | html={}B, visible_html={}B | XHR captured={} | step PNG={} bytes",
+        all_html.len(),
+        vis_html.len(),
+        api_capture.url,
+        png.len()
+    );
     Ok(())
 }

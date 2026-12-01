@@ -347,6 +347,68 @@ async fn serve_conn(
             )
             .await?;
         }
+        "/multi-step-shadow" => {
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                None,
+                MULTI_STEP_SHADOW_HTML.as_bytes(),
+            )
+            .await?;
+        }
+        "/shadow-iframe" => {
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                None,
+                SHADOW_IFRAME_HTML.as_bytes(),
+            )
+            .await?;
+        }
+        "/api/search" => {
+            let query = raw_path
+                .split("q=")
+                .nth(1)
+                .and_then(|s| s.split('&').next())
+                .unwrap_or("");
+            let tier = raw_path
+                .split("tier=")
+                .nth(1)
+                .and_then(|s| s.split('&').next())
+                .unwrap_or("standard");
+            let body =
+                format!(r#"{{"query":"{query}","tier":"{tier}","price":499,"inStock":true}}"#);
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                None,
+                body.as_bytes(),
+            )
+            .await?;
+        }
+        "/blocked-tracker.js" => {
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                None,
+                b"window.__TRACKER_LOADED__ = true;",
+            )
+            .await?;
+        }
+        "/googletagmanager.com/gtm.js" => {
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                None,
+                b"window.__GTM_POPUP_READY__ = true;",
+            )
+            .await?;
+        }
         _ => {
             write_resp(
                 &mut stream,
@@ -603,6 +665,61 @@ const DYNAMIC_SUITE_HTML: &str = r#"<!DOCTYPE html>
       }
     });
     io.observe(sec);
+  </script>
+</body>
+</html>"#;
+
+const SHADOW_IFRAME_HTML: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /></head>
+<body style="margin:0;padding:8px;font-family:sans-serif;background:#eef6ff">
+  <div id="iframe-badge">Embedded Iframe Widget: Synced</div>
+</body>
+</html>"#;
+
+const MULTI_STEP_SHADOW_HTML: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Multi-Step Shadow Suite</title>
+  <script defer src="/blocked-tracker.js"></script>
+  <script defer src="/googletagmanager.com/gtm.js"></script>
+</head>
+<body style="font-family:sans-serif;margin:20px">
+  <div id="hidden-seo" style="display:none">Hidden CMS SEO Junk</div>
+  <div id="host-wrap">
+    <div id="shadow-host"><span id="slotted-badge">Slotted Offer Badge</span></div>
+  </div>
+  <iframe id="inner-frame" src="/shadow-iframe" style="width:320px;height:60px;border:1px solid #ccc;display:block;margin:12px 0"></iframe>
+
+  <form id="search-form" onsubmit="return false;">
+    <input id="query-input" type="text" placeholder="Search SKU" />
+    <select id="tier-select">
+      <option value="standard">Standard</option>
+      <option value="pro">Pro</option>
+    </select>
+    <button id="submit-search" type="button">Search Catalog</button>
+  </form>
+  <div id="async-mount"></div>
+  <div id="search-result"></div>
+
+  <script>
+    const host = document.getElementById('shadow-host');
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = '<div id="shadow-card" style="padding:12px;border:1px solid #333"><h2 id="shadow-title">Shadow Component Visible Title</h2><slot></slot></div>';
+
+    setTimeout(() => {
+      document.getElementById('async-mount').innerHTML = '<div id="ready-target">Hydrated Ready Target</div>';
+    }, 100);
+
+    document.getElementById('submit-search').addEventListener('click', async () => {
+      const q = document.getElementById('query-input').value;
+      const tier = document.getElementById('tier-select').value;
+      const resp = await fetch('/api/search?q=' + encodeURIComponent(q) + '&tier=' + encodeURIComponent(tier));
+      const data = await resp.json();
+      document.getElementById('search-result').innerHTML =
+        '<div id="result-banner">Result: ' + data.query + ' [' + data.tier + '] $' + data.price + '</div>';
+    });
   </script>
 </body>
 </html>"#;

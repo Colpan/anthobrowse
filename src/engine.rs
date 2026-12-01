@@ -1,6 +1,7 @@
 use crate::cdp::CdpConnection;
 use crate::session::{CrawlSession, SessionOptions};
 use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::env;
 use std::net::TcpListener;
@@ -11,15 +12,31 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Notify, RwLock};
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum BrowserMode {
+    /// Uses `chrome-headless-shell` with `--enable-begin-frame-control` (0 FPS idle, lowest RAM/CPU).
+    #[default]
+    HeadlessShell0Fps,
+    /// Uses full Chrome/Chromium without `--headless` (e.g. under Xvfb `DISPLAY=:99`) to avoid
+    /// headless-shell tells when benchmarking block rates.
+    HeadedChrome {
+        #[serde(default)]
+        display: Option<String>,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
-    /// Explicit path to `chrome-headless-shell`. Auto-detected if `None`.
+    /// Explicit path to browser binary (`chrome-headless-shell` or `chrome`). Auto-detected if `None`.
     pub binary_path: Option<PathBuf>,
-    /// Number of independent `chrome-headless-shell` OS worker processes in the pool.
+    /// Number of independent browser OS worker processes in the pool.
     pub worker_processes: usize,
     /// Automatically drains and respawns each worker after this many crawls (`0` = disabled).
     /// Prevents V8 heap, font cache, and Blink arena fragmentation over multi-day runs.
     pub max_crawls_per_worker: u64,
+    /// Browser launch mode (`HeadlessShell0Fps` default vs `HeadedChrome` for Xvfb).
+    pub browser_mode: BrowserMode,
 }
 
 impl Default for EngineConfig {
@@ -28,6 +45,7 @@ impl Default for EngineConfig {
             binary_path: None,
             worker_processes: 1,
             max_crawls_per_worker: 500,
+            browser_mode: BrowserMode::HeadlessShell0Fps,
         }
     }
 }
@@ -37,6 +55,7 @@ pub struct ShellWorker {
     pub cdp_port: u16,
     pub cdp: Arc<CdpConnection>,
     pub chrome_version: String,
+    pub is_begin_frame_controlled: bool,
     /// Serializes `<1ms` `HeadlessExperimental.beginFrame` ticks per worker so concurrent tabs
     /// never race overlapping BeginFrame RPCs inside Viz's display compositor.
     pub frame_lock: tokio::sync::Mutex<()>,
@@ -66,6 +85,7 @@ impl Drop for ShellWorker {
 /// `--enable-begin-frame-control` (0 FPS idle compositor) and zero-downtime auto-recycling.
 pub struct AnthoEngine {
     bin_path: PathBuf,
+    browser_mode: BrowserMode,
     max_crawls_per_worker: u64,
     workers: RwLock<Vec<Arc<ShellWorker>>>,
     rr_index: AtomicUsize,
@@ -77,18 +97,22 @@ impl AnthoEngine {
     pub async fn launch(cfg: EngineConfig) -> Result<Arc<Self>> {
         let bin_path = match cfg.binary_path {
             Some(p) => p,
-            None => locate_headless_shell_binary()?,
+            None => match cfg.browser_mode {
+                BrowserMode::HeadlessShell0Fps => locate_headless_shell_binary()?,
+                BrowserMode::HeadedChrome { .. } => locate_full_chrome_binary()?,
+            },
         };
 
         let count = cfg.worker_processes.max(1);
         let mut workers = Vec::with_capacity(count);
         for idx in 0..count {
-            let w = spawn_worker(&bin_path, idx as u64).await?;
+            let w = spawn_worker(&bin_path, idx as u64, &cfg.browser_mode).await?;
             workers.push(Arc::new(w));
         }
 
         Ok(Arc::new(Self {
             bin_path,
+            browser_mode: cfg.browser_mode,
             max_crawls_per_worker: cfg.max_crawls_per_worker,
             workers: RwLock::new(workers),
             rr_index: AtomicUsize::new(0),
@@ -160,7 +184,7 @@ impl AnthoEngine {
     ) -> Result<()> {
         let seq = self.next_worker_seq.fetch_add(1, Ordering::Relaxed);
         // Spawn the replacement worker BEFORE swapping the slot so callers experience 0ms downtime!
-        let replacement = Arc::new(spawn_worker(&self.bin_path, seq).await?);
+        let replacement = Arc::new(spawn_worker(&self.bin_path, seq, &self.browser_mode).await?);
 
         {
             let mut write_guard = self.workers.write().await;
@@ -238,7 +262,34 @@ pub fn locate_headless_shell_binary() -> Result<PathBuf> {
     )
 }
 
-async fn spawn_worker(bin: &Path, worker_seq: u64) -> Result<ShellWorker> {
+pub fn locate_full_chrome_binary() -> Result<PathBuf> {
+    if let Ok(p) = env::var("CHROME_BIN") {
+        let pb = PathBuf::from(p);
+        if pb.exists() {
+            return Ok(pb);
+        }
+    }
+
+    let candidates = [
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ];
+    for c in candidates {
+        let p = PathBuf::from(c);
+        if p.exists() {
+            return Ok(p);
+        }
+    }
+
+    bail!("Could not find full Chrome/Chromium binary. Set CHROME_BIN or pass EngineConfig::binary_path.")
+}
+
+async fn spawn_worker(bin: &Path, worker_seq: u64, mode: &BrowserMode) -> Result<ShellWorker> {
     let port = pick_free_port()?;
     let profile_dir = env::temp_dir().join(format!(
         "anthobrowse-profile-{}-{}-{}",
@@ -248,20 +299,34 @@ async fn spawn_worker(bin: &Path, worker_seq: u64) -> Result<ShellWorker> {
     ));
     std::fs::create_dir_all(&profile_dir)?;
 
+    let is_begin_frame_controlled = matches!(mode, BrowserMode::HeadlessShell0Fps);
     let mut cmd = Command::new(bin);
+    if is_begin_frame_controlled {
+        cmd.args([
+            "--headless",
+            "--enable-begin-frame-control",
+            "--run-all-compositor-stages-before-draw",
+            "--disable-new-content-rendering-timeout",
+            "--disable-threaded-animation",
+            "--disable-threaded-scrolling",
+            "--disable-checker-imaging",
+            "--disable-image-animation-resync",
+            "--disable-gpu",
+        ]);
+    } else {
+        cmd.arg("--window-size=1920,1080");
+        if let BrowserMode::HeadedChrome {
+            display: Some(ref disp),
+        } = mode
+        {
+            cmd.env("DISPLAY", disp);
+        }
+    }
+
     cmd.args([
-        "--headless",
         &format!("--remote-debugging-port={port}"),
         "--remote-allow-origins=*",
         &format!("--user-data-dir={}", profile_dir.display()),
-        // --- Core 0-FPS On-Demand Compositor Flags ---
-        "--enable-begin-frame-control",
-        "--run-all-compositor-stages-before-draw",
-        "--disable-new-content-rendering-timeout",
-        "--disable-threaded-animation",
-        "--disable-threaded-scrolling",
-        "--disable-checker-imaging",
-        "--disable-image-animation-resync",
         // --- Prevent Cross-Origin Iframe Renderer Process Explosion & Cap V8 Heap ---
         "--disable-site-isolation-trials",
         "--disable-features=IsolateOrigins,site-per-process,Translate,BackForwardCache,OptimizationHints,MediaRouter",
@@ -269,7 +334,6 @@ async fn spawn_worker(bin: &Path, worker_seq: u64) -> Result<ShellWorker> {
         // --- Prevent WebRTC UDP IP Leaks Around Per-Session Proxies ---
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
         // --- Memory & CPU Stripping Flags ---
-        "--disable-gpu",
         "--disable-extensions",
         "--disable-background-networking",
         "--disable-background-timer-throttling",
@@ -340,6 +404,7 @@ async fn spawn_worker(bin: &Path, worker_seq: u64) -> Result<ShellWorker> {
         cdp_port: port,
         cdp,
         chrome_version,
+        is_begin_frame_controlled,
         frame_lock: tokio::sync::Mutex::new(()),
         assigned_crawls: AtomicU64::new(0),
         active_sessions: AtomicUsize::new(0),

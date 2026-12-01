@@ -10,15 +10,22 @@ Anthobrowse eliminates Chromium's continuous 60 Hz pixel-rendering loop during n
 
 ## Key Features
 
-* **0-FPS Paintless Crawling (`--enable-begin-frame-control`):**
-  * Disables autonomous VSync painting. JS hydration, `requestAnimationFrame`, `IntersectionObserver`, and CSS layout execute via `HeadlessExperimental.beginFrame({ noDisplayUpdates: true })` with zero pixel rasterization.
-* **On-Demand Single-Frame Screenshots (`capture_screenshot`):**
-  * Blocks images, fonts, and media streams at the C++ network layer (`Network.setBlockedURLs`) while crawling.
-  * When a screenshot is requested, optionally scrolls off-screen elements into view (`scroll_to`), strips covering modals/cookie banners in `<1ms` (`strip_overlays`), hydrates **only `<img>` elements intersecting the active viewport**, paints **1 single frame** (`noDisplayUpdates: false`), crops to an optional CSS selector (`selector_clip`), and immediately returns to **0 FPS**.
-* **CSS Visibility & Virtual Overlay Piercing (`query_visibility`):**
+* **0-FPS Paintless Crawling (`--enable-begin-frame-control`) + Optional Headed Xvfb Mode (`--headed`):**
+  * Default `HeadlessShell0Fps` disables autonomous VSync painting so JS hydration, `requestAnimationFrame`, `IntersectionObserver`, and CSS layout execute via `HeadlessExperimental.beginFrame({ noDisplayUpdates: true })` with zero pixel rasterization.
+  * Pass `--headed [--display :99] [--chrome-bin /path/to/chrome]` (`BrowserMode::HeadedChrome`) to drive full Chrome under Xvfb with the exact same proxy bridge, visibility/HTML walker, and daemon pool.
+* **On-Demand Viewport & Full-Page Screenshots (`capture_screenshot`):**
+  * Blocks image/video streams at the C++ network layer (`Network.setBlockedURLs`) while crawling—leaving webfonts (`block_fonts: false`) and tag managers like GTM (`block_trackers: false`) unblocked by default so layout metrics and GTM-injected popups stay intact.
+  * When a screenshot is requested, supports both single-viewport captures and full-document `full_page: true` captures (`scroll_to`, `strip_overlays`, `selector_clip`, and on-demand `<img>` hydration across light DOM, Shadow DOM, and same-origin iframes), immediately returning to **0 FPS**.
+* **CSS Visibility, Shadow DOM / Same-Origin Iframe Piercing & Virtual Overlay Piercing (`query_visibility`):**
+  * Descends into open `shadowRoot` trees (`<slot>` + `shadowRoot.elementFromPoint`) and same-origin `<iframe>` documents automatically with unified viewport coordinates.
   * Classifies selectors as `visible`, `visible_if_overlay_closed` (detects content underneath modals/banners without clicking close), `occluded` (covered by local opaque elements), `hidden` (`display: none`, `visibility: hidden`, `opacity: 0`, `0x0`, off-screen, overflow-clipped), or `missing`.
-* **Visible-Only DOM & Overlay Text Extractor (`extract_visible` / `--visible-only`):**
-  * Single-pass, subtree-pruned walker returning **only visibly rendered main-page text blocks** (`main_blocks`) plus **separated modal/banner overlay text** (`overlays`), automatically discarding hidden CMS markup and occluded traps while keeping under-overlay content (`under_overlay: true`).
+* **Dual HTML & Visible-Only Extractors (`extract_html` / `extract_visible`):**
+  * Return **all HTML** (`--html` / `include_html`), **visible-only structural HTML** (`--visible-html` / `include_visible_html`), or both alongside separated `main_blocks` and `overlays` (`--visible-only`).
+  * Expands open Shadow DOM (`<template shadowrootmode="open">`) and accessible same-origin `<iframe>` trees inline while keeping configurable navigation/readiness timeouts (`navigation_timeout_ms` = `45_000`, `ready_timeout_ms` = `15_000` defaults) for slow residential proxies.
+* **Ready Selectors, Custom URL Blocking & XHR JSON Interception (`ready_selector`, `extra_blocked_urls`, `capture_url_patterns`):**
+  * Wait for a hydrated selector (`--ready-selector`), block unwanted trackers/scripts at the network layer (`--block-url`), and capture raw XHR/`fetch()` JSON API payloads directly off the CDP wire (`--capture-url` / `take_captured_responses`) with zero overhead when unused.
+* **Multi-Step Stateful Pipelines (`CrawlSession::run_steps` / `steps`):**
+  * Chain `Goto`, `Click`, `Fill`, `Select`, `WaitForSelector`, `Sleep`, `ScrollTo`, `ForceDynamic`, `ExtractVisible`, `QueryVisibility`, `Evaluate`, and `CaptureScreenshot` inside a single warm session—keeping form state, React/Vue controlled inputs, cookies, and API captures intact across steps, with zero-Base64 sliced PNG/JPEG output in daemon responses (`step_screenshots`).
 * **Force Dynamic Content (`force_dynamic_load` / `--force-dynamic`):**
   * Clamps delayed `setTimeout` triggers (`100ms..=10s` -> `<=35ms`), snaps CSS transitions/animations to `0.001s`, runs a paintless viewport scroll sweep, and waits briefly for newly triggered XHR/Fetch requests to settle—all at **0 FPS**.
 * **Per-Session Proxy Tunnel & Full Context Isolation (`proxy.rs`):**
@@ -55,16 +62,17 @@ cargo run --release -- verify
 
 ### 3. CLI Usage
 ```bash
-# Extract only visible text blocks + separated overlays, forcing scroll/timer content at 0 FPS
-cargo run --release -- crawl "https://example.com" --visible-only --force-dynamic
+# Extract full HTML, visible-only HTML, and visible text blocks through a slow proxy at 0 FPS
+cargo run --release -- crawl "https://example.com" \
+  --ready-selector "#app-hydrated" \
+  --nav-timeout-ms 45000 --ready-timeout-ms 15000 \
+  --html --visible-html --visible-only --force-dynamic \
+  --capture-url "*/api/*"
 
-# Crawl at 0 FPS, check visibility, scroll to a spot, strip modals, and paint 1 cropped screenshot
+# Crawl at 0 FPS, check visibility, strip modals, and capture a full-page or cropped screenshot
 cargo run --release -- crawl "https://example.com" \
   --selector "h1" \
-  --scroll-to "#pricing" \
-  --clip "#pricing" \
-  --screenshot pricing.png \
-  --strip-overlays \
+  --screenshot full.png --full-page --strip-overlays \
   --proxy "socks5://user:pass@proxy.example.com:1080"
 
 # Run a batch from a URL file
@@ -92,14 +100,34 @@ async def main():
 
     res = await client.crawl(
         url="https://example.com",
+        ready_selector="#app-ready",
+        navigation_timeout_ms=45000,
+        ready_timeout_ms=15000,
+        capture_url_patterns=["*/api/pricing*"],
+        extract_html={"include_html": True, "include_visible_html": True},
         extract_visible={"include_under_overlay": True, "max_blocks": 500},
         force_dynamic={"scroll_sweep": True, "snap_css_transitions": True},
         proxy="http://user:pass@proxy.example.com:8080",
-        screenshot={"format": "jpeg", "quality": 82, "strip_overlays": True},
+        screenshot={"format": "png", "full_page": True, "strip_overlays": True},
     )
+    print(len(res.meta.get("html") or ""), len(res.meta.get("visible_html") or ""))
     print(res.meta["visible_page"]["stats"])
-    with open("out.jpg", "wb") as f:
-        f.write(res.screenshot_bytes)  # Raw JPEG bytes (zero Base64 decoding)
+    print("Captured API payloads:", len(res.meta.get("captured_responses", [])))
+    with open("out.png", "wb") as f:
+        f.write(res.screenshot_bytes)  # Raw PNG bytes (zero Base64 decoding)
+
+    # Or execute a multi-step stateful pipeline in one warm session:
+    flow = await client.crawl(
+        capture_url_patterns=["*/api/search*"],
+        steps=[
+            {"action": "goto", "url": "https://example.com/search", "ready_selector": "#q"},
+            {"action": "fill", "selector": "#q", "value": "anthotype"},
+            {"action": "click", "selector": "button[type=submit]"},
+            {"action": "wait_for_selector", "selector": "#results", "timeout_ms": 5000},
+            {"action": "extract_visible", "options": {}},
+        ],
+    )
+    print(flow.meta["step_results"][-1]["visible_page"]["stats"])
     await client.close()
 
 asyncio.run(main())
