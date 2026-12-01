@@ -10,17 +10,17 @@ pub mod visibility;
 pub use daemon::serve_unix;
 pub use daemon::{
     serve_tcp, DaemonClient, DaemonCrawlMeta, DaemonCrawlRequest, DaemonCrawlResult,
-    DaemonScreenshotSpec,
+    DaemonScreenshotSlice, DaemonScreenshotSpec,
 };
-pub use engine::{AnthoEngine, EngineConfig};
+pub use engine::{AnthoEngine, BrowserMode, EngineConfig};
 pub use proxy::UpstreamProxy;
 pub use session::{
-    CrawlSession, DynamicLoadOptions, ImageFormat, ScreenshotOptions, ScrollTarget, SessionOptions,
-    SessionTelemetry,
+    CapturedNetworkResponse, CrawlSession, CrawlStep, DynamicLoadOptions, ImageFormat,
+    ScreenshotOptions, ScrollTarget, SessionOptions, SessionTelemetry, StepOutput,
 };
 pub use stealth::{PlatformOs, StealthProfile};
 pub use visibility::{
-    BoundingRect, ElementVisibility, VisibilityState, VisibleExtractOptions,
-    VisibleExtractionStats, VisibleLink, VisibleOverlaySection, VisiblePageExtraction,
-    VisibleTextBlock,
+    BoundingRect, ElementVisibility, HtmlExtractOptions, HtmlExtractionResult, VisibilityState,
+    VisibleExtractOptions, VisibleExtractionStats, VisibleLink, VisibleOverlaySection,
+    VisiblePageExtraction, VisibleTextBlock,
 };

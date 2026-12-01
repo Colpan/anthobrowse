@@ -200,6 +200,7 @@ pub async fn run_batch(cfg: BatchConfig) -> Result<()> {
         binary_path: None,
         worker_processes: cfg.workers,
         max_crawls_per_worker: cfg.recycle_every,
+        ..Default::default()
     })
     .await?;
 
@@ -259,10 +260,7 @@ pub async fn run_batch(cfg: BatchConfig) -> Result<()> {
                 let sess = eng
                     .new_session(SessionOptions {
                         proxy,
-                        stealth: None,
-                        block_media_during_crawl: true,
-                        accelerate_timers: false,
-                        proxy_bypass_list: String::new(),
+                        ..Default::default()
                     })
                     .await?;
 
@@ -346,8 +344,7 @@ pub async fn run_batch(cfg: BatchConfig) -> Result<()> {
                                 format: ImageFormat::Jpeg(80),
                                 strip_overlays: true,
                                 hydrate_blocked_images: true,
-                                scroll_to: None,
-                                selector_clip: None,
+                                ..Default::default()
                             })
                             .await
                         {

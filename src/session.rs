@@ -3,8 +3,9 @@ use crate::engine::ShellWorker;
 use crate::proxy::{LocalProxyBridge, UpstreamProxy};
 use crate::stealth::{apply_stealth_to_session, install_timer_accelerator, StealthProfile};
 use crate::visibility::{
-    build_visibility_query_js, build_visible_extract_js, ElementVisibility, VisibleExtractOptions,
-    VisiblePageExtraction, STRIP_TRANSIENT_OVERLAYS_JS,
+    build_html_extract_js, build_visibility_query_js, build_visible_extract_js, ElementVisibility,
+    HtmlExtractOptions, HtmlExtractionResult, VisibleExtractOptions, VisiblePageExtraction,
+    DEEP_QUERY_HELPERS_JS, STRIP_TRANSIENT_OVERLAYS_JS,
 };
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -12,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const BLOCKED_MEDIA_PATTERNS: &[&str] = &[
-    // Binary images, fonts & media streams
+    // Binary images & media streams (fonts & tag managers are intentionally NOT blocked by default)
     "*.png",
     "*.png?*",
     "*.jpg",
@@ -26,8 +27,8 @@ const BLOCKED_MEDIA_PATTERNS: &[&str] = &[
     "*.webp?*",
     "*.avif",
     "*.gif",
-    "*/favicon.ico",
     "*.bmp",
+    "*/favicon.ico",
     "*.mp4",
     "*.mp4?*",
     "*.webm",
@@ -36,11 +37,15 @@ const BLOCKED_MEDIA_PATTERNS: &[&str] = &[
     "*.mp3",
     "*.wav",
     "*.ogg",
-    "*.woff",
-    "*.woff2",
-    "*.ttf",
-    "*.otf",
-    // Heavy third-party video embeds, 3D tours & ad/telemetry bloat
+    "*player.vimeo.com*",
+    "*youtube.com/embed*",
+    "*wistia.com*",
+    "*my.matterport.com*",
+];
+
+const BLOCKED_FONT_PATTERNS: &[&str] = &["*.woff", "*.woff2", "*.ttf", "*.otf", "*.eot"];
+
+const BLOCKED_TRACKER_PATTERNS: &[&str] = &[
     "*googletagmanager.com*",
     "*google-analytics.com*",
     "*doubleclick.net*",
@@ -48,24 +53,29 @@ const BLOCKED_MEDIA_PATTERNS: &[&str] = &[
     "*analytics.tiktok.com*",
     "*clarity.ms*",
     "*hotjar.com*",
-    "*player.vimeo.com*",
-    "*youtube.com/embed*",
-    "*wistia.com*",
-    "*my.matterport.com*",
 ];
 
 #[derive(Clone, Debug)]
 pub struct SessionOptions {
-    /// Optional per-session isolated proxy (`http://[user:pass@]host:port` or `socks5://...`).
     pub proxy: Option<UpstreamProxy>,
-    /// Custom stealth profile (defaults to version-matched Chrome desktop profile).
     pub stealth: Option<StealthProfile>,
-    /// Blocks heavy images, fonts, and media during paintless crawl; hydrated only inside the target viewport on screenshot.
+    /// Block images and audio/video media during crawl (default `true`; hydrated on demand for screenshots).
     pub block_media_during_crawl: bool,
-    /// Clamps delayed `setTimeout` triggers (`100ms..=10s` -> `<=35ms`) so timed promo banners/lazy hydrations mount immediately.
+    /// Block webfonts (`*.woff*`, `*.ttf`, `*.otf`). Default `false` so layout metrics stay intact.
+    pub block_fonts: bool,
+    /// Block common analytics/tag-manager scripts (`googletagmanager.com`, etc.). Default `false` so
+    /// tag-manager-injected popups/widgets are preserved unless explicitly blocked.
+    pub block_trackers: bool,
     pub accelerate_timers: bool,
-    /// Proxy bypass list passed to Chromium (`""` routes internet traffic; `"<-loopback>"` also routes localhost).
     pub proxy_bypass_list: String,
+    /// Navigation CDP timeout in milliseconds (default `45_000` for slow residential proxies).
+    pub navigation_timeout_ms: u64,
+    /// DOM/selector readiness loop timeout in milliseconds (default `15_000`).
+    pub ready_timeout_ms: u64,
+    /// Additional URL patterns to block via `Network.setBlockedURLs`.
+    pub extra_blocked_urls: Vec<String>,
+    /// URL substring or `*` wildcard patterns for XHR/Fetch JSON capture via `take_captured_responses`.
+    pub capture_url_patterns: Vec<String>,
 }
 
 impl Default for SessionOptions {
@@ -74,8 +84,136 @@ impl Default for SessionOptions {
             proxy: None,
             stealth: None,
             block_media_during_crawl: true,
+            block_fonts: false,
+            block_trackers: false,
             accelerate_timers: false,
             proxy_bypass_list: String::new(),
+            navigation_timeout_ms: 45_000,
+            ready_timeout_ms: 15_000,
+            extra_blocked_urls: Vec::new(),
+            capture_url_patterns: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CapturedNetworkResponse {
+    pub url: String,
+    pub status: u16,
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_text: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum CrawlStep {
+    Goto {
+        url: String,
+        #[serde(default)]
+        ready_js: Option<String>,
+        #[serde(default)]
+        ready_selector: Option<String>,
+    },
+    Click {
+        selector: String,
+    },
+    Fill {
+        selector: String,
+        value: String,
+    },
+    Select {
+        selector: String,
+        value: String,
+    },
+    WaitForSelector {
+        selector: String,
+        #[serde(default = "default_wait_ms")]
+        timeout_ms: u64,
+    },
+    Sleep {
+        ms: u64,
+    },
+    ScrollTo {
+        target: ScrollTarget,
+    },
+    ForceDynamic {
+        #[serde(default)]
+        options: DynamicLoadOptions,
+    },
+    ExtractVisible {
+        #[serde(default)]
+        options: VisibleExtractOptions,
+    },
+    ExtractHtml {
+        #[serde(default)]
+        options: HtmlExtractOptions,
+    },
+    QueryVisibility {
+        selectors: Vec<String>,
+    },
+    Evaluate {
+        expression: String,
+    },
+    CaptureScreenshot {
+        #[serde(default = "default_png_str")]
+        format: String,
+        #[serde(default = "default_q82")]
+        quality: u8,
+        #[serde(default)]
+        strip_overlays: bool,
+        #[serde(default = "default_true_step")]
+        hydrate_blocked_images: bool,
+        #[serde(default)]
+        full_page: bool,
+        #[serde(default)]
+        scroll_to: Option<ScrollTarget>,
+        #[serde(default)]
+        selector_clip: Option<String>,
+    },
+}
+
+fn default_wait_ms() -> u64 {
+    5000
+}
+fn default_png_str() -> String {
+    "png".to_string()
+}
+fn default_q82() -> u8 {
+    82
+}
+fn default_true_step() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StepOutput {
+    pub step_index: usize,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extracted: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_page: Option<VisiblePageExtraction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_result: Option<HtmlExtractionResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visibility: Vec<ElementVisibility>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_index: Option<usize>,
+}
+
+impl StepOutput {
+    fn new(step_index: usize, action: &str) -> Self {
+        Self {
+            step_index,
+            action: action.to_string(),
+            extracted: None,
+            visible_page: None,
+            html_result: None,
+            visibility: Vec::new(),
+            screenshot_index: None,
         }
     }
 }
@@ -152,8 +290,10 @@ pub struct ScreenshotOptions {
     pub format: ImageFormat,
     /// Virtually hides transient fixed/sticky cookie walls & modal dialogs before painting the frame.
     pub strip_overlays: bool,
-    /// Unblocks images and loads ONLY `<img>` elements currently intersecting the active viewport before painting, then re-blocks.
+    /// Unblocks images and loads intersecting `<img>` elements (or all `<img>` when `full_page` is true) before painting, then re-blocks.
     pub hydrate_blocked_images: bool,
+    /// Capture full document (`scrollWidth x scrollHeight`, capped at `16384px`) instead of a single `1920x1080` viewport.
+    pub full_page: bool,
     /// Optional spot to scroll into view (paintlessly!) before painting the frame.
     /// Note: If `selector_clip` is set and `scroll_to` is `None`, `capture_screenshot` automatically scrolls `selector_clip` into view if offscreen!
     pub scroll_to: Option<ScrollTarget>,
@@ -167,6 +307,7 @@ impl Default for ScreenshotOptions {
             format: ImageFormat::Png,
             strip_overlays: false,
             hydrate_blocked_images: true,
+            full_page: false,
             scroll_to: None,
             selector_clip: None,
         }
@@ -189,7 +330,12 @@ pub struct CrawlSession {
     target_id: String,
     session_id: String,
     media_blocked: bool,
+    block_fonts: bool,
+    block_trackers: bool,
+    extra_blocked_urls: Vec<String>,
     accelerate_timers: bool,
+    navigation_timeout_ms: u64,
+    ready_timeout_ms: u64,
     net_tracker: Arc<SessionNetworkTracker>,
     _proxy_bridge: Option<LocalProxyBridge>,
     paintless_ticks: AtomicU64,
@@ -226,19 +372,18 @@ impl CrawlSession {
             .ok_or_else(|| anyhow!("Missing browserContextId: {ctx_res}"))?
             .to_string();
 
+        let mut create_params = json!({
+            "url": "about:blank",
+            "browserContextId": browser_context_id,
+            "width": profile.viewport_width,
+            "height": profile.viewport_height,
+        });
+        if worker.is_begin_frame_controlled {
+            create_params["enableBeginFrameControl"] = Value::Bool(true);
+        }
         let target_res = worker
             .cdp
-            .call(
-                "Target.createTarget",
-                json!({
-                    "url": "about:blank",
-                    "browserContextId": browser_context_id,
-                    "width": profile.viewport_width,
-                    "height": profile.viewport_height,
-                    "enableBeginFrameControl": true
-                }),
-                None,
-            )
+            .call("Target.createTarget", create_params, None)
             .await?;
         let target_id = target_res
             .get("targetId")
@@ -260,7 +405,9 @@ impl CrawlSession {
             .ok_or_else(|| anyhow!("Missing sessionId: {attach_res}"))?
             .to_string();
 
-        let net_tracker = worker.cdp.register_network_tracker(&session_id);
+        let net_tracker = worker
+            .cdp
+            .register_network_tracker(&session_id, opts.capture_url_patterns);
 
         worker
             .cdp
@@ -274,22 +421,30 @@ impl CrawlSession {
             .cdp
             .call("Network.enable", json!({}), Some(&session_id))
             .await?;
-        worker
-            .cdp
-            .call("HeadlessExperimental.enable", json!({}), Some(&session_id))
-            .await?;
+        if worker.is_begin_frame_controlled {
+            worker
+                .cdp
+                .call("HeadlessExperimental.enable", json!({}), Some(&session_id))
+                .await?;
+        }
 
         apply_stealth_to_session(&worker.cdp, &session_id, &profile).await?;
         if opts.accelerate_timers {
             install_timer_accelerator(&worker.cdp, &session_id).await?;
         }
 
-        if opts.block_media_during_crawl {
+        let initial_blocked = build_blocked_urls(
+            opts.block_media_during_crawl,
+            opts.block_fonts,
+            opts.block_trackers,
+            &opts.extra_blocked_urls,
+        );
+        if !initial_blocked.is_empty() {
             worker
                 .cdp
                 .call(
                     "Network.setBlockedURLs",
-                    json!({ "urls": BLOCKED_MEDIA_PATTERNS }),
+                    json!({ "urls": initial_blocked }),
                     Some(&session_id),
                 )
                 .await?;
@@ -301,7 +456,12 @@ impl CrawlSession {
             target_id,
             session_id,
             media_blocked: opts.block_media_during_crawl,
+            block_fonts: opts.block_fonts,
+            block_trackers: opts.block_trackers,
+            extra_blocked_urls: opts.extra_blocked_urls,
             accelerate_timers: opts.accelerate_timers,
+            navigation_timeout_ms: opts.navigation_timeout_ms.max(1000),
+            ready_timeout_ms: opts.ready_timeout_ms.max(500),
             net_tracker,
             _proxy_bridge: proxy_bridge,
             paintless_ticks: AtomicU64::new(0),
@@ -320,8 +480,18 @@ impl CrawlSession {
     }
 
     /// Advances JS `requestAnimationFrame` callbacks, IntersectionObservers, ResizeObservers,
-    /// and CSS layout **without committing or painting pixels** (`noDisplayUpdates: true`).
+    /// and CSS layout **without committing or painting pixels** (`noDisplayUpdates: true`) in
+    /// `HeadlessShell0Fps` mode, or yields across rAF ticks under `HeadedChrome`.
     pub async fn tick_paintless(&self, frames: usize) -> Result<()> {
+        if !self.worker.is_begin_frame_controlled {
+            for _ in 0..frames {
+                let _ = self
+                    .evaluate("new Promise(r => requestAnimationFrame(() => r(true)))")
+                    .await;
+                self.paintless_ticks.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(());
+        }
         for _ in 0..frames {
             let _guard = self.worker.frame_lock.lock().await;
             self.worker
@@ -345,7 +515,8 @@ impl CrawlSession {
             ScrollTarget::Selector(sel) => {
                 let js = format!(
                     r#"(() => {{
-                        const el = document.querySelector({sel:?});
+                        {DEEP_QUERY_HELPERS_JS}
+                        const el = deepQuerySelector({sel:?});
                         if (!el) return false;
                         el.scrollIntoView({{ behavior: 'instant', block: 'center', inline: 'nearest' }});
                         return true;
@@ -361,36 +532,48 @@ impl CrawlSession {
                 let _ = self.evaluate(&js).await?;
             }
         }
-        // Two paintless ticks allow scroll events + IntersectionObserver callbacks + rAF mounts to settle
         self.tick_paintless(2).await?;
         Ok(())
     }
 
     pub async fn goto(&self, url: &str, ready_js_expr: Option<&str>) -> Result<()> {
-        // Keep sending lightweight paintless BeginFrame ticks while Page.navigate is in flight
-        // so surface commits / redirects never stall waiting on the paused 0-FPS frame clock!
+        self.goto_ready(url, ready_js_expr, None).await
+    }
+
+    /// Navigates to `url` at 0 FPS (or `HeadedChrome`). Respects configured `navigation_timeout_ms`
+    /// and `ready_timeout_ms`, returning early as soon as `ready_selector`, `ready_js_expr`, or DOM stabilization succeeds.
+    pub async fn goto_ready(
+        &self,
+        url: &str,
+        ready_js_expr: Option<&str>,
+        ready_selector: Option<&str>,
+    ) -> Result<()> {
         let nav_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let nav_done_bg = nav_done.clone();
-        let worker_bg = self.worker.clone();
-        let sid_bg = self.session_id.clone();
-        let ticker = tokio::spawn(async move {
-            while !nav_done_bg.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_millis(120)).await;
-                if nav_done_bg.load(Ordering::Relaxed) {
-                    break;
+        let ticker = if self.worker.is_begin_frame_controlled {
+            let nav_done_bg = nav_done.clone();
+            let worker_bg = self.worker.clone();
+            let sid_bg = self.session_id.clone();
+            Some(tokio::spawn(async move {
+                while !nav_done_bg.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    if nav_done_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let _g = worker_bg.frame_lock.lock().await;
+                    let _ = worker_bg
+                        .cdp
+                        .call_timeout(
+                            "HeadlessExperimental.beginFrame",
+                            json!({ "noDisplayUpdates": true }),
+                            Some(&sid_bg),
+                            Duration::from_secs(2),
+                        )
+                        .await;
                 }
-                let _g = worker_bg.frame_lock.lock().await;
-                let _ = worker_bg
-                    .cdp
-                    .call_timeout(
-                        "HeadlessExperimental.beginFrame",
-                        json!({ "noDisplayUpdates": true }),
-                        Some(&sid_bg),
-                        Duration::from_secs(2),
-                    )
-                    .await;
-            }
-        });
+            }))
+        } else {
+            None
+        };
 
         let nav_res = self
             .worker
@@ -399,21 +582,37 @@ impl CrawlSession {
                 "Page.navigate",
                 json!({ "url": url }),
                 Some(&self.session_id),
-                Duration::from_secs(12),
+                Duration::from_millis(self.navigation_timeout_ms),
             )
             .await;
         nav_done.store(true, Ordering::Relaxed);
-        let _ = ticker.await;
+        if let Some(t) = ticker {
+            let _ = t.await;
+        }
         nav_res?;
 
-        let check_expr = match ready_js_expr {
-            Some(custom) => format!("document.readyState === 'complete' && !!({custom})"),
-            None => "document.readyState === 'complete' && !!document.body && (document.body.children.length > 0)".to_string(),
+        let check_expr = if let Some(sel) = ready_selector {
+            let custom_clause = ready_js_expr
+                .map(|c| format!("&& !!({c})"))
+                .unwrap_or_default();
+            format!(
+                r#"(() => {{
+                    {DEEP_QUERY_HELPERS_JS}
+                    const el = deepQuerySelector({sel:?});
+                    return !!el {custom_clause};
+                }})()"#
+            )
+        } else if let Some(custom) = ready_js_expr {
+            format!("document.readyState === 'complete' && !!({custom})")
+        } else {
+            "document.readyState === 'complete' && !!document.body && (document.body.children.length > 0)".to_string()
         };
 
+        let deadline = Instant::now() + Duration::from_millis(self.ready_timeout_ms);
         let mut prev_dom_count = 0u64;
         let mut stable_checks = 0u32;
-        for step in 0..75 {
+        let mut step = 0usize;
+        while Instant::now() < deadline {
             if step % 3 == 1 {
                 let _ = self.tick_paintless(1).await;
             }
@@ -422,14 +621,16 @@ impl CrawlSession {
                     break;
                 }
             }
-            // Fast DOM-stabilization exit when slow 3rd-party scripts hold `readyState` open
-            // even though the page's visible DOM (>150 nodes) has already finished mounting!
-            if ready_js_expr.is_none() && step >= 10 && step % 4 == 0 {
+            if ready_js_expr.is_none()
+                && ready_selector.is_none()
+                && step >= 12
+                && step.is_multiple_of(5)
+            {
                 if let Ok(cnt_val) = self.evaluate("document.querySelectorAll('*').length").await {
                     let cnt = cnt_val.as_u64().unwrap_or(0);
                     if cnt >= 150 && cnt == prev_dom_count {
                         stable_checks += 1;
-                        if stable_checks >= 2 {
+                        if stable_checks >= 3 {
                             break;
                         }
                     } else {
@@ -438,7 +639,8 @@ impl CrawlSession {
                     prev_dom_count = cnt;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(35)).await;
+            step += 1;
+            tokio::time::sleep(Duration::from_millis(40)).await;
         }
 
         let _ = self.tick_paintless(1).await;
@@ -485,6 +687,16 @@ impl CrawlSession {
         let raw = self.evaluate(&expr).await?;
         let parsed: VisiblePageExtraction =
             serde_json::from_value(raw).context("Failed parsing visible extraction output")?;
+        Ok(parsed)
+    }
+
+    /// Serializes full DOM HTML and/or visible-only structural HTML (including open Shadow DOM
+    /// and accessible same-origin `<iframe>` trees) at 0 FPS.
+    pub async fn extract_html(&self, opts: HtmlExtractOptions) -> Result<HtmlExtractionResult> {
+        let expr = build_html_extract_js(&opts);
+        let raw = self.evaluate(&expr).await?;
+        let parsed: HtmlExtractionResult =
+            serde_json::from_value(raw).context("Failed parsing HTML extraction output")?;
         Ok(parsed)
     }
 
@@ -577,23 +789,29 @@ impl CrawlSession {
         Ok(())
     }
 
-    /// **On-Demand Single-Frame Paint & Spot Screenshot:**
-    /// 1. Scrolls to `scroll_to` (or auto-scrolls `selector_clip` into the viewport if offscreen!) using paintless ticks.
+    /// **On-Demand Single-Frame Paint (Viewport or Full Page):**
+    /// 1. Scrolls to `scroll_to` (or auto-scrolls `selector_clip` into view; resets to top when `full_page` is set).
     /// 2. Optionally strips transient modals/sticky headers (`strip_overlays`).
-    /// 3. Hydrates ONLY `<img>` elements intersecting the current viewport (`hydrate_blocked_images`).
-    /// 4. Paints **one single frame** (`noDisplayUpdates: false`) and crops if `selector_clip` is set.
-    /// 5. Re-locks media blocking and returns immediately to **0 FPS**.
+    /// 3. Hydrates blocked `<img>` elements (only intersecting viewport unless `full_page` is true).
+    /// 4. Paints **one single frame** (`HeadlessExperimental.beginFrame` or `Page.captureScreenshot` in `HeadedChrome`),
+    ///    using temporary full-document device metrics when `full_page` is set under `HeadlessShell0Fps`.
+    /// 5. Restores viewport metrics + blocked URL rules and returns to **0 FPS**.
     pub async fn capture_screenshot(&self, opts: ScreenshotOptions) -> Result<Vec<u8>> {
-        // 1. Scroll-to-spot (explicit `scroll_to`, or auto-scroll offscreen `selector_clip`)
         if let Some(ref target) = opts.scroll_to {
             self.scroll_to_spot(target).await?;
+        } else if opts.full_page {
+            let _ = self
+                .evaluate("window.scrollTo({ left: 0, top: 0, behavior: 'instant' })")
+                .await;
+            let _ = self.tick_paintless(1).await;
         } else if let Some(ref sel) = opts.selector_clip {
             let needs_scroll = self
                 .evaluate(&format!(
                     r#"(() => {{
-                        const el = document.querySelector({sel:?});
+                        {DEEP_QUERY_HELPERS_JS}
+                        const el = deepQuerySelector({sel:?});
                         if (!el) return false;
-                        const r = el.getBoundingClientRect();
+                        const r = getViewportRect(el);
                         const vh = window.innerHeight || 1080;
                         const vw = window.innerWidth || 1920;
                         return (r.top < 0 || r.bottom > vh || r.left < 0 || r.right > vw);
@@ -606,43 +824,57 @@ impl CrawlSession {
             }
         }
 
-        // 2. Strip covering modals / sticky headers if requested (after scrolling so sticky bars are caught too)
         if opts.strip_overlays {
             let _ = self.strip_transient_overlays().await?;
         }
 
-        // 3. Hydrate ONLY `<img>` elements intersecting the active viewport (avoids fetching offscreen page images!)
         if self.media_blocked && opts.hydrate_blocked_images {
+            let unblocked_media = build_blocked_urls(
+                false,
+                self.block_fonts,
+                self.block_trackers,
+                &self.extra_blocked_urls,
+            );
             self.worker
                 .cdp
                 .call(
                     "Network.setBlockedURLs",
-                    json!({ "urls": [] }),
+                    json!({ "urls": unblocked_media }),
                     Some(&self.session_id),
                 )
                 .await?;
 
-            let reload_viewport_imgs_js = r#"Promise.race([
-                Promise.all(Array.from(document.querySelectorAll('img')).map(img => {
-                    const src = img.getAttribute('src');
-                    if (!src) return Promise.resolve();
-                    const r = img.getBoundingClientRect();
-                    const vh = window.innerHeight || 1080;
-                    const vw = window.innerWidth || 1920;
-                    // Skip images outside the current viewport!
-                    if (r.bottom < -64 || r.top > vh + 64 || r.right < -64 || r.left > vw + 64) {
-                        return Promise.resolve();
-                    }
-                    if (img.complete && img.naturalWidth > 0) return Promise.resolve();
-                    return new Promise(res => {
-                        img.onload = () => res();
-                        img.onerror = () => res();
-                        img.src = src;
-                    });
-                })),
-                new Promise(res => setTimeout(res, 1500))
-            ])"#;
-            let _ = self.evaluate(reload_viewport_imgs_js).await;
+            let hydrate_all = opts.full_page;
+            let wait_ms = if hydrate_all { 2200 } else { 1500 };
+            let reload_imgs_js = format!(
+                r#"(() => {{
+                    const HYDRATE_ALL = {hydrate_all};
+                    {DEEP_QUERY_HELPERS_JS}
+                    const imgs = deepQuerySelectorAll('img', document, 0);
+                    return Promise.race([
+                        Promise.all(imgs.map(img => {{
+                            const src = img.getAttribute('src');
+                            if (!src) return Promise.resolve();
+                            if (!HYDRATE_ALL) {{
+                                const r = getViewportRect(img);
+                                const vh = window.innerHeight || 1080;
+                                const vw = window.innerWidth || 1920;
+                                if (r.bottom < -64 || r.top > vh + 64 || r.right < -64 || r.left > vw + 64) {{
+                                    return Promise.resolve();
+                                }}
+                            }}
+                            if (img.complete && img.naturalWidth > 0) return Promise.resolve();
+                            return new Promise(res => {{
+                                img.onload = () => res();
+                                img.onerror = () => res();
+                                img.src = src;
+                            }});
+                        }})),
+                        new Promise(res => setTimeout(res, {wait_ms}))
+                    ]);
+                }})()"#
+            );
+            let _ = self.evaluate(&reload_imgs_js).await;
             let _ = self.tick_paintless(1).await;
         }
 
@@ -650,80 +882,396 @@ impl CrawlSession {
             ImageFormat::Png => ("png", None),
             ImageFormat::Jpeg(q) => ("jpeg", Some(q.clamp(1, 100))),
         };
-
         let effective_fmt = if opts.selector_clip.is_some() {
             "png"
         } else {
             fmt_str
         };
-        let mut screenshot_spec = json!({ "format": effective_fmt });
-        if opts.selector_clip.is_none() {
-            if let Some(q) = quality_val {
-                screenshot_spec["quality"] = json!(q);
+
+        let mut resized_for_full_page = false;
+        let capture_result: Result<Vec<u8>> = async {
+            if self.worker.is_begin_frame_controlled {
+                if opts.full_page {
+                    let dims = self
+                        .evaluate(
+                            r#"(() => ({
+                                w: Math.max(1920, Math.min(16384, Math.ceil(document.documentElement.scrollWidth || 1920))),
+                                h: Math.max(1080, Math.min(16384, Math.ceil(Math.max(
+                                    document.body ? document.body.scrollHeight : 0,
+                                    document.documentElement ? document.documentElement.scrollHeight : 0
+                                ))))
+                            }))()"#,
+                        )
+                        .await?;
+                    let fw = dims.get("w").and_then(|v| v.as_u64()).unwrap_or(1920);
+                    let fh = dims.get("h").and_then(|v| v.as_u64()).unwrap_or(1080);
+                    self.worker
+                        .cdp
+                        .call(
+                            "Emulation.setDeviceMetricsOverride",
+                            json!({
+                                "width": fw,
+                                "height": fh,
+                                "deviceScaleFactor": 1,
+                                "mobile": false
+                            }),
+                            Some(&self.session_id),
+                        )
+                        .await?;
+                    resized_for_full_page = true;
+                    let _ = self.tick_paintless(1).await;
+                }
+
+                let mut screenshot_spec = json!({ "format": effective_fmt });
+                if opts.selector_clip.is_none() {
+                    if let Some(q) = quality_val {
+                        screenshot_spec["quality"] = json!(q);
+                    }
+                }
+                let frame_res = {
+                    let _guard = self.worker.frame_lock.lock().await;
+                    self.worker
+                        .cdp
+                        .call_timeout(
+                            "HeadlessExperimental.beginFrame",
+                            json!({
+                                "noDisplayUpdates": false,
+                                "screenshot": screenshot_spec
+                            }),
+                            Some(&self.session_id),
+                            Duration::from_secs(20),
+                        )
+                        .await?
+                };
+                self.painted_frames.fetch_add(1, Ordering::Relaxed);
+                let b64 = frame_res
+                    .get("screenshotData")
+                    .and_then(|s| s.as_str())
+                    .ok_or_else(|| {
+                        anyhow!("beginFrame returned no screenshotData (raw={frame_res})")
+                    })?;
+                Ok(B64.decode(b64)?)
+            } else {
+                let mut params = json!({
+                    "format": effective_fmt,
+                    "fromSurface": true,
+                    "captureBeyondViewport": opts.full_page
+                });
+                if opts.selector_clip.is_none() {
+                    if let Some(q) = quality_val {
+                        params["quality"] = json!(q);
+                    }
+                }
+                let cap_res = self
+                    .worker
+                    .cdp
+                    .call_timeout(
+                        "Page.captureScreenshot",
+                        params,
+                        Some(&self.session_id),
+                        Duration::from_secs(20),
+                    )
+                    .await?;
+                self.painted_frames.fetch_add(1, Ordering::Relaxed);
+                let b64 = cap_res
+                    .get("data")
+                    .and_then(|s| s.as_str())
+                    .ok_or_else(|| {
+                        anyhow!("Page.captureScreenshot returned no data (raw={cap_res})")
+                    })?;
+                Ok(B64.decode(b64)?)
             }
         }
+        .await;
 
-        // 4. Execute ONE single painted frame (`noDisplayUpdates: false`)
-        let frame_res = {
-            let _guard = self.worker.frame_lock.lock().await;
-            self.worker
-                .cdp
-                .call_timeout(
-                    "HeadlessExperimental.beginFrame",
-                    json!({
-                        "noDisplayUpdates": false,
-                        "screenshot": screenshot_spec
-                    }),
-                    Some(&self.session_id),
-                    Duration::from_secs(15),
-                )
-                .await?
-        };
-        self.painted_frames.fetch_add(1, Ordering::Relaxed);
-
-        let b64 = frame_res
-            .get("screenshotData")
-            .and_then(|s| s.as_str())
-            .ok_or_else(|| anyhow!("beginFrame returned no screenshotData (raw={frame_res})"))?;
-        let full_bytes = B64.decode(b64)?;
-
-        let bytes = if let Some(ref sel) = opts.selector_clip {
-            let rect_val = self
-                .evaluate(&format!(
-                    r#"(() => {{
-                        const el = document.querySelector({sel:?});
-                        if (!el) return null;
-                        const r = el.getBoundingClientRect();
-                        return {{ x: Math.max(0, Math.floor(r.left)), y: Math.max(0, Math.floor(r.top)), w: Math.max(1, Math.ceil(r.width)), h: Math.max(1, Math.ceil(r.height)) }};
-                    }})()"#
-                ))
-                .await?;
-            if rect_val.is_null() {
-                return Err(anyhow!("selector_clip element not found: {sel}"));
+        let final_bytes = match capture_result {
+            Ok(full_bytes) => {
+                if let Some(ref sel) = opts.selector_clip {
+                    let rect_val = self
+                        .evaluate(&format!(
+                            r#"(() => {{
+                                {DEEP_QUERY_HELPERS_JS}
+                                const el = deepQuerySelector({sel:?});
+                                if (!el) return null;
+                                const r = getViewportRect(el);
+                                return {{ x: Math.max(0, Math.floor(r.left)), y: Math.max(0, Math.floor(r.top)), w: Math.max(1, Math.ceil(r.width)), h: Math.max(1, Math.ceil(r.height)) }};
+                            }})()"#
+                        ))
+                        .await?;
+                    if rect_val.is_null() {
+                        Err(anyhow!("selector_clip element not found: {sel}"))
+                    } else {
+                        let cx = rect_val.get("x").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        let cy = rect_val.get("y").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        let cw = rect_val.get("w").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                        let ch = rect_val.get("h").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                        crop_png_buffer(&full_bytes, cx, cy, cw, ch)
+                    }
+                } else {
+                    Ok(full_bytes)
+                }
             }
-            let cx = rect_val.get("x").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let cy = rect_val.get("y").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let cw = rect_val.get("w").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-            let ch = rect_val.get("h").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-            crop_png_buffer(&full_bytes, cx, cy, cw, ch)?
-        } else {
-            full_bytes
+            Err(e) => Err(e),
         };
 
-        // 5. Re-lock media blocker immediately so subsequent navigation stays zero-decode & paintless
-        if self.media_blocked && opts.hydrate_blocked_images {
+        if resized_for_full_page {
             let _ = self
                 .worker
                 .cdp
                 .call(
-                    "Network.setBlockedURLs",
-                    json!({ "urls": BLOCKED_MEDIA_PATTERNS }),
+                    "Emulation.clearDeviceMetricsOverride",
+                    json!({}),
                     Some(&self.session_id),
                 )
                 .await;
         }
 
-        Ok(bytes)
+        if self.media_blocked && opts.hydrate_blocked_images {
+            let restored = build_blocked_urls(
+                true,
+                self.block_fonts,
+                self.block_trackers,
+                &self.extra_blocked_urls,
+            );
+            let _ = self
+                .worker
+                .cdp
+                .call(
+                    "Network.setBlockedURLs",
+                    json!({ "urls": restored }),
+                    Some(&self.session_id),
+                )
+                .await;
+        }
+
+        final_bytes
+    }
+
+    /// Fetches and clears captured XHR/Fetch response bodies matching `SessionOptions::capture_url_patterns`.
+    pub async fn take_captured_responses(&self) -> Result<Vec<CapturedNetworkResponse>> {
+        let metas = self.net_tracker.drain_finished_captures();
+        let mut out = Vec::with_capacity(metas.len());
+        for m in metas {
+            let Ok(res) = self
+                .worker
+                .cdp
+                .call_timeout(
+                    "Network.getResponseBody",
+                    json!({ "requestId": m.request_id }),
+                    Some(&self.session_id),
+                    Duration::from_secs(3),
+                )
+                .await
+            else {
+                continue;
+            };
+            let raw_body = res.get("body").and_then(|v| v.as_str()).unwrap_or("");
+            let is_b64 = res
+                .get("base64Encoded")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let text = if is_b64 {
+                B64.decode(raw_body)
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default()
+            } else {
+                raw_body.to_string()
+            };
+            let capped: String = text.chars().take(512 * 1024).collect();
+            let parsed_json = serde_json::from_str::<Value>(&capped).ok();
+            let body_text = if parsed_json.is_some() {
+                None
+            } else {
+                Some(capped)
+            };
+            out.push(CapturedNetworkResponse {
+                url: m.url,
+                status: m.status,
+                mime_type: m.mime_type,
+                json: parsed_json,
+                body_text,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Executes an ordered sequence of stateful interactions, waits, extractions, and on-demand
+    /// screenshots inside this single isolated `CrawlSession` at 0 FPS.
+    pub async fn run_steps(&self, steps: &[CrawlStep]) -> Result<(Vec<StepOutput>, Vec<Vec<u8>>)> {
+        let mut outputs = Vec::with_capacity(steps.len());
+        let mut screenshots = Vec::new();
+
+        for (step_index, step) in steps.iter().enumerate() {
+            let mut out = StepOutput::new(step_index, "");
+            match step {
+                CrawlStep::Goto {
+                    url,
+                    ready_js,
+                    ready_selector,
+                } => {
+                    self.goto_ready(url, ready_js.as_deref(), ready_selector.as_deref())
+                        .await?;
+                    out.action = "goto".to_string();
+                }
+                CrawlStep::Click { selector } => {
+                    let clicked = self
+                        .evaluate(&format!(
+                            r#"(() => {{
+                                {DEEP_QUERY_HELPERS_JS}
+                                const el = deepQuerySelector({selector:?});
+                                if (!el) return false;
+                                el.scrollIntoView({{ behavior: 'instant', block: 'center' }});
+                                el.click();
+                                return true;
+                            }})()"#
+                        ))
+                        .await?;
+                    if clicked != Value::Bool(true) {
+                        return Err(anyhow!("Click target not found: {selector}"));
+                    }
+                    let _ = self.tick_paintless(2).await;
+                    self.net_tracker
+                        .wait_quiescent(1, Duration::from_millis(80), Duration::from_millis(500))
+                        .await;
+                    let _ = self.tick_paintless(1).await;
+                    out.action = "click".to_string();
+                }
+                CrawlStep::Fill { selector, value } => {
+                    let filled = self
+                        .evaluate(&format!(
+                            r#"(() => {{
+                                {DEEP_QUERY_HELPERS_JS}
+                                const el = deepQuerySelector({selector:?});
+                                if (!el) return false;
+                                const proto = el.tagName === 'TEXTAREA'
+                                    ? HTMLTextAreaElement.prototype
+                                    : HTMLInputElement.prototype;
+                                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                                if (setter) setter.call(el, {value:?});
+                                else el.value = {value:?};
+                                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                                el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                                return true;
+                            }})()"#
+                        ))
+                        .await?;
+                    if filled != Value::Bool(true) {
+                        return Err(anyhow!("Fill target not found: {selector}"));
+                    }
+                    let _ = self.tick_paintless(1).await;
+                    out.action = "fill".to_string();
+                }
+                CrawlStep::Select { selector, value } => {
+                    let selected = self
+                        .evaluate(&format!(
+                            r#"(() => {{
+                                {DEEP_QUERY_HELPERS_JS}
+                                const el = deepQuerySelector({selector:?});
+                                if (!el) return false;
+                                el.value = {value:?};
+                                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                                el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                                return true;
+                            }})()"#
+                        ))
+                        .await?;
+                    if selected != Value::Bool(true) {
+                        return Err(anyhow!("Select target not found: {selector}"));
+                    }
+                    let _ = self.tick_paintless(1).await;
+                    out.action = "select".to_string();
+                }
+                CrawlStep::WaitForSelector {
+                    selector,
+                    timeout_ms,
+                } => {
+                    let deadline = Instant::now() + Duration::from_millis(*timeout_ms);
+                    let mut found = false;
+                    let expr = format!(
+                        r#"(() => {{ {DEEP_QUERY_HELPERS_JS} return !!deepQuerySelector({selector:?}); }})()"#
+                    );
+                    while Instant::now() < deadline {
+                        if self.evaluate(&expr).await.ok() == Some(Value::Bool(true)) {
+                            found = true;
+                            break;
+                        }
+                        let _ = self.tick_paintless(1).await;
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
+                    if !found {
+                        return Err(anyhow!(
+                            "WaitForSelector timed out after {timeout_ms}ms: {selector}"
+                        ));
+                    }
+                    out.action = "wait_for_selector".to_string();
+                }
+                CrawlStep::Sleep { ms } => {
+                    tokio::time::sleep(Duration::from_millis(*ms)).await;
+                    let _ = self.tick_paintless(1).await;
+                    out.action = "sleep".to_string();
+                }
+                CrawlStep::ScrollTo { target } => {
+                    self.scroll_to_spot(target).await?;
+                    out.action = "scroll_to".to_string();
+                }
+                CrawlStep::ForceDynamic { options } => {
+                    self.force_dynamic_load(options).await?;
+                    out.action = "force_dynamic".to_string();
+                }
+                CrawlStep::ExtractVisible { options } => {
+                    out.visible_page = Some(self.extract_visible(options.clone()).await?);
+                    out.action = "extract_visible".to_string();
+                }
+                CrawlStep::ExtractHtml { options } => {
+                    out.html_result = Some(self.extract_html(options.clone()).await?);
+                    out.action = "extract_html".to_string();
+                }
+                CrawlStep::QueryVisibility { selectors } => {
+                    let refs: Vec<&str> = selectors.iter().map(String::as_str).collect();
+                    out.visibility = self.query_visibility(&refs).await?;
+                    out.action = "query_visibility".to_string();
+                }
+                CrawlStep::Evaluate { expression } => {
+                    out.extracted = Some(self.evaluate(expression).await?);
+                    out.action = "evaluate".to_string();
+                }
+                CrawlStep::CaptureScreenshot {
+                    format,
+                    quality,
+                    strip_overlays,
+                    hydrate_blocked_images,
+                    full_page,
+                    scroll_to,
+                    selector_clip,
+                } => {
+                    let fmt = if format.eq_ignore_ascii_case("jpeg")
+                        || format.eq_ignore_ascii_case("jpg")
+                    {
+                        ImageFormat::Jpeg(*quality)
+                    } else {
+                        ImageFormat::Png
+                    };
+                    let bytes = self
+                        .capture_screenshot(ScreenshotOptions {
+                            format: fmt,
+                            strip_overlays: *strip_overlays,
+                            hydrate_blocked_images: *hydrate_blocked_images,
+                            full_page: *full_page,
+                            scroll_to: scroll_to.clone(),
+                            selector_clip: selector_clip.clone(),
+                        })
+                        .await?;
+                    let idx = screenshots.len();
+                    screenshots.push(bytes);
+                    out.screenshot_index = Some(idx);
+                    out.action = "capture_screenshot".to_string();
+                }
+            }
+            outputs.push(out);
+        }
+
+        Ok((outputs, screenshots))
     }
 
     pub async fn close(mut self) -> Result<()> {
@@ -818,4 +1366,24 @@ fn crop_png_buffer(png_bytes: &[u8], x: u32, y: u32, w: u32, h: u32) -> Result<V
         writer.write_image_data(&cropped)?;
     }
     Ok(out)
+}
+
+fn build_blocked_urls(
+    block_media: bool,
+    block_fonts: bool,
+    block_trackers: bool,
+    extra: &[String],
+) -> Vec<String> {
+    let mut urls = Vec::new();
+    if block_media {
+        urls.extend(BLOCKED_MEDIA_PATTERNS.iter().map(|s| (*s).to_string()));
+    }
+    if block_fonts {
+        urls.extend(BLOCKED_FONT_PATTERNS.iter().map(|s| (*s).to_string()));
+    }
+    if block_trackers {
+        urls.extend(BLOCKED_TRACKER_PATTERNS.iter().map(|s| (*s).to_string()));
+    }
+    urls.extend(extra.iter().cloned());
+    urls
 }
