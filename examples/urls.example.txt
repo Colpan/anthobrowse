@@ -1,0 +1,3 @@
+# Sample URLs for `anthobrowse batch examples/urls.example.txt`
+https://example.com/
+https://example.org/

@@ -1,0 +1,25 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+
+# Downloaded browser binaries (run scripts/install-shell.sh or install-shell.ps1)
+/bin/
+
+# Local crawl outputs, screenshots, and user URL lists
+/results/
+/screenshots/
+urls.txt
+*.png
+*.jpg
+*.jpeg
+
+# Environment / secrets / OS junk
+.env
+.env.*
+*.pem
+*.key
+*.log
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc

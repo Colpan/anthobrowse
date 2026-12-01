@@ -1,0 +1,608 @@
+use anyhow::{bail, Result};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use serde_json::json;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+const TINY_BLUE_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR42mNkYPj/n4EIwDiqYdQABQAA//8N7AQRN0F6AAAAAElFTkSuQmCC";
+
+pub struct VerifyServer {
+    pub addr: SocketAddr,
+    pub top_image_hits: Arc<AtomicU64>,
+    pub deep_image_hits: Arc<AtomicU64>,
+}
+
+impl VerifyServer {
+    pub async fn start() -> Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let addr = listener.local_addr()?;
+        let top_image_hits = Arc::new(AtomicU64::new(0));
+        let deep_image_hits = Arc::new(AtomicU64::new(0));
+        let top_c = top_image_hits.clone();
+        let deep_c = deep_image_hits.clone();
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let tc = top_c.clone();
+                let dc = deep_c.clone();
+                tokio::spawn(async move {
+                    let _ = serve_conn(stream, tc, dc).await;
+                });
+            }
+        });
+
+        Ok(Self {
+            addr,
+            top_image_hits,
+            deep_image_hits,
+        })
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.addr.port())
+    }
+}
+
+pub async fn start_mock_authenticated_proxy(
+    expected_user_pass: &str,
+) -> Result<(SocketAddr, Arc<AtomicU64>)> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let addr = listener.local_addr()?;
+    let expected_hdr = format!("Basic {}", B64.encode(expected_user_pass.as_bytes()));
+    let authed_hits = Arc::new(AtomicU64::new(0));
+    let counter = authed_hits.clone();
+
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let exp = expected_hdr.clone();
+            let c = counter.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 8192];
+                let Ok(n) = client.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let authed = req.lines().any(|l| {
+                    if let Some((k, v)) = l.split_once(':') {
+                        k.trim().eq_ignore_ascii_case("Proxy-Authorization") && v.trim() == exp
+                    } else {
+                        false
+                    }
+                });
+                if !authed {
+                    let _ = client
+                        .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    return;
+                }
+                c.fetch_add(1, Ordering::Relaxed);
+
+                let first = req.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let target = parts.next().unwrap_or("/");
+
+                if method.eq_ignore_ascii_case("CONNECT") {
+                    if let Ok(mut upstream) = TcpStream::connect(target).await {
+                        let _ = client
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .await;
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    }
+                } else {
+                    let stripped = target.strip_prefix("http://").unwrap_or(target);
+                    let (host_port, path) = match stripped.split_once('/') {
+                        Some((hp, p)) => (hp, format!("/{p}")),
+                        None => (stripped, "/".to_string()),
+                    };
+                    if let Ok(mut upstream) = TcpStream::connect(host_port).await {
+                        let (_, rest) = req.split_once("\r\n").unwrap_or(("", ""));
+                        let forwarded = format!("{method} {path} HTTP/1.1\r\n{rest}");
+                        let _ = upstream.write_all(forwarded.as_bytes()).await;
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    }
+                }
+            });
+        }
+    });
+
+    Ok((addr, authed_hits))
+}
+
+/// Minimal RFC 1928 + RFC 1929 authenticated SOCKS5 proxy for testing `socks5://user:pass@host:port`.
+pub async fn start_mock_socks5_proxy(
+    expected_user: &str,
+    expected_pass: &str,
+) -> Result<(SocketAddr, Arc<AtomicU64>)> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let addr = listener.local_addr()?;
+    let hits = Arc::new(AtomicU64::new(0));
+    let counter = hits.clone();
+    let exp_u = expected_user.to_string();
+    let exp_p = expected_pass.to_string();
+
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let c = counter.clone();
+            let u = exp_u.clone();
+            let p = exp_p.clone();
+            tokio::spawn(async move {
+                let mut hdr = [0u8; 2];
+                if client.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x05 {
+                    return;
+                }
+                let mut methods = vec![0u8; hdr[1] as usize];
+                if client.read_exact(&mut methods).await.is_err() {
+                    return;
+                }
+                if !methods.contains(&0x02) || client.write_all(&[0x05, 0x02]).await.is_err() {
+                    return;
+                }
+
+                // RFC 1929 username/password subnegotiation
+                let mut auth_hdr = [0u8; 2];
+                if client.read_exact(&mut auth_hdr).await.is_err() {
+                    return;
+                }
+                let mut ubuf = vec![0u8; auth_hdr[1] as usize];
+                if client.read_exact(&mut ubuf).await.is_err() {
+                    return;
+                }
+                let mut plen = [0u8; 1];
+                if client.read_exact(&mut plen).await.is_err() {
+                    return;
+                }
+                let mut pbuf = vec![0u8; plen[0] as usize];
+                if client.read_exact(&mut pbuf).await.is_err() {
+                    return;
+                }
+                if ubuf != u.as_bytes() || pbuf != p.as_bytes() {
+                    let _ = client.write_all(&[0x01, 0x01]).await;
+                    return;
+                }
+                if client.write_all(&[0x01, 0x00]).await.is_err() {
+                    return;
+                }
+
+                // CONNECT request
+                let mut req = [0u8; 4];
+                if client.read_exact(&mut req).await.is_err() || req[1] != 0x01 {
+                    return;
+                }
+                let target_host = match req[3] {
+                    0x01 => {
+                        let mut ip = [0u8; 4];
+                        if client.read_exact(&mut ip).await.is_err() {
+                            return;
+                        }
+                        std::net::Ipv4Addr::from(ip).to_string()
+                    }
+                    0x03 => {
+                        let mut dlen = [0u8; 1];
+                        if client.read_exact(&mut dlen).await.is_err() {
+                            return;
+                        }
+                        let mut dom = vec![0u8; dlen[0] as usize];
+                        if client.read_exact(&mut dom).await.is_err() {
+                            return;
+                        }
+                        String::from_utf8_lossy(&dom).to_string()
+                    }
+                    _ => return,
+                };
+                let mut port_b = [0u8; 2];
+                if client.read_exact(&mut port_b).await.is_err() {
+                    return;
+                }
+                let target_port = u16::from_be_bytes(port_b);
+
+                let Ok(mut upstream) =
+                    TcpStream::connect((target_host.as_str(), target_port)).await
+                else {
+                    let _ = client
+                        .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
+                    return;
+                };
+                c.fetch_add(1, Ordering::Relaxed);
+                if client
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    });
+
+    Ok((addr, hits))
+}
+
+async fn serve_conn(
+    mut stream: TcpStream,
+    top_img_counter: Arc<AtomicU64>,
+    deep_img_counter: Arc<AtomicU64>,
+) -> Result<()> {
+    let mut buf = [0u8; 8192];
+    let n = stream.read(&mut buf).await?;
+    if n == 0 {
+        return Ok(());
+    }
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let mut lines = req.lines();
+    let req_line = lines.next().unwrap_or("GET / HTTP/1.1");
+    let raw_path = req_line.split_whitespace().nth(1).unwrap_or("/");
+    let path = raw_path.split('?').next().unwrap_or("/");
+
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push(json!([k.trim(), v.trim()]));
+        }
+    }
+
+    match path {
+        "/product-thumb.png" | "/deep-spot-thumb.png" => {
+            if path == "/product-thumb.png" {
+                top_img_counter.fetch_add(1, Ordering::Relaxed);
+            } else {
+                deep_img_counter.fetch_add(1, Ordering::Relaxed);
+            }
+            let bytes = B64.decode(TINY_BLUE_PNG_B64)?;
+            write_resp(&mut stream, "200 OK", "image/png", None, &bytes).await?;
+        }
+        "/" | "/suite" => {
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                None,
+                SUITE_HTML.as_bytes(),
+            )
+            .await?;
+        }
+        "/styles.css" => {
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "text/css; charset=utf-8",
+                None,
+                SUITE_CSS.as_bytes(),
+            )
+            .await?;
+        }
+        "/hydrate.js" => {
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                None,
+                SUITE_JS.as_bytes(),
+            )
+            .await?;
+        }
+        "/api/live-stock" => {
+            let payload = br#"{"memberPrice":"$219.00","warehouse":"US-EAST-1","units":42}"#;
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                None,
+                payload,
+            )
+            .await?;
+        }
+        "/echo-headers" => {
+            let doc = format!(
+                "<!DOCTYPE html><html><body><pre id=\"hdrs\">{}</pre></body></html>",
+                json!({ "requestLine": req_line, "headers": headers })
+            );
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                None,
+                doc.as_bytes(),
+            )
+            .await?;
+        }
+        "/cookie-test" => {
+            let val = raw_path
+                .split("val=")
+                .nth(1)
+                .unwrap_or("NONE")
+                .split('&')
+                .next()
+                .unwrap_or("NONE");
+            let doc =
+                format!("<!DOCTYPE html><html><body><div id=\"ck\">{val}</div></body></html>");
+            let cookie_hdr = format!("Set-Cookie: session_tag={val}; Path=/\r\n");
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                Some(&cookie_hdr),
+                doc.as_bytes(),
+            )
+            .await?;
+        }
+        "/dynamic-suite" => {
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                None,
+                DYNAMIC_SUITE_HTML.as_bytes(),
+            )
+            .await?;
+        }
+        _ => {
+            write_resp(
+                &mut stream,
+                "404 Not Found",
+                "text/plain",
+                None,
+                b"not found",
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn write_resp(
+    stream: &mut TcpStream,
+    status: &str,
+    ctype: &str,
+    extra_headers: Option<&str>,
+    body: &[u8],
+) -> Result<()> {
+    let extra = extra_headers.unwrap_or("");
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\n{extra}Content-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await?;
+    Ok(())
+}
+
+pub fn verify_png_signature(bytes: &[u8]) -> Result<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        bail!("Invalid PNG signature (len={})", bytes.len());
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Ok((w, h))
+}
+
+const SUITE_HTML: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Anthobrowse Zero-Paint &amp; Visibility Suite</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="sticky-banner" id="sticky-top-banner">
+    <span>Announcement Bar — Free Express Shipping</span>
+  </header>
+
+  <main class="shell">
+    <section class="card hero-card" id="hero-card">
+      <img src="/product-thumb.png" width="48" height="48" alt="Product thumb" id="hero-img" />
+      <div>
+        <h1>Anthobrowse Precision Sensor</h1>
+        <p class="price" id="target-visible-hero">$249.00</p>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="is-display-none" id="target-display-none">Draft $99</div>
+      <div class="is-visibility-hidden" id="target-visibility-hidden">Hidden SKU</div>
+    </section>
+
+    <section class="card is-opacity-zero">
+      <div id="target-opacity-zero">Invisible Promo</div>
+    </section>
+
+    <section class="card">
+      <div class="zero-box" id="target-zero-box">Zero box text</div>
+    </section>
+
+    <div class="offscreen-trap" id="target-offscreen">Offscreen honeypot</div>
+
+    <section class="clip-container">
+      <div class="clip-spacer">Visible clip header</div>
+      <div class="clipped-child" id="target-ancestor-clipped">Clipped below overflow:hidden</div>
+    </section>
+
+    <section class="card modal-victim-zone">
+      <div class="victim-box" id="target-under-modal">Verified Stock: 42 Units Ready</div>
+    </section>
+
+    <div class="under-bottom-bar" id="target-under-sticky-bar">Annual Renewal: $249/yr</div>
+
+    <section class="card honeypot-wrapper">
+      <div class="honeypot-bait" id="target-occluded-honeypot">TRAP_DO_NOT_SCRAPE</div>
+      <div class="honeypot-cover">Public Spec: Titanium Housing</div>
+    </section>
+
+    <section class="card" id="hydration-root">
+      <div>Hydrating Next.js RSC stream...</div>
+    </section>
+
+    <section class="grid-layout">
+      <div class="grid-cell">Throughput</div>
+      <div class="grid-cell flex-row">
+        <span>Bandwidth:</span>
+        <strong id="target-grid-flex">1,280 GB/s</strong>
+      </div>
+    </section>
+
+    <!-- 2,600px vertical spacer pushing #deep-spot-card far below the 1080px viewport -->
+    <div style="height: 2600px;"></div>
+
+    <section class="card deep-spot-card" id="deep-spot-card">
+      <img src="/deep-spot-thumb.png" width="40" height="40" alt="Deep spot icon" />
+      <div>
+        <h3>Below-the-Fold Technical Spec Table (y ~ 3,400px)</h3>
+        <p id="deep-lazy-status">Waiting for IntersectionObserver scroll...</p>
+      </div>
+    </section>
+  </main>
+
+  <div class="modal-backdrop" id="cookie-backdrop">
+    <div class="modal-dialog" role="dialog" aria-modal="true">
+      <h2>Newsletter &amp; Cookie Consent</h2>
+      <p>Covering the center stock widget without needing a click to detect or strip!</p>
+    </div>
+  </div>
+
+  <div class="fixed-bottom-bar" id="consent-bottom-bar" role="dialog">
+    Cookie preferences banner covering bottom region.
+  </div>
+
+  <script id="__NEXT_DATA__" type="application/json">
+    {"props":{"pageProps":{"sku":"GF-249"}}}
+  </script>
+  <script src="/hydrate.js"></script>
+</body>
+</html>"#;
+
+const SUITE_CSS: &str = r#"
+/* Intentionally set smooth scrolling to prove `behavior: 'instant'` overrides it cleanly! */
+html { scroll-behavior: smooth; }
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font-family: system-ui, sans-serif; background: #f8fafc; color: #0f172a; }
+.sticky-banner { position: sticky; top: 0; height: 42px; background: #0f172a; color: #fff; z-index: 500; display: flex; align-items: center; padding: 0 20px; }
+.shell { width: 920px; margin: 16px auto; display: flex; flex-direction: column; gap: 12px; }
+.card { border: 1px solid #cbd5e1; border-radius: 8px; padding: 14px; background: #ffffff; position: relative; }
+.hero-card { display: flex; align-items: center; gap: 16px; background: #eff6ff; border-color: #93c5fd; }
+.deep-spot-card { display: flex; align-items: center; gap: 16px; background: #fef3c7; border: 2px solid #f59e0b; padding: 18px; }
+.price { font-size: 22px; font-weight: 700; color: #1d4ed8; }
+.is-display-none { display: none !important; }
+.is-visibility-hidden { visibility: hidden; }
+.is-opacity-zero { opacity: 0; }
+.zero-box { width: 0; height: 0; overflow: hidden; }
+.offscreen-trap { position: absolute; left: -9999px; top: -9999px; width: 120px; height: 24px; }
+.clip-container { height: 56px; overflow: hidden; border: 1px solid #94a3b8; background: #fff; }
+.clip-spacer { height: 84px; background: #e2e8f0; padding: 8px; }
+.clipped-child { height: 28px; }
+.modal-victim-zone { position: fixed; top: 240px; left: 260px; width: 380px; height: 84px; z-index: 10; background: #dcfce7; border-color: #86efac; }
+.victim-box { width: 330px; height: 50px; font-weight: 600; color: #166534; }
+.under-bottom-bar { position: fixed; bottom: 10px; left: 140px; width: 340px; height: 36px; z-index: 5; background: #fef9c3; padding: 6px; }
+.honeypot-wrapper { position: relative; height: 70px; width: 420px; }
+.honeypot-bait { position: absolute; top: 10px; left: 10px; width: 300px; height: 40px; z-index: 1; }
+.honeypot-cover { position: absolute; top: 0; left: 0; width: 390px; height: 64px; background-color: rgb(255, 255, 255); z-index: 2; padding: 14px; font-weight: 600; }
+.grid-layout { display: grid; grid-template-columns: 1fr 2fr; gap: 10px; width: 640px; }
+.grid-cell { padding: 10px; background: #e2e8f0; border-radius: 6px; }
+.flex-row { display: flex; align-items: center; justify-content: space-between; }
+.modal-backdrop { position: fixed; top: 210px; left: 220px; width: 520px; height: 165px; background-color: rgba(15, 23, 42, 0.93); z-index: 9000; display: flex; align-items: center; justify-content: center; border-radius: 12px; }
+.modal-dialog { width: 480px; height: 130px; background-color: rgb(255, 255, 255); z-index: 9001; padding: 18px; border-radius: 8px; }
+.fixed-bottom-bar { position: fixed; bottom: 0; left: 0; width: 100vw; height: 62px; background-color: rgb(30, 41, 59); color: #fff; z-index: 8500; display: flex; align-items: center; padding: 0 24px; }
+"#;
+
+const SUITE_JS: &str = r#"
+(function() {
+  fetch('/api/live-stock')
+    .then(r => r.json())
+    .then(data => {
+      requestAnimationFrame(() => {
+        const root = document.getElementById('hydration-root');
+        if (!root) return;
+        root.innerHTML = '';
+        const el = document.createElement('div');
+        el.id = 'target-hydrated-nextjs';
+        el.style.width = '360px';
+        el.style.height = '36px';
+        el.style.fontWeight = '600';
+        el.style.color = '#0369a1';
+        el.textContent = 'Member Hydrated Deal: ' + data.memberPrice + ' [' + data.warehouse + ']';
+        root.appendChild(el);
+        window.__HYDRATED__ = true;
+      });
+    });
+
+  // Below-the-fold lazy IntersectionObserver mount
+  const deepCard = document.getElementById('deep-spot-card');
+  if (deepCard && typeof IntersectionObserver === 'function') {
+    const io = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          const st = document.getElementById('deep-lazy-status');
+          if (st) {
+            st.textContent = 'LAZY_MOUNTED: Sub-millisecond Latency Confirmed ($199 Tier)';
+            st.style.color = '#b45309';
+            st.style.fontWeight = '700';
+          }
+          window.__DEEP_INTERSECTED__ = true;
+          io.disconnect();
+        }
+      }
+    });
+    io.observe(deepCard);
+  }
+})();
+"#;
+
+const DYNAMIC_SUITE_HTML: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Dynamic Scroll &amp; Timer Suite</title>
+  <style>
+    html { scroll-behavior: smooth; }
+    .reveal-box { opacity: 0; transition: opacity 2.5s ease; padding: 16px; border: 1px solid #cbd5e1; }
+    .reveal-box.is-revealed { opacity: 1; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Dynamic Page Header</h1>
+    <div id="timer-slot">Waiting on 4s timer...</div>
+    <div style="height: 2600px;"></div>
+    <section id="scroll-fetch-section" class="reveal-box">
+      <div id="scroll-fetch-slot">Not scrolled yet</div>
+    </section>
+  </main>
+  <script>
+    // 1. Multi-second delayed promo (normally waits 4,000ms)
+    setTimeout(() => {
+      const slot = document.getElementById('timer-slot');
+      if (slot) slot.innerHTML = '<p id="delayed-promo">4s Delayed Promo: 2 Months Free</p>';
+      window.__TIMER_FIRED__ = true;
+    }, 4000);
+
+    // 2. Scroll-triggered IntersectionObserver + slow CSS transition + async fetch()
+    const sec = document.getElementById('scroll-fetch-section');
+    const io = new IntersectionObserver((entries) => {
+      for (const e of entries) {
+        if (e.isIntersecting) {
+          sec.classList.add('is-revealed');
+          fetch('/api/live-stock')
+            .then(r => r.json())
+            .then(data => {
+              document.getElementById('scroll-fetch-slot').textContent =
+                'Scroll-Triggered Live Price: ' + data.memberPrice + ' (' + data.units + ' units)';
+              window.__SCROLL_FETCH_DONE__ = true;
+            });
+          io.disconnect();
+        }
+      }
+    });
+    io.observe(sec);
+  </script>
+</body>
+</html>"#;

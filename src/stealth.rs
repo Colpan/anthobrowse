@@ -1,0 +1,293 @@
+use crate::cdp::CdpConnection;
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StealthProfile {
+    pub chrome_full_version: String,
+    pub platform_os: PlatformOs,
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+    pub locale: String,
+    pub accept_language: String,
+    pub timezone_id: String,
+    pub hardware_concurrency: u32,
+    pub device_memory_gb: u32,
+    pub webgl_vendor: String,
+    pub webgl_renderer: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum PlatformOs {
+    LinuxX64,
+    WindowsX64,
+    MacArm64,
+}
+
+impl StealthProfile {
+    pub fn default_for_version(chrome_full_version: &str) -> Self {
+        let platform_os = if cfg!(target_os = "linux") {
+            PlatformOs::LinuxX64
+        } else if cfg!(target_os = "macos") {
+            PlatformOs::MacArm64
+        } else {
+            PlatformOs::WindowsX64
+        };
+
+        let (webgl_vendor, webgl_renderer) = match platform_os {
+            PlatformOs::LinuxX64 => (
+                "Google Inc. (Intel)".to_string(),
+                "ANGLE (Intel, Mesa Intel(R) UHD Graphics 630 (CFL GT2), OpenGL 4.6)".to_string(),
+            ),
+            PlatformOs::MacArm64 => (
+                "Google Inc. (Apple)".to_string(),
+                "ANGLE (Apple, ANGLE Metal Renderer: Apple M3, Unspecified Version)".to_string(),
+            ),
+            PlatformOs::WindowsX64 => (
+                "Google Inc. (Intel)".to_string(),
+                "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x00009A49) Direct3D11 vs_5_0 ps_5_0, D3D11)".to_string(),
+            ),
+        };
+
+        Self {
+            chrome_full_version: chrome_full_version.to_string(),
+            platform_os,
+            viewport_width: 1920,
+            viewport_height: 1080,
+            locale: "en-US".to_string(),
+            accept_language: "en-US,en;q=0.9".to_string(),
+            timezone_id: "America/New_York".to_string(),
+            hardware_concurrency: 8,
+            device_memory_gb: 8,
+            webgl_vendor,
+            webgl_renderer,
+        }
+    }
+
+    pub fn major_version(&self) -> &str {
+        self.chrome_full_version.split('.').next().unwrap_or("158")
+    }
+
+    pub fn user_agent(&self) -> String {
+        let major = self.major_version();
+        match self.platform_os {
+            PlatformOs::LinuxX64 => format!(
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+            ),
+            PlatformOs::WindowsX64 => format!(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+            ),
+            PlatformOs::MacArm64 => format!(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+            ),
+        }
+    }
+}
+
+pub async fn apply_stealth_to_session(
+    cdp: &CdpConnection,
+    session_id: &str,
+    profile: &StealthProfile,
+) -> Result<()> {
+    let major = profile.major_version();
+    let full = &profile.chrome_full_version;
+    let (ch_platform, ch_plat_ver, nav_platform, arch, bitness) = match profile.platform_os {
+        PlatformOs::LinuxX64 => ("Linux", "6.8.0", "Linux x86_64", "x86", "64"),
+        PlatformOs::WindowsX64 => ("Windows", "15.0.0", "Win32", "x86", "64"),
+        PlatformOs::MacArm64 => ("macOS", "14.5.0", "MacIntel", "arm", "64"),
+    };
+
+    // 1. Align HTTP User-Agent, Accept-Language, and Sec-CH-UA Client Hints inside Blink's network stack
+    cdp.call(
+        "Emulation.setUserAgentOverride",
+        json!({
+            "userAgent": profile.user_agent(),
+            "acceptLanguage": profile.accept_language,
+            "platform": nav_platform,
+            "userAgentMetadata": {
+                "brands": [
+                    { "brand": "Not-A.Brand", "version": "99" },
+                    { "brand": "Google Chrome", "version": major },
+                    { "brand": "Chromium", "version": major }
+                ],
+                "fullVersionList": [
+                    { "brand": "Not-A.Brand", "version": "99.0.0.0" },
+                    { "brand": "Google Chrome", "version": full },
+                    { "brand": "Chromium", "version": full }
+                ],
+                "fullVersion": full,
+                "platform": ch_platform,
+                "platformVersion": ch_plat_ver,
+                "architecture": arch,
+                "model": "",
+                "mobile": false,
+                "bitness": bitness,
+                "wow64": false
+            }
+        }),
+        Some(session_id),
+    )
+    .await?;
+
+    // 2. Align viewport AND screen dimensions (fixes headless 800x600 screen leak)
+    cdp.call(
+        "Emulation.setDeviceMetricsOverride",
+        json!({
+            "width": profile.viewport_width,
+            "height": profile.viewport_height,
+            "deviceScaleFactor": 1,
+            "mobile": false,
+            "screenWidth": profile.viewport_width,
+            "screenHeight": profile.viewport_height,
+            "positionX": 0,
+            "positionY": 0
+        }),
+        Some(session_id),
+    )
+    .await?;
+
+    let _ = cdp
+        .call(
+            "Emulation.setTimezoneOverride",
+            json!({ "timezoneId": profile.timezone_id }),
+            Some(session_id),
+        )
+        .await;
+    let _ = cdp
+        .call(
+            "Emulation.setLocaleOverride",
+            json!({ "locale": profile.locale }),
+            Some(session_id),
+        )
+        .await;
+
+    // 3. Inject pre-document JS environment alignment shims
+    let init_script = format!(
+        r#"(() => {{
+  // Clean webdriver getter on Navigator.prototype
+  try {{
+    Object.defineProperty(Navigator.prototype, 'webdriver', {{
+      get: () => false,
+      configurable: true
+    }});
+  }} catch (_) {{}}
+
+  // Hardware & memory alignment
+  try {{
+    Object.defineProperty(Navigator.prototype, 'hardwareConcurrency', {{ get: () => {hc}, configurable: true }});
+    Object.defineProperty(Navigator.prototype, 'deviceMemory', {{ get: () => {mem}, configurable: true }});
+    Object.defineProperty(Navigator.prototype, 'languages', {{ get: () => ['en-US', 'en'], configurable: true }});
+  }} catch (_) {{}}
+
+  // Window outer dimensions matching realistic browser chrome
+  try {{
+    Object.defineProperty(window, 'outerWidth', {{ get: () => {vw}, configurable: true }});
+    Object.defineProperty(window, 'outerHeight', {{ get: () => {vh} + 85, configurable: true }});
+    Object.defineProperty(screen, 'availWidth', {{ get: () => {vw}, configurable: true }});
+    Object.defineProperty(screen, 'availHeight', {{ get: () => {vh} - 40, configurable: true }});
+  }} catch (_) {{}}
+
+  // Standard window.chrome object expected by desktop Chrome checks
+  if (!window.chrome) {{
+    Object.defineProperty(window, 'chrome', {{
+      value: {{
+        app: {{ isInstalled: false }},
+        runtime: {{ OnInstalledReason: {{ INSTALL: 'install', UPDATE: 'update' }} }},
+        csi: () => ({{}}),
+        loadTimes: () => ({{}})
+      }},
+      writable: true,
+      configurable: true
+    }});
+  }}
+
+  // Realistic PDF plugin entries (headless shell defaults to empty PluginArray on some platforms)
+  try {{
+    if (navigator.plugins && navigator.plugins.length === 0) {{
+      const fakePlugins = [
+        {{ name: 'PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' }},
+        {{ name: 'Chrome PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' }},
+        {{ name: 'Chromium PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' }}
+      ];
+      Object.defineProperty(Navigator.prototype, 'plugins', {{
+        get: () => fakePlugins,
+        configurable: true
+      }});
+    }}
+  }} catch (_) {{}}
+
+  // Consistent WebGL unmasked vendor/renderer (masks SwiftShader / Basic Render Driver when --disable-gpu is active)
+  const patchWebGL = (proto) => {{
+    if (!proto || !proto.getParameter) return;
+    const orig = proto.getParameter;
+    proto.getParameter = function(param) {{
+      if (param === 37445) return {vendor:?};
+      if (param === 37446) return {renderer:?};
+      return orig.call(this, param);
+    }};
+  }};
+  if (typeof WebGLRenderingContext !== 'undefined') patchWebGL(WebGLRenderingContext.prototype);
+  if (typeof WebGL2RenderingContext !== 'undefined') patchWebGL(WebGL2RenderingContext.prototype);
+}})();"#,
+        hc = profile.hardware_concurrency,
+        mem = profile.device_memory_gb,
+        vw = profile.viewport_width,
+        vh = profile.viewport_height,
+        vendor = profile.webgl_vendor,
+        renderer = profile.webgl_renderer,
+    );
+
+    cdp.call(
+        "Page.addScriptToEvaluateOnNewDocument",
+        json!({ "source": init_script }),
+        Some(session_id),
+    )
+    .await?;
+
+    Ok(())
+}
+
+/// Injects a lightweight `setTimeout` delay clamp (`100ms..=10000ms` -> `<=35ms`) before
+/// page scripts run so multi-second delayed promo modals and lazy JS hydrations trigger
+/// within tens of milliseconds without distorting `Date.now()` or `fetch()` behavior.
+pub async fn install_timer_accelerator(cdp: &CdpConnection, session_id: &str) -> Result<()> {
+    let shim = r#"(() => {
+  const origSetTimeout = window.setTimeout;
+  const wrapped = function(fn, delay, ...args) {
+    const num = Number(delay);
+    let effective = delay;
+    if (Number.isFinite(num) && num >= 100 && num <= 10000) {
+      effective = Math.min(num, 35);
+    }
+    return origSetTimeout.call(this, fn, effective, ...args);
+  };
+  try {
+    Object.defineProperty(wrapped, 'name', { value: 'setTimeout' });
+    wrapped.toString = () => origSetTimeout.toString();
+  } catch (_) {}
+  window.setTimeout = wrapped;
+})();"#;
+
+    cdp.call(
+        "Page.addScriptToEvaluateOnNewDocument",
+        json!({ "source": shim }),
+        Some(session_id),
+    )
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stealth_profile_formats_clean_ua() {
+        let mut p = StealthProfile::default_for_version("158.0.8127.88");
+        p.platform_os = PlatformOs::LinuxX64;
+        let ua = p.user_agent();
+        assert!(ua.contains("Chrome/158.0.0.0"));
+        assert!(!ua.contains("HeadlessChrome"));
+    }
+}

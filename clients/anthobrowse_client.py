@@ -1,0 +1,101 @@
+"""
+Zero-dependency async Python client for Anthobrowse's multiplexed binary socket daemon.
+Supports both Unix Domain Sockets (`/tmp/anthobrowse.sock` on Linux/macOS) and TCP (`127.0.0.1:9876`).
+
+Wire format:
+  Request:  [u32 req_id (BE)][u32 json_len (BE)][json_utf8_bytes]
+  Response: [u32 req_id (BE)][u32 json_len (BE)][u32 img_len (BE)][json_utf8_bytes][raw_img_bytes]
+"""
+
+from __future__ import annotations
+import asyncio
+import json
+import struct
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional
+
+
+@dataclass
+class CrawlResponse:
+    meta: Dict[str, Any]
+    screenshot_bytes: bytes  # Raw PNG/JPEG bytes (zero Base64 overhead!)
+
+
+class AnthobrowseClient:
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._reader = reader
+        self._writer = writer
+        self._next_id = 0
+        self._pending: Dict[int, asyncio.Future[CrawlResponse]] = {}
+        self._reader_task = asyncio.create_task(self._read_loop())
+
+    @classmethod
+    async def connect_tcp(cls, host: str = "127.0.0.1", port: int = 9876) -> "AnthobrowseClient":
+        reader, writer = await asyncio.open_connection(host, port)
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            import socket
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        return cls(reader, writer)
+
+    @classmethod
+    async def connect_unix(cls, path: str = "/tmp/anthobrowse.sock") -> "AnthobrowseClient":
+        reader, writer = await asyncio.open_unix_connection(path)
+        return cls(reader, writer)
+
+    async def _read_loop(self) -> None:
+        try:
+            while True:
+                hdr = await self._reader.readexactly(12)
+                req_id, meta_len, img_len = struct.unpack(">III", hdr)
+                meta_raw = await self._reader.readexactly(meta_len)
+                img_raw = await self._reader.readexactly(img_len) if img_len > 0 else b""
+                fut = self._pending.pop(req_id, None)
+                if fut and not fut.done():
+                    fut.set_result(CrawlResponse(meta=json.loads(meta_raw), screenshot_bytes=img_raw))
+        except (asyncio.IncompleteReadError, ConnectionError):
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.set_exception(ConnectionError("Anthobrowse daemon connection closed"))
+            self._pending.clear()
+
+    async def crawl(
+        self,
+        url: str,
+        selectors: Optional[List[str]] = None,
+        ready_js: Optional[str] = None,
+        extract_js: Optional[str] = None,
+        extract_visible: Optional[Dict[str, Any]] = None,
+        force_dynamic: Optional[Dict[str, Any]] = None,
+        accelerate_timers: bool = False,
+        proxy: Optional[str] = None,
+        screenshot: Optional[Dict[str, Any]] = None,
+    ) -> CrawlResponse:
+        self._next_id = (self._next_id + 1) & 0xFFFFFFFF
+        req_id = self._next_id
+        payload = json.dumps(
+            {
+                "url": url,
+                "selectors": selectors or [],
+                "ready_js": ready_js,
+                "extract_js": extract_js,
+                "extract_visible": extract_visible,
+                "force_dynamic": force_dynamic,
+                "accelerate_timers": accelerate_timers,
+                "proxy": proxy,
+                "screenshot": screenshot,
+            }
+        ).encode("utf-8")
+
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[CrawlResponse] = loop.create_future()
+        self._pending[req_id] = fut
+
+        self._writer.write(struct.pack(">II", req_id, len(payload)) + payload)
+        await self._writer.drain()
+        return await fut
+
+    async def close(self) -> None:
+        self._reader_task.cancel()
+        self._writer.close()
+        await self._writer.wait_closed()

@@ -1,0 +1,20 @@
+[package]
+name = "anthobrowse"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/Colpan/anthobrowse"
+readme = "README.md"
+description = "Zero-FPS headless browser engine wrapper with on-demand single-frame screenshots, virtual overlay visibility, visible-only DOM extraction, stealth profiles, and per-session proxy tunneling."
+keywords = ["headless-browser", "cdp", "scraping", "crawler", "automation"]
+categories = ["web-programming::http-client", "command-line-utilities"]
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+png = "0.17"
+anyhow = "1"

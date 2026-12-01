@@ -1,0 +1,377 @@
+use crate::engine::AnthoEngine;
+use crate::proxy::UpstreamProxy;
+use crate::session::{
+    DynamicLoadOptions, ImageFormat, ScreenshotOptions, ScrollTarget, SessionOptions,
+    SessionTelemetry,
+};
+use crate::visibility::{ElementVisibility, VisibleExtractOptions, VisiblePageExtraction};
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DaemonScreenshotSpec {
+    #[serde(default = "default_png")]
+    pub format: String,
+    #[serde(default = "default_quality")]
+    pub quality: u8,
+    #[serde(default)]
+    pub strip_overlays: bool,
+    #[serde(default = "default_true")]
+    pub hydrate_blocked_images: bool,
+    #[serde(default)]
+    pub scroll_to: Option<ScrollTarget>,
+    #[serde(default)]
+    pub selector_clip: Option<String>,
+}
+
+impl DaemonScreenshotSpec {
+    fn to_options(&self) -> ScreenshotOptions {
+        let format = if self.format.eq_ignore_ascii_case("jpeg")
+            || self.format.eq_ignore_ascii_case("jpg")
+        {
+            ImageFormat::Jpeg(self.quality)
+        } else {
+            ImageFormat::Png
+        };
+        ScreenshotOptions {
+            format,
+            strip_overlays: self.strip_overlays,
+            hydrate_blocked_images: self.hydrate_blocked_images,
+            scroll_to: self.scroll_to.clone(),
+            selector_clip: self.selector_clip.clone(),
+        }
+    }
+}
+
+fn default_png() -> String {
+    "png".to_string()
+}
+fn default_quality() -> u8 {
+    82
+}
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DaemonCrawlRequest {
+    pub url: String,
+    #[serde(default)]
+    pub selectors: Vec<String>,
+    #[serde(default)]
+    pub ready_js: Option<String>,
+    #[serde(default)]
+    pub extract_js: Option<String>,
+    #[serde(default)]
+    pub extract_visible: Option<VisibleExtractOptions>,
+    #[serde(default)]
+    pub force_dynamic: Option<DynamicLoadOptions>,
+    #[serde(default)]
+    pub accelerate_timers: bool,
+    #[serde(default)]
+    pub proxy: Option<String>,
+    #[serde(default)]
+    pub proxy_bypass_list: Option<String>,
+    #[serde(default)]
+    pub screenshot: Option<DaemonScreenshotSpec>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DaemonCrawlMeta {
+    pub ok: bool,
+    pub error: Option<String>,
+    pub title: Option<String>,
+    pub extracted: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_page: Option<VisiblePageExtraction>,
+    #[serde(default)]
+    pub visibility: Vec<ElementVisibility>,
+    pub telemetry: Option<SessionTelemetry>,
+}
+
+impl DaemonCrawlMeta {
+    fn err(msg: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            error: Some(msg.into()),
+            title: None,
+            extracted: None,
+            visible_page: None,
+            visibility: Vec::new(),
+            telemetry: None,
+        }
+    }
+}
+
+pub struct DaemonCrawlResult {
+    pub meta: DaemonCrawlMeta,
+    pub screenshot_bytes: Vec<u8>,
+}
+
+/// Binary multiplexed wire protocol (zero Base64):
+/// - Request:  `[u32 req_id][u32 json_len][json_bytes]`
+/// - Response: `[u32 req_id][u32 json_len][u32 image_len][json_bytes][raw_image_bytes]`
+pub async fn serve_tcp(bind_addr: &str, engine: Arc<AnthoEngine>) -> Result<SocketAddr> {
+    let listener = TcpListener::bind(bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let _ = stream.set_nodelay(true);
+            let eng = engine.clone();
+            tokio::spawn(async move {
+                let _ = handle_multiplexed_stream(stream, eng).await;
+            });
+        }
+    });
+
+    Ok(local_addr)
+}
+
+#[cfg(unix)]
+pub async fn serve_unix(sock_path: &std::path::Path, engine: Arc<AnthoEngine>) -> Result<()> {
+    let _ = std::fs::remove_file(sock_path);
+    let listener = tokio::net::UnixListener::bind(sock_path)?;
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let eng = engine.clone();
+            tokio::spawn(async move {
+                let _ = handle_multiplexed_stream(stream, eng).await;
+            });
+        }
+    });
+    Ok(())
+}
+
+async fn handle_multiplexed_stream<S>(stream: S, engine: Arc<AnthoEngine>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<(u32, Vec<u8>, Vec<u8>)>();
+
+    tokio::spawn(async move {
+        while let Some((req_id, meta_bytes, img_bytes)) = resp_rx.recv().await {
+            let mut hdr = [0u8; 12];
+            hdr[0..4].copy_from_slice(&req_id.to_be_bytes());
+            hdr[4..8].copy_from_slice(&(meta_bytes.len() as u32).to_be_bytes());
+            hdr[8..12].copy_from_slice(&(img_bytes.len() as u32).to_be_bytes());
+            if writer.write_all(&hdr).await.is_err()
+                || writer.write_all(&meta_bytes).await.is_err()
+                || (!img_bytes.is_empty() && writer.write_all(&img_bytes).await.is_err())
+            {
+                break;
+            }
+        }
+    });
+
+    loop {
+        let mut hdr = [0u8; 8];
+        if reader.read_exact(&mut hdr).await.is_err() {
+            break;
+        }
+        let req_id = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let json_len = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        if json_len > 16 * 1024 * 1024 {
+            bail!("Oversized request JSON ({json_len} bytes)");
+        }
+        let mut json_buf = vec![0u8; json_len];
+        reader.read_exact(&mut json_buf).await?;
+
+        let eng = engine.clone();
+        let tx = resp_tx.clone();
+        tokio::spawn(async move {
+            let (meta, img) = match serde_json::from_slice::<DaemonCrawlRequest>(&json_buf) {
+                Ok(req) => execute_crawl_request(&eng, req).await,
+                Err(e) => (
+                    DaemonCrawlMeta::err(format!("Invalid request JSON: {e}")),
+                    Vec::new(),
+                ),
+            };
+            let meta_bytes = serde_json::to_vec(&meta).unwrap_or_default();
+            let _ = tx.send((req_id, meta_bytes, img));
+        });
+    }
+
+    Ok(())
+}
+
+async fn execute_crawl_request(
+    engine: &Arc<AnthoEngine>,
+    req: DaemonCrawlRequest,
+) -> (DaemonCrawlMeta, Vec<u8>) {
+    let run = async {
+        let proxy = req.proxy.as_deref().map(UpstreamProxy::parse).transpose()?;
+        let sess = engine
+            .new_session(SessionOptions {
+                proxy,
+                stealth: None,
+                block_media_during_crawl: true,
+                accelerate_timers: req.accelerate_timers || req.force_dynamic.is_some(),
+                proxy_bypass_list: req.proxy_bypass_list.unwrap_or_default(),
+            })
+            .await?;
+
+        sess.goto(&req.url, req.ready_js.as_deref()).await?;
+
+        if let Some(ref dl_opts) = req.force_dynamic {
+            sess.force_dynamic_load(dl_opts).await?;
+        }
+
+        let title = sess
+            .evaluate("document.title")
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string));
+
+        let extracted = match req.extract_js {
+            Some(ref expr) => Some(sess.evaluate(expr).await?),
+            None => None,
+        };
+
+        let visible_page = match req.extract_visible {
+            Some(ref opts) => Some(sess.extract_visible(opts.clone()).await?),
+            None => None,
+        };
+
+        let visibility = if req.selectors.is_empty() {
+            Vec::new()
+        } else {
+            let refs: Vec<&str> = req.selectors.iter().map(String::as_str).collect();
+            sess.query_visibility(&refs).await?
+        };
+
+        let img_bytes = match req.screenshot {
+            Some(ref spec) => sess.capture_screenshot(spec.to_options()).await?,
+            None => Vec::new(),
+        };
+
+        let telemetry = sess.telemetry();
+        sess.close().await?;
+
+        Ok::<_, anyhow::Error>((
+            DaemonCrawlMeta {
+                ok: true,
+                error: None,
+                title,
+                extracted,
+                visible_page,
+                visibility,
+                telemetry: Some(telemetry),
+            },
+            img_bytes,
+        ))
+    };
+
+    match run.await {
+        Ok(pair) => pair,
+        Err(e) => (DaemonCrawlMeta::err(e.to_string()), Vec::new()),
+    }
+}
+
+pub struct DaemonClient {
+    next_id: AtomicU32,
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    pending: Arc<Mutex<HashMap<u32, oneshot::Sender<Result<DaemonCrawlResult>>>>>,
+}
+
+impl DaemonClient {
+    pub async fn connect_tcp(addr: SocketAddr) -> Result<Arc<Self>> {
+        let stream = TcpStream::connect(addr).await?;
+        stream.set_nodelay(true)?;
+        Self::from_stream(stream)
+    }
+
+    #[cfg(unix)]
+    pub async fn connect_unix(path: &std::path::Path) -> Result<Arc<Self>> {
+        Self::from_stream(tokio::net::UnixStream::connect(path).await?)
+    }
+
+    fn from_stream<S>(stream: S) -> Result<Arc<Self>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let pending: Arc<Mutex<HashMap<u32, oneshot::Sender<Result<DaemonCrawlResult>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        tokio::spawn(async move {
+            while let Some(pkt) = rx.recv().await {
+                if writer.write_all(&pkt).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let pending_reader = pending.clone();
+        tokio::spawn(async move {
+            loop {
+                let mut hdr = [0u8; 12];
+                if reader.read_exact(&mut hdr).await.is_err() {
+                    break;
+                }
+                let req_id = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                let meta_len = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+                let img_len = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+
+                let mut meta_buf = vec![0u8; meta_len];
+                if reader.read_exact(&mut meta_buf).await.is_err() {
+                    break;
+                }
+                let mut img_buf = vec![0u8; img_len];
+                if img_len > 0 && reader.read_exact(&mut img_buf).await.is_err() {
+                    break;
+                }
+
+                let parsed = serde_json::from_slice::<DaemonCrawlMeta>(&meta_buf)
+                    .context("Invalid DaemonCrawlMeta JSON")
+                    .map(|meta| DaemonCrawlResult {
+                        meta,
+                        screenshot_bytes: img_buf,
+                    });
+
+                if let Some(waiter) = pending_reader
+                    .lock()
+                    .ok()
+                    .and_then(|mut m| m.remove(&req_id))
+                {
+                    let _ = waiter.send(parsed);
+                }
+            }
+        });
+
+        Ok(Arc::new(Self {
+            next_id: AtomicU32::new(1),
+            tx,
+            pending,
+        }))
+    }
+
+    pub async fn crawl(&self, req: &DaemonCrawlRequest) -> Result<DaemonCrawlResult> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let body = serde_json::to_vec(req)?;
+        let mut pkt = Vec::with_capacity(8 + body.len());
+        pkt.extend_from_slice(&id.to_be_bytes());
+        pkt.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        pkt.extend_from_slice(&body);
+
+        let (otx, orx) = oneshot::channel();
+        self.pending
+            .lock()
+            .map_err(|_| anyhow!("DaemonClient pending map poisoned"))?
+            .insert(id, otx);
+        self.tx
+            .send(pkt)
+            .map_err(|_| anyhow!("DaemonClient writer closed"))?;
+
+        orx.await.context("DaemonClient response channel dropped")?
+    }
+}

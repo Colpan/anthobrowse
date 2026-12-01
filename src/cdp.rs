@@ -1,0 +1,271 @@
+use anyhow::{anyhow, Context, Result};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
+
+struct TrackerState {
+    in_flight: HashSet<String>,
+    last_activity: Instant,
+}
+
+pub struct SessionNetworkTracker {
+    state: Mutex<TrackerState>,
+}
+
+impl Default for SessionNetworkTracker {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(TrackerState {
+                in_flight: HashSet::new(),
+                last_activity: Instant::now(),
+            }),
+        }
+    }
+}
+
+impl SessionNetworkTracker {
+    fn update(&self, req_id: &str, started: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            if started {
+                guard.in_flight.insert(req_id.to_string());
+            } else {
+                guard.in_flight.remove(req_id);
+            }
+            guard.last_activity = Instant::now();
+        }
+    }
+
+    pub async fn wait_quiescent(
+        &self,
+        max_inflight: usize,
+        quiet_window: Duration,
+        max_wait: Duration,
+    ) {
+        let start = Instant::now();
+        loop {
+            let (inflight, quiet_for) = self
+                .state
+                .lock()
+                .map(|g| (g.in_flight.len(), g.last_activity.elapsed()))
+                .unwrap_or((0, Duration::ZERO));
+            if (inflight <= max_inflight && quiet_for >= quiet_window)
+                || start.elapsed() >= max_wait
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+/// Multiplexed Chrome DevTools Protocol client with 64 MB frames for synchronous screenshot payloads.
+pub struct CdpConnection {
+    next_id: AtomicU64,
+    tx: mpsc::UnboundedSender<Message>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    net_trackers: Arc<Mutex<HashMap<String, Arc<SessionNetworkTracker>>>>,
+}
+
+impl CdpConnection {
+    pub async fn discover_ws_url(host: &str, port: u16) -> Result<String> {
+        let probe = async {
+            let mut stream = TcpStream::connect((host, port)).await?;
+            let req = format!("GET /json/version HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
+            stream.write_all(req.as_bytes()).await?;
+            let mut buf = [0u8; 16384];
+            let mut total = 0usize;
+            while total < buf.len() {
+                let n = stream.read(&mut buf[total..]).await?;
+                if n == 0 {
+                    break;
+                }
+                total += n;
+                let text = String::from_utf8_lossy(&buf[..total]);
+                if let Some((_, body)) = text.split_once("\r\n\r\n") {
+                    if let Ok(v) = serde_json::from_str::<Value>(body.trim()) {
+                        if let Some(ws) = v.get("webSocketDebuggerUrl").and_then(|s| s.as_str()) {
+                            return Ok::<Option<String>, std::io::Error>(Some(ws.to_string()));
+                        }
+                    }
+                }
+            }
+            Ok(None)
+        };
+
+        tokio::time::timeout(Duration::from_secs(3), probe)
+            .await
+            .context("Timed out querying /json/version on headless shell")?
+            .context("Failed reading /json/version")?
+            .ok_or_else(|| anyhow!("Missing webSocketDebuggerUrl in /json/version"))
+    }
+
+    pub async fn connect(ws_url: &str) -> Result<Arc<Self>> {
+        let ws_cfg = WebSocketConfig {
+            max_message_size: Some(64 * 1024 * 1024),
+            max_frame_size: Some(64 * 1024 * 1024),
+            ..Default::default()
+        };
+
+        let (ws_stream, _) =
+            tokio_tungstenite::connect_async_with_config(ws_url, Some(ws_cfg), true)
+                .await
+                .with_context(|| format!("Failed connecting CDP WebSocket to {ws_url}"))?;
+
+        let (mut write, mut read) = ws_stream.split();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let net_trackers: Arc<Mutex<HashMap<String, Arc<SessionNetworkTracker>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                if write.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let pending_reader = pending.clone();
+        let trackers_reader = net_trackers.clone();
+        tokio::spawn(async move {
+            while let Some(Ok(msg)) = read.next().await {
+                let Message::Text(txt) = msg else { continue };
+                let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+                    continue;
+                };
+                if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
+                    if let Some(waiter) = pending_reader.lock().ok().and_then(|mut m| m.remove(&id))
+                    {
+                        let _ = waiter.send(val);
+                    }
+                } else if let (Some(method), Some(sid)) = (
+                    val.get("method").and_then(|s| s.as_str()),
+                    val.get("sessionId").and_then(|s| s.as_str()),
+                ) {
+                    dispatch_network_event(&trackers_reader, sid, method, &val);
+                }
+            }
+        });
+
+        Ok(Arc::new(Self {
+            next_id: AtomicU64::new(1),
+            tx,
+            pending,
+            net_trackers,
+        }))
+    }
+
+    pub fn register_network_tracker(&self, session_id: &str) -> Arc<SessionNetworkTracker> {
+        let tracker = Arc::new(SessionNetworkTracker::default());
+        if let Ok(mut map) = self.net_trackers.lock() {
+            map.insert(session_id.to_string(), tracker.clone());
+        }
+        tracker
+    }
+
+    pub fn unregister_network_tracker(&self, session_id: &str) {
+        if let Ok(mut map) = self.net_trackers.lock() {
+            map.remove(session_id);
+        }
+    }
+
+    pub async fn call(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> Result<Value> {
+        self.call_timeout(method, params, session_id, Duration::from_secs(20))
+            .await
+    }
+
+    pub async fn call_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        timeout_dur: Duration,
+    ) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut payload = json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Some(sid) = session_id {
+            payload["sessionId"] = Value::String(sid.to_string());
+        }
+
+        let (otx, orx) = oneshot::channel();
+        self.pending
+            .lock()
+            .map_err(|_| anyhow!("CDP pending map poisoned"))?
+            .insert(id, otx);
+        self.tx
+            .send(Message::Text(payload.to_string()))
+            .map_err(|_| anyhow!("CDP WebSocket writer closed"))?;
+
+        let resp = match tokio::time::timeout(timeout_dur, orx).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(_)) => return Err(anyhow!("CDP response channel dropped on {method}")),
+            Err(_) => {
+                if let Ok(mut m) = self.pending.lock() {
+                    m.remove(&id);
+                }
+                return Err(anyhow!("CDP timeout ({timeout_dur:?}) on {method}"));
+            }
+        };
+
+        if let Some(err) = resp.get("error") {
+            return Err(anyhow!("CDP error on {method}: {err}"));
+        }
+        Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+    }
+}
+
+fn dispatch_network_event(
+    trackers: &Arc<Mutex<HashMap<String, Arc<SessionNetworkTracker>>>>,
+    session_id: &str,
+    method: &str,
+    val: &Value,
+) {
+    let Some(tracker) = trackers
+        .lock()
+        .ok()
+        .and_then(|map| map.get(session_id).cloned())
+    else {
+        return;
+    };
+    let Some(req_id) = val.pointer("/params/requestId").and_then(|s| s.as_str()) else {
+        return;
+    };
+
+    match method {
+        "Network.requestWillBeSent" => {
+            let rtype = val
+                .pointer("/params/type")
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            let url = val
+                .pointer("/params/request/url")
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            if matches!(rtype, "WebSocket" | "EventSource" | "Ping") || url.starts_with("data:") {
+                return;
+            }
+            tracker.update(req_id, true);
+        }
+        "Network.loadingFinished" | "Network.loadingFailed" | "Network.requestServedFromCache" => {
+            tracker.update(req_id, false);
+        }
+        _ => {}
+    }
+}
