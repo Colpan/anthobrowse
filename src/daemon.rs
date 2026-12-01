@@ -17,7 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DaemonScreenshotSpec {
     #[serde(default = "default_png")]
     pub format: String,
@@ -33,6 +33,20 @@ pub struct DaemonScreenshotSpec {
     pub scroll_to: Option<ScrollTarget>,
     #[serde(default)]
     pub selector_clip: Option<String>,
+}
+
+impl Default for DaemonScreenshotSpec {
+    fn default() -> Self {
+        Self {
+            format: default_png(),
+            quality: default_quality(),
+            strip_overlays: false,
+            hydrate_blocked_images: true,
+            full_page: false,
+            scroll_to: None,
+            selector_clip: None,
+        }
+    }
 }
 
 impl DaemonScreenshotSpec {
@@ -72,7 +86,7 @@ pub struct DaemonScreenshotSlice {
     pub byte_len: usize,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DaemonCrawlRequest {
     #[serde(default)]
     pub url: String,
@@ -92,6 +106,8 @@ pub struct DaemonCrawlRequest {
     pub force_dynamic: Option<DynamicLoadOptions>,
     #[serde(default)]
     pub accelerate_timers: bool,
+    #[serde(default = "default_true")]
+    pub block_media_during_crawl: bool,
     #[serde(default)]
     pub block_fonts: bool,
     #[serde(default)]
@@ -111,7 +127,37 @@ pub struct DaemonCrawlRequest {
     #[serde(default)]
     pub steps: Vec<CrawlStep>,
     #[serde(default)]
+    pub strict_steps: bool,
+    #[serde(default)]
     pub screenshot: Option<DaemonScreenshotSpec>,
+}
+
+impl Default for DaemonCrawlRequest {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            selectors: Vec::new(),
+            ready_js: None,
+            ready_selector: None,
+            extract_js: None,
+            extract_visible: None,
+            extract_html: None,
+            force_dynamic: None,
+            accelerate_timers: false,
+            block_media_during_crawl: true,
+            block_fonts: false,
+            block_trackers: false,
+            navigation_timeout_ms: None,
+            ready_timeout_ms: None,
+            proxy: None,
+            proxy_bypass_list: None,
+            extra_blocked_urls: Vec::new(),
+            capture_url_patterns: Vec::new(),
+            steps: Vec::new(),
+            strict_steps: false,
+            screenshot: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -256,21 +302,15 @@ async fn execute_crawl_request(
     let run = async {
         let proxy = req.proxy.as_deref().map(UpstreamProxy::parse).transpose()?;
         let has_captures = !req.capture_url_patterns.is_empty();
-        let accelerate_timers = req.accelerate_timers
-            || req.force_dynamic.is_some()
-            || req
-                .steps
-                .iter()
-                .any(|s| matches!(s, CrawlStep::ForceDynamic { .. }));
         let defaults = SessionOptions::default();
         let sess = engine
             .new_session(SessionOptions {
                 proxy,
                 stealth: None,
-                block_media_during_crawl: true,
+                block_media_during_crawl: req.block_media_during_crawl,
                 block_fonts: req.block_fonts,
                 block_trackers: req.block_trackers,
-                accelerate_timers,
+                accelerate_timers: req.accelerate_timers,
                 proxy_bypass_list: req.proxy_bypass_list.unwrap_or_default(),
                 navigation_timeout_ms: req
                     .navigation_timeout_ms
@@ -342,7 +382,9 @@ async fn execute_crawl_request(
                 img_bytes,
             )
         } else {
-            let (steps_out, raw_shots) = sess.run_steps(&req.steps).await?;
+            let (steps_out, raw_shots) = sess
+                .run_steps_with_options(&req.steps, req.strict_steps)
+                .await?;
             let mut slices = Vec::with_capacity(raw_shots.len());
             let total_bytes: usize = raw_shots.iter().map(Vec::len).sum();
             let mut packed = Vec::with_capacity(total_bytes);

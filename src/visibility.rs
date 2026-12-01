@@ -110,8 +110,9 @@ pub struct HtmlExtractOptions {
     /// Inline accessible same-origin `<iframe>` documents inside `<template data-anthobrowse-frame="same-origin">`.
     #[serde(default = "default_true")]
     pub include_iframes: bool,
-    /// Omit transient fixed/sticky cookie banners & modals from `visible_html`.
-    #[serde(default = "default_true")]
+    /// Omit transient fixed/sticky cookie banners & modals from `visible_html` (default `false` so
+    /// concession popovers and visible dialogs stay in `visible_html`, matching `visible_page`).
+    #[serde(default)]
     pub strip_overlays_from_visible_html: bool,
     /// Keep visible content covered underneath transient overlays in `visible_html`.
     #[serde(default = "default_true")]
@@ -128,7 +129,7 @@ impl Default for HtmlExtractOptions {
             include_visible_html: false,
             include_shadow_dom: true,
             include_iframes: true,
-            strip_overlays_from_visible_html: true,
+            strip_overlays_from_visible_html: false,
             include_under_overlay: true,
             compact_attributes: false,
         }
