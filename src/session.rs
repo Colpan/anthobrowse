@@ -193,6 +193,8 @@ pub struct StepOutput {
     pub step_index: usize,
     pub action: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extracted: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible_page: Option<VisiblePageExtraction>,
@@ -209,6 +211,7 @@ impl StepOutput {
         Self {
             step_index,
             action: action.to_string(),
+            error: None,
             extracted: None,
             visible_page: None,
             html_result: None,
@@ -221,7 +224,7 @@ impl StepOutput {
 /// Controls how `force_dynamic_load` triggers scroll-gated, CSS-animated, and network-deferred content at 0 FPS.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DynamicLoadOptions {
-    /// Forces CSS `transition-duration` and `animation-duration` to `0.001s` so fade-ins snap immediately to `opacity: 1`.
+    /// Snaps CSS `transition-duration` to `0.001s` so scroll-reveal fades finish immediately without breaking animations.
     #[serde(default = "default_true_dl")]
     pub snap_css_transitions: bool,
     /// Steps down `document.documentElement.scrollHeight` with paintless ticks to trigger `IntersectionObserver` & `scroll` listeners.
@@ -230,7 +233,7 @@ pub struct DynamicLoadOptions {
     /// Maximum viewport-sized scroll steps during `scroll_sweep` (caps work on ultra-long pages).
     #[serde(default = "default_scroll_steps")]
     pub max_scroll_steps: usize,
-    /// Maximum milliseconds to wait for newly triggered XHR/Fetch requests to settle after scroll/timer forcing.
+    /// Maximum milliseconds to wait for newly triggered XHR/Fetch requests to settle after scroll forcing.
     #[serde(default = "default_settle_ms")]
     pub network_settle_ms: u64,
 }
@@ -242,7 +245,7 @@ fn default_scroll_steps() -> usize {
     14
 }
 fn default_settle_ms() -> u64 {
-    650
+    1200
 }
 
 impl Default for DynamicLoadOptions {
@@ -251,7 +254,7 @@ impl Default for DynamicLoadOptions {
             snap_css_transitions: true,
             scroll_sweep: true,
             max_scroll_steps: 14,
-            network_settle_ms: 650,
+            network_settle_ms: 1200,
         }
     }
 }
@@ -608,7 +611,9 @@ impl CrawlSession {
             "document.readyState === 'complete' && !!document.body && (document.body.children.length > 0)".to_string()
         };
 
-        let deadline = Instant::now() + Duration::from_millis(self.ready_timeout_ms);
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(self.ready_timeout_ms);
+        let fallback_after = Duration::from_millis((self.ready_timeout_ms / 2).max(4000));
         let mut prev_dom_count = 0u64;
         let mut stable_checks = 0u32;
         let mut step = 0usize;
@@ -623,7 +628,7 @@ impl CrawlSession {
             }
             if ready_js_expr.is_none()
                 && ready_selector.is_none()
-                && step >= 12
+                && start.elapsed() >= fallback_after
                 && step.is_multiple_of(5)
             {
                 if let Ok(cnt_val) = self.evaluate("document.querySelectorAll('*').length").await {
@@ -643,6 +648,11 @@ impl CrawlSession {
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
 
+        if ready_js_expr.is_none() && ready_selector.is_none() {
+            self.net_tracker
+                .wait_quiescent(1, Duration::from_millis(250), Duration::from_millis(1200))
+                .await;
+        }
         let _ = self.tick_paintless(1).await;
         Ok(())
     }
@@ -724,7 +734,7 @@ impl CrawlSession {
                         if (!document.getElementById('__anthobrowse_instant_css')) {
                             const st = document.createElement('style');
                             st.id = '__anthobrowse_instant_css';
-                            st.textContent = '*, *::before, *::after { transition-duration: 0.001s !important; transition-delay: 0s !important; animation-duration: 0.001s !important; animation-delay: 0s !important; scroll-behavior: auto !important; }';
+                            st.textContent = '*, *::before, *::after { transition-duration: 0.001s !important; transition-delay: 0s !important; scroll-behavior: auto !important; }';
                             (document.head || document.documentElement).appendChild(st);
                         }
                     })()"#,
@@ -779,23 +789,24 @@ impl CrawlSession {
             self.net_tracker
                 .wait_quiescent(
                     1,
-                    Duration::from_millis(150),
+                    Duration::from_millis(300),
                     Duration::from_millis(opts.network_settle_ms),
                 )
                 .await;
-            let _ = self.tick_paintless(1).await;
+            let _ = self.tick_paintless(2).await;
         }
 
         Ok(())
     }
 
-    /// **On-Demand Single-Frame Paint (Viewport or Full Page):**
-    /// 1. Scrolls to `scroll_to` (or auto-scrolls `selector_clip` into view; resets to top when `full_page` is set).
+    /// **On-Demand Viewport or Distortion-Free Full-Page Capture:**
+    /// 1. Positions viewport (resets to `(0, 0)` when `full_page` is set).
     /// 2. Optionally strips transient modals/sticky headers (`strip_overlays`).
-    /// 3. Hydrates blocked `<img>` elements (only intersecting viewport unless `full_page` is true).
-    /// 4. Paints **one single frame** (`HeadlessExperimental.beginFrame` or `Page.captureScreenshot` in `HeadedChrome`),
-    ///    using temporary full-document device metrics when `full_page` is set under `HeadlessShell0Fps`.
-    /// 5. Restores viewport metrics + blocked URL rules and returns to **0 FPS**.
+    /// 3. Hydrates blocked `<img>` (`decode()`) AND visible CSS `background-image` URLs (`hydrate_blocked_images`).
+    /// 4. Under `HeadlessShell0Fps`: captures a `1920x1080` single frame (with damage-bump retry if empty),
+    ///    or stitches `1920x1080` tiles for `full_page: true` without resizing `100vh` / displacing modals.
+    ///    Under `HeadedChrome`: captures via `Page.captureScreenshot` with `captureBeyondViewport`.
+    /// 5. Restores scroll/fixed elements/URL blocks and returns to **0 FPS**.
     pub async fn capture_screenshot(&self, opts: ScreenshotOptions) -> Result<Vec<u8>> {
         if let Some(ref target) = opts.scroll_to {
             self.scroll_to_spot(target).await?;
@@ -844,145 +855,47 @@ impl CrawlSession {
                 )
                 .await?;
 
-            let hydrate_all = opts.full_page;
-            let wait_ms = if hydrate_all { 2200 } else { 1500 };
-            let reload_imgs_js = format!(
-                r#"(() => {{
-                    const HYDRATE_ALL = {hydrate_all};
-                    {DEEP_QUERY_HELPERS_JS}
-                    const imgs = deepQuerySelectorAll('img', document, 0);
-                    return Promise.race([
-                        Promise.all(imgs.map(img => {{
-                            const src = img.getAttribute('src');
-                            if (!src) return Promise.resolve();
-                            if (!HYDRATE_ALL) {{
-                                const r = getViewportRect(img);
-                                const vh = window.innerHeight || 1080;
-                                const vw = window.innerWidth || 1920;
-                                if (r.bottom < -64 || r.top > vh + 64 || r.right < -64 || r.left > vw + 64) {{
-                                    return Promise.resolve();
-                                }}
-                            }}
-                            if (img.complete && img.naturalWidth > 0) return Promise.resolve();
-                            return new Promise(res => {{
-                                img.onload = () => res();
-                                img.onerror = () => res();
-                                img.src = src;
-                            }});
-                        }})),
-                        new Promise(res => setTimeout(res, {wait_ms}))
-                    ]);
-                }})()"#
-            );
-            let _ = self.evaluate(&reload_imgs_js).await;
-            let _ = self.tick_paintless(1).await;
+            self.hydrate_images_and_css_bg(opts.full_page).await;
         }
 
         let (fmt_str, quality_val) = match opts.format {
             ImageFormat::Png => ("png", None),
             ImageFormat::Jpeg(q) => ("jpeg", Some(q.clamp(1, 100))),
         };
-        let effective_fmt = if opts.selector_clip.is_some() {
+        let effective_fmt = if opts.selector_clip.is_some()
+            || (opts.full_page && self.worker.is_begin_frame_controlled)
+        {
             "png"
         } else {
             fmt_str
         };
 
-        let mut resized_for_full_page = false;
-        let capture_result: Result<Vec<u8>> = async {
-            if self.worker.is_begin_frame_controlled {
-                if opts.full_page {
-                    let dims = self
-                        .evaluate(
-                            r#"(() => ({
-                                w: Math.max(1920, Math.min(16384, Math.ceil(document.documentElement.scrollWidth || 1920))),
-                                h: Math.max(1080, Math.min(16384, Math.ceil(Math.max(
-                                    document.body ? document.body.scrollHeight : 0,
-                                    document.documentElement ? document.documentElement.scrollHeight : 0
-                                ))))
-                            }))()"#,
-                        )
-                        .await?;
-                    let fw = dims.get("w").and_then(|v| v.as_u64()).unwrap_or(1920);
-                    let fh = dims.get("h").and_then(|v| v.as_u64()).unwrap_or(1080);
-                    self.worker
-                        .cdp
-                        .call(
-                            "Emulation.setDeviceMetricsOverride",
-                            json!({
-                                "width": fw,
-                                "height": fh,
-                                "deviceScaleFactor": 1,
-                                "mobile": false
-                            }),
-                            Some(&self.session_id),
-                        )
-                        .await?;
-                    resized_for_full_page = true;
-                    let _ = self.tick_paintless(1).await;
-                }
-
-                let mut screenshot_spec = json!({ "format": effective_fmt });
-                if opts.selector_clip.is_none() {
-                    if let Some(q) = quality_val {
-                        screenshot_spec["quality"] = json!(q);
-                    }
-                }
-                let frame_res = {
-                    let _guard = self.worker.frame_lock.lock().await;
-                    self.worker
-                        .cdp
-                        .call_timeout(
-                            "HeadlessExperimental.beginFrame",
-                            json!({
-                                "noDisplayUpdates": false,
-                                "screenshot": screenshot_spec
-                            }),
-                            Some(&self.session_id),
-                            Duration::from_secs(20),
-                        )
-                        .await?
-                };
-                self.painted_frames.fetch_add(1, Ordering::Relaxed);
-                let b64 = frame_res
-                    .get("screenshotData")
-                    .and_then(|s| s.as_str())
-                    .ok_or_else(|| {
-                        anyhow!("beginFrame returned no screenshotData (raw={frame_res})")
-                    })?;
-                Ok(B64.decode(b64)?)
+        let capture_result: Result<Vec<u8>> = if self.worker.is_begin_frame_controlled {
+            if opts.full_page {
+                self.capture_stitched_full_page_png().await
             } else {
-                let mut params = json!({
-                    "format": effective_fmt,
-                    "fromSurface": true,
-                    "captureBeyondViewport": opts.full_page
-                });
-                if opts.selector_clip.is_none() {
-                    if let Some(q) = quality_val {
-                        params["quality"] = json!(q);
-                    }
-                }
-                let cap_res = self
-                    .worker
-                    .cdp
-                    .call_timeout(
-                        "Page.captureScreenshot",
-                        params,
-                        Some(&self.session_id),
-                        Duration::from_secs(20),
-                    )
-                    .await?;
-                self.painted_frames.fetch_add(1, Ordering::Relaxed);
-                let b64 = cap_res
-                    .get("data")
-                    .and_then(|s| s.as_str())
-                    .ok_or_else(|| {
-                        anyhow!("Page.captureScreenshot returned no data (raw={cap_res})")
-                    })?;
-                Ok(B64.decode(b64)?)
+                self.capture_single_viewport_frame(
+                    effective_fmt,
+                    if opts.selector_clip.is_none() {
+                        quality_val
+                    } else {
+                        None
+                    },
+                )
+                .await
             }
-        }
-        .await;
+        } else {
+            self.capture_chrome_page_screenshot(
+                effective_fmt,
+                if opts.selector_clip.is_none() {
+                    quality_val
+                } else {
+                    None
+                },
+                opts.full_page,
+            )
+            .await
+        };
 
         let final_bytes = match capture_result {
             Ok(full_bytes) => {
@@ -1014,18 +927,6 @@ impl CrawlSession {
             Err(e) => Err(e),
         };
 
-        if resized_for_full_page {
-            let _ = self
-                .worker
-                .cdp
-                .call(
-                    "Emulation.clearDeviceMetricsOverride",
-                    json!({}),
-                    Some(&self.session_id),
-                )
-                .await;
-        }
-
         if self.media_blocked && opts.hydrate_blocked_images {
             let restored = build_blocked_urls(
                 true,
@@ -1045,6 +946,241 @@ impl CrawlSession {
         }
 
         final_bytes
+    }
+
+    async fn hydrate_images_and_css_bg(&self, hydrate_all: bool) {
+        let wait_ms = if hydrate_all { 2400 } else { 1600 };
+        let reload_js = format!(
+            r#"(() => {{
+                const HYDRATE_ALL = {hydrate_all};
+                {DEEP_QUERY_HELPERS_JS}
+                const vh = window.innerHeight || 1080;
+                const vw = window.innerWidth || 1920;
+                const inBand = (el) => {{
+                    if (HYDRATE_ALL) return true;
+                    const r = getViewportRect(el);
+                    return !(r.bottom < -64 || r.top > vh + 64 || r.right < -64 || r.left > vw + 64);
+                }};
+
+                const tasks = [];
+                for (const img of deepQuerySelectorAll('img', document, 0)) {{
+                    const src = img.getAttribute('src') || img.currentSrc;
+                    if (!src || !inBand(img)) continue;
+                    if (img.complete && img.naturalWidth > 0) {{
+                        if (typeof img.decode === 'function') tasks.push(img.decode().catch(() => {{}}));
+                        continue;
+                    }}
+                    tasks.push(new Promise(res => {{
+                        img.onload = () => (typeof img.decode === 'function' ? img.decode().catch(() => {{}}).finally(res) : res());
+                        img.onerror = () => res();
+                        if (img.getAttribute('src')) img.src = img.getAttribute('src');
+                        else if (img.getAttribute('srcset')) img.srcset = img.getAttribute('srcset');
+                    }}));
+                }}
+
+                const bgTargets = [];
+                const bgUrls = new Set();
+                for (const el of deepQuerySelectorAll('*', document, 0)) {{
+                    if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE' || !inBand(el)) continue;
+                    const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+                    const bg = win.getComputedStyle(el).backgroundImage;
+                    if (!bg || bg === 'none' || !bg.includes('url(')) continue;
+                    let matched = false;
+                    const re = /url\(\s*["']?([^"')]+)["']?\s*\)/g;
+                    let m;
+                    while ((m = re.exec(bg)) !== null) {{
+                        const u = m[1];
+                        if (u && !u.startsWith('data:')) {{
+                            bgUrls.add(u);
+                            matched = true;
+                        }}
+                    }}
+                    if (matched) bgTargets.push(el);
+                }}
+
+                for (const u of bgUrls) {{
+                    tasks.push(new Promise(res => {{
+                        const probe = new Image();
+                        probe.onload = () => res();
+                        probe.onerror = () => res();
+                        probe.src = u;
+                    }}));
+                }}
+
+                return Promise.race([
+                    Promise.all(tasks),
+                    new Promise(res => setTimeout(res, {wait_ms}))
+                ]).then(() => {{
+                    for (const el of bgTargets) {{
+                        const prev = el.style.backgroundImage;
+                        el.style.backgroundImage = 'none';
+                        void el.offsetHeight;
+                        el.style.backgroundImage = prev;
+                    }}
+                }});
+            }})()"#
+        );
+        let _ = self.evaluate(&reload_js).await;
+        let _ = self.tick_paintless(1).await;
+    }
+
+    async fn capture_single_viewport_frame(
+        &self,
+        format: &str,
+        quality: Option<u8>,
+    ) -> Result<Vec<u8>> {
+        let mut screenshot_spec = json!({ "format": format });
+        if let Some(q) = quality {
+            screenshot_spec["quality"] = json!(q);
+        }
+
+        for attempt in 0..2 {
+            if attempt > 0 {
+                let _ = self
+                    .evaluate(
+                        "document.documentElement.setAttribute('data-ab-frame', String((window.__abFrameNonce = (window.__abFrameNonce || 0) + 1)))",
+                    )
+                    .await;
+                let _ = self.tick_paintless(1).await;
+            }
+            let frame_res = {
+                let _guard = self.worker.frame_lock.lock().await;
+                self.worker
+                    .cdp
+                    .call_timeout(
+                        "HeadlessExperimental.beginFrame",
+                        json!({
+                            "noDisplayUpdates": false,
+                            "screenshot": screenshot_spec
+                        }),
+                        Some(&self.session_id),
+                        Duration::from_secs(20),
+                    )
+                    .await?
+            };
+            self.painted_frames.fetch_add(1, Ordering::Relaxed);
+            if let Some(b64) = frame_res.get("screenshotData").and_then(|s| s.as_str()) {
+                return Ok(B64.decode(b64)?);
+            }
+        }
+
+        // Fallback if compositor declined `screenshotData` twice on a static frame
+        self.capture_chrome_page_screenshot(format, quality, false)
+            .await
+    }
+
+    async fn capture_chrome_page_screenshot(
+        &self,
+        format: &str,
+        quality: Option<u8>,
+        full_page: bool,
+    ) -> Result<Vec<u8>> {
+        let mut params = json!({
+            "format": format,
+            "fromSurface": true,
+            "captureBeyondViewport": full_page
+        });
+        if let Some(q) = quality {
+            params["quality"] = json!(q);
+        }
+        let cap_res = self
+            .worker
+            .cdp
+            .call_timeout(
+                "Page.captureScreenshot",
+                params,
+                Some(&self.session_id),
+                Duration::from_secs(20),
+            )
+            .await?;
+        self.painted_frames.fetch_add(1, Ordering::Relaxed);
+        let b64 = cap_res
+            .get("data")
+            .and_then(|s| s.as_str())
+            .ok_or_else(|| anyhow!("Page.captureScreenshot returned no data (raw={cap_res})"))?;
+        Ok(B64.decode(b64)?)
+    }
+
+    /// Captures a full-page PNG by stitching `1920x1080` viewport frames instead of resizing
+    /// device metrics height—keeping `100vh` heroes and `position: fixed` overlays undistorted.
+    async fn capture_stitched_full_page_png(&self) -> Result<Vec<u8>> {
+        let geom = self
+            .evaluate(
+                r#"(() => ({
+                    vh: Math.max(200, Math.round(window.innerHeight || 1080)),
+                    sh: Math.min(16384, Math.max(
+                        window.innerHeight || 1080,
+                        document.body ? document.body.scrollHeight : 0,
+                        document.documentElement ? document.documentElement.scrollHeight : 0
+                    ))
+                }))()"#,
+            )
+            .await?;
+        let vh = geom.get("vh").and_then(|v| v.as_u64()).unwrap_or(1080) as u32;
+        let total_h = (geom.get("sh").and_then(|v| v.as_u64()).unwrap_or(1080) as u32).max(vh);
+
+        let tile0 = self.capture_single_viewport_frame("png", None).await?;
+        if total_h <= vh {
+            return Ok(tile0);
+        }
+
+        let mut tiles: Vec<(Vec<u8>, u32)> = vec![(tile0, 0)];
+
+        // Hide fixed/sticky chrome & modals after tile 0 so they don't stamp across lower tiles
+        let _ = self
+            .evaluate(
+                r#"(() => {
+                    for (const el of document.querySelectorAll('*')) {
+                        const pos = getComputedStyle(el).position;
+                        if (pos === 'fixed' || pos === 'sticky') {
+                            el.setAttribute('data-ab-tile-hide', el.style.getPropertyValue('visibility') || '');
+                            el.style.setProperty('visibility', 'hidden', 'important');
+                        }
+                    }
+                })()"#,
+            )
+            .await;
+
+        let scroll_res: Result<()> = async {
+            let mut covered = vh;
+            while covered < total_h {
+                let target_y = covered.min(total_h.saturating_sub(vh));
+                let actual_y = self
+                    .evaluate(&format!(
+                        "(() => {{ window.scrollTo({{ left: 0, top: {target_y}, behavior: 'instant' }}); return Math.round(window.scrollY || 0); }})()"
+                    ))
+                    .await?
+                    .as_u64()
+                    .unwrap_or(target_y as u64) as u32;
+                let _ = self.tick_paintless(1).await;
+
+                let tile = self.capture_single_viewport_frame("png", None).await?;
+                let crop_top = covered.saturating_sub(actual_y).min(vh.saturating_sub(1));
+                let added = vh.saturating_sub(crop_top).max(1);
+                tiles.push((tile, crop_top));
+                covered = covered.saturating_add(added);
+            }
+            Ok(())
+        }
+        .await;
+
+        let _ = self
+            .evaluate(
+                r#"(() => {
+                    for (const el of document.querySelectorAll('[data-ab-tile-hide]')) {
+                        const orig = el.getAttribute('data-ab-tile-hide');
+                        el.removeAttribute('data-ab-tile-hide');
+                        if (orig) el.style.setProperty('visibility', orig);
+                        else el.style.removeProperty('visibility');
+                    }
+                    window.scrollTo({ left: 0, top: 0, behavior: 'instant' });
+                })()"#,
+            )
+            .await;
+        let _ = self.tick_paintless(1).await;
+
+        scroll_res?;
+        stitch_png_tiles(&tiles)
     }
 
     /// Fetches and clears captured XHR/Fetch response bodies matching `SessionOptions::capture_url_patterns`.
@@ -1097,181 +1233,204 @@ impl CrawlSession {
     }
 
     /// Executes an ordered sequence of stateful interactions, waits, extractions, and on-demand
-    /// screenshots inside this single isolated `CrawlSession` at 0 FPS.
+    /// screenshots inside this single isolated `CrawlSession` at 0 FPS. Post-navigation step
+    /// failures record `StepOutput::error` without discarding earlier HTML or screenshots.
     pub async fn run_steps(&self, steps: &[CrawlStep]) -> Result<(Vec<StepOutput>, Vec<Vec<u8>>)> {
+        self.run_steps_with_options(steps, false).await
+    }
+
+    pub async fn run_steps_with_options(
+        &self,
+        steps: &[CrawlStep],
+        strict: bool,
+    ) -> Result<(Vec<StepOutput>, Vec<Vec<u8>>)> {
         let mut outputs = Vec::with_capacity(steps.len());
         let mut screenshots = Vec::new();
+        let mut has_navigated = false;
 
         for (step_index, step) in steps.iter().enumerate() {
-            let mut out = StepOutput::new(step_index, "");
-            match step {
-                CrawlStep::Goto {
-                    url,
-                    ready_js,
-                    ready_selector,
-                } => {
-                    self.goto_ready(url, ready_js.as_deref(), ready_selector.as_deref())
-                        .await?;
-                    out.action = "goto".to_string();
-                }
-                CrawlStep::Click { selector } => {
-                    let clicked = self
-                        .evaluate(&format!(
-                            r#"(() => {{
-                                {DEEP_QUERY_HELPERS_JS}
-                                const el = deepQuerySelector({selector:?});
-                                if (!el) return false;
-                                el.scrollIntoView({{ behavior: 'instant', block: 'center' }});
-                                el.click();
-                                return true;
-                            }})()"#
-                        ))
-                        .await?;
-                    if clicked != Value::Bool(true) {
-                        return Err(anyhow!("Click target not found: {selector}"));
+            match self
+                .execute_single_step(step_index, step, &mut screenshots)
+                .await
+            {
+                Ok(out) => {
+                    if matches!(step, CrawlStep::Goto { .. }) {
+                        has_navigated = true;
                     }
-                    let _ = self.tick_paintless(2).await;
-                    self.net_tracker
-                        .wait_quiescent(1, Duration::from_millis(80), Duration::from_millis(500))
-                        .await;
+                    outputs.push(out);
+                }
+                Err(e) => {
+                    if strict || matches!(step, CrawlStep::Goto { .. }) || !has_navigated {
+                        return Err(e);
+                    }
+                    let mut out = StepOutput::new(step_index, step_action_name(step));
+                    out.error = Some(e.to_string());
+                    outputs.push(out);
+                }
+            }
+        }
+
+        Ok((outputs, screenshots))
+    }
+
+    async fn execute_single_step(
+        &self,
+        step_index: usize,
+        step: &CrawlStep,
+        screenshots: &mut Vec<Vec<u8>>,
+    ) -> Result<StepOutput> {
+        let mut out = StepOutput::new(step_index, step_action_name(step));
+        match step {
+            CrawlStep::Goto {
+                url,
+                ready_js,
+                ready_selector,
+            } => {
+                self.goto_ready(url, ready_js.as_deref(), ready_selector.as_deref())
+                    .await?;
+            }
+            CrawlStep::Click { selector } => {
+                let clicked = self
+                    .evaluate(&format!(
+                        r#"(() => {{
+                            {DEEP_QUERY_HELPERS_JS}
+                            const el = deepQuerySelector({selector:?});
+                            if (!el) return false;
+                            el.scrollIntoView({{ behavior: 'instant', block: 'center' }});
+                            el.click();
+                            return true;
+                        }})()"#
+                    ))
+                    .await?;
+                if clicked != Value::Bool(true) {
+                    return Err(anyhow!("Click target not found: {selector}"));
+                }
+                let _ = self.tick_paintless(2).await;
+                self.net_tracker
+                    .wait_quiescent(1, Duration::from_millis(80), Duration::from_millis(500))
+                    .await;
+                let _ = self.tick_paintless(1).await;
+            }
+            CrawlStep::Fill { selector, value } => {
+                let filled = self
+                    .evaluate(&format!(
+                        r#"(() => {{
+                            {DEEP_QUERY_HELPERS_JS}
+                            const el = deepQuerySelector({selector:?});
+                            if (!el) return false;
+                            const proto = el.tagName === 'TEXTAREA'
+                                ? HTMLTextAreaElement.prototype
+                                : HTMLInputElement.prototype;
+                            const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                            if (setter) setter.call(el, {value:?});
+                            else el.value = {value:?};
+                            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                            el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                            return true;
+                        }})()"#
+                    ))
+                    .await?;
+                if filled != Value::Bool(true) {
+                    return Err(anyhow!("Fill target not found: {selector}"));
+                }
+                let _ = self.tick_paintless(1).await;
+            }
+            CrawlStep::Select { selector, value } => {
+                let selected = self
+                    .evaluate(&format!(
+                        r#"(() => {{
+                            {DEEP_QUERY_HELPERS_JS}
+                            const el = deepQuerySelector({selector:?});
+                            if (!el) return false;
+                            el.value = {value:?};
+                            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                            el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                            return true;
+                        }})()"#
+                    ))
+                    .await?;
+                if selected != Value::Bool(true) {
+                    return Err(anyhow!("Select target not found: {selector}"));
+                }
+                let _ = self.tick_paintless(1).await;
+            }
+            CrawlStep::WaitForSelector {
+                selector,
+                timeout_ms,
+            } => {
+                let deadline = Instant::now() + Duration::from_millis(*timeout_ms);
+                let mut found = false;
+                let expr = format!(
+                    r#"(() => {{ {DEEP_QUERY_HELPERS_JS} return !!deepQuerySelector({selector:?}); }})()"#
+                );
+                while Instant::now() < deadline {
+                    if self.evaluate(&expr).await.ok() == Some(Value::Bool(true)) {
+                        found = true;
+                        break;
+                    }
                     let _ = self.tick_paintless(1).await;
-                    out.action = "click".to_string();
+                    tokio::time::sleep(Duration::from_millis(30)).await;
                 }
-                CrawlStep::Fill { selector, value } => {
-                    let filled = self
-                        .evaluate(&format!(
-                            r#"(() => {{
-                                {DEEP_QUERY_HELPERS_JS}
-                                const el = deepQuerySelector({selector:?});
-                                if (!el) return false;
-                                const proto = el.tagName === 'TEXTAREA'
-                                    ? HTMLTextAreaElement.prototype
-                                    : HTMLInputElement.prototype;
-                                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                                if (setter) setter.call(el, {value:?});
-                                else el.value = {value:?};
-                                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                                el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                                return true;
-                            }})()"#
-                        ))
-                        .await?;
-                    if filled != Value::Bool(true) {
-                        return Err(anyhow!("Fill target not found: {selector}"));
-                    }
-                    let _ = self.tick_paintless(1).await;
-                    out.action = "fill".to_string();
+                if !found {
+                    return Err(anyhow!(
+                        "WaitForSelector timed out after {timeout_ms}ms: {selector}"
+                    ));
                 }
-                CrawlStep::Select { selector, value } => {
-                    let selected = self
-                        .evaluate(&format!(
-                            r#"(() => {{
-                                {DEEP_QUERY_HELPERS_JS}
-                                const el = deepQuerySelector({selector:?});
-                                if (!el) return false;
-                                el.value = {value:?};
-                                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                                el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                                return true;
-                            }})()"#
-                        ))
-                        .await?;
-                    if selected != Value::Bool(true) {
-                        return Err(anyhow!("Select target not found: {selector}"));
-                    }
-                    let _ = self.tick_paintless(1).await;
-                    out.action = "select".to_string();
-                }
-                CrawlStep::WaitForSelector {
-                    selector,
-                    timeout_ms,
-                } => {
-                    let deadline = Instant::now() + Duration::from_millis(*timeout_ms);
-                    let mut found = false;
-                    let expr = format!(
-                        r#"(() => {{ {DEEP_QUERY_HELPERS_JS} return !!deepQuerySelector({selector:?}); }})()"#
-                    );
-                    while Instant::now() < deadline {
-                        if self.evaluate(&expr).await.ok() == Some(Value::Bool(true)) {
-                            found = true;
-                            break;
-                        }
-                        let _ = self.tick_paintless(1).await;
-                        tokio::time::sleep(Duration::from_millis(30)).await;
-                    }
-                    if !found {
-                        return Err(anyhow!(
-                            "WaitForSelector timed out after {timeout_ms}ms: {selector}"
-                        ));
-                    }
-                    out.action = "wait_for_selector".to_string();
-                }
-                CrawlStep::Sleep { ms } => {
-                    tokio::time::sleep(Duration::from_millis(*ms)).await;
-                    let _ = self.tick_paintless(1).await;
-                    out.action = "sleep".to_string();
-                }
-                CrawlStep::ScrollTo { target } => {
-                    self.scroll_to_spot(target).await?;
-                    out.action = "scroll_to".to_string();
-                }
-                CrawlStep::ForceDynamic { options } => {
-                    self.force_dynamic_load(options).await?;
-                    out.action = "force_dynamic".to_string();
-                }
-                CrawlStep::ExtractVisible { options } => {
-                    out.visible_page = Some(self.extract_visible(options.clone()).await?);
-                    out.action = "extract_visible".to_string();
-                }
-                CrawlStep::ExtractHtml { options } => {
-                    out.html_result = Some(self.extract_html(options.clone()).await?);
-                    out.action = "extract_html".to_string();
-                }
-                CrawlStep::QueryVisibility { selectors } => {
-                    let refs: Vec<&str> = selectors.iter().map(String::as_str).collect();
-                    out.visibility = self.query_visibility(&refs).await?;
-                    out.action = "query_visibility".to_string();
-                }
-                CrawlStep::Evaluate { expression } => {
-                    out.extracted = Some(self.evaluate(expression).await?);
-                    out.action = "evaluate".to_string();
-                }
-                CrawlStep::CaptureScreenshot {
-                    format,
-                    quality,
-                    strip_overlays,
-                    hydrate_blocked_images,
-                    full_page,
-                    scroll_to,
-                    selector_clip,
-                } => {
-                    let fmt = if format.eq_ignore_ascii_case("jpeg")
-                        || format.eq_ignore_ascii_case("jpg")
-                    {
+            }
+            CrawlStep::Sleep { ms } => {
+                tokio::time::sleep(Duration::from_millis(*ms)).await;
+                let _ = self.tick_paintless(1).await;
+            }
+            CrawlStep::ScrollTo { target } => {
+                self.scroll_to_spot(target).await?;
+            }
+            CrawlStep::ForceDynamic { options } => {
+                self.force_dynamic_load(options).await?;
+            }
+            CrawlStep::ExtractVisible { options } => {
+                out.visible_page = Some(self.extract_visible(options.clone()).await?);
+            }
+            CrawlStep::ExtractHtml { options } => {
+                out.html_result = Some(self.extract_html(options.clone()).await?);
+            }
+            CrawlStep::QueryVisibility { selectors } => {
+                let refs: Vec<&str> = selectors.iter().map(String::as_str).collect();
+                out.visibility = self.query_visibility(&refs).await?;
+            }
+            CrawlStep::Evaluate { expression } => {
+                out.extracted = Some(self.evaluate(expression).await?);
+            }
+            CrawlStep::CaptureScreenshot {
+                format,
+                quality,
+                strip_overlays,
+                hydrate_blocked_images,
+                full_page,
+                scroll_to,
+                selector_clip,
+            } => {
+                let fmt =
+                    if format.eq_ignore_ascii_case("jpeg") || format.eq_ignore_ascii_case("jpg") {
                         ImageFormat::Jpeg(*quality)
                     } else {
                         ImageFormat::Png
                     };
-                    let bytes = self
-                        .capture_screenshot(ScreenshotOptions {
-                            format: fmt,
-                            strip_overlays: *strip_overlays,
-                            hydrate_blocked_images: *hydrate_blocked_images,
-                            full_page: *full_page,
-                            scroll_to: scroll_to.clone(),
-                            selector_clip: selector_clip.clone(),
-                        })
-                        .await?;
-                    let idx = screenshots.len();
-                    screenshots.push(bytes);
-                    out.screenshot_index = Some(idx);
-                    out.action = "capture_screenshot".to_string();
-                }
+                let bytes = self
+                    .capture_screenshot(ScreenshotOptions {
+                        format: fmt,
+                        strip_overlays: *strip_overlays,
+                        hydrate_blocked_images: *hydrate_blocked_images,
+                        full_page: *full_page,
+                        scroll_to: scroll_to.clone(),
+                        selector_clip: selector_clip.clone(),
+                    })
+                    .await?;
+                let idx = screenshots.len();
+                screenshots.push(bytes);
+                out.screenshot_index = Some(idx);
             }
-            outputs.push(out);
         }
-
-        Ok((outputs, screenshots))
+        Ok(out)
     }
 
     pub async fn close(mut self) -> Result<()> {
@@ -1366,6 +1525,86 @@ fn crop_png_buffer(png_bytes: &[u8], x: u32, y: u32, w: u32, h: u32) -> Result<V
         writer.write_image_data(&cropped)?;
     }
     Ok(out)
+}
+
+fn stitch_png_tiles(tiles: &[(Vec<u8>, u32)]) -> Result<Vec<u8>> {
+    let mut width = 0u32;
+    let mut total_height = 0u32;
+    let mut rgba_rows = Vec::new();
+
+    for (tile_bytes, crop_top) in tiles {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(tile_bytes));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+        let mut reader = decoder.read_info()?;
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf)?;
+
+        if width == 0 {
+            width = info.width;
+        }
+        let tile_w = info.width.min(width);
+        let start_row = (*crop_top).min(info.height);
+        let keep_rows = info.height.saturating_sub(start_row);
+        total_height = total_height.saturating_add(keep_rows);
+
+        match info.color_type {
+            png::ColorType::Rgba => {
+                let src_stride = info.width as usize * 4;
+                let copy_bytes = tile_w as usize * 4;
+                for row in start_row..info.height {
+                    let s = row as usize * src_stride;
+                    rgba_rows.extend_from_slice(&buf[s..s + copy_bytes]);
+                    if tile_w < width {
+                        rgba_rows.extend(std::iter::repeat_n(0u8, (width - tile_w) as usize * 4));
+                    }
+                }
+            }
+            png::ColorType::Rgb => {
+                let src_stride = info.width as usize * 3;
+                for row in start_row..info.height {
+                    let s = row as usize * src_stride;
+                    for px in 0..tile_w as usize {
+                        let o = s + px * 3;
+                        rgba_rows.extend_from_slice(&[buf[o], buf[o + 1], buf[o + 2], 255]);
+                    }
+                    if tile_w < width {
+                        rgba_rows.extend(std::iter::repeat_n(0u8, (width - tile_w) as usize * 4));
+                    }
+                }
+            }
+            other => {
+                return Err(anyhow!("Unsupported PNG tile color type: {other:?}"));
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width.max(1), total_height.max(1));
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&rgba_rows)?;
+    }
+    Ok(out)
+}
+
+fn step_action_name(step: &CrawlStep) -> &'static str {
+    match step {
+        CrawlStep::Goto { .. } => "goto",
+        CrawlStep::Click { .. } => "click",
+        CrawlStep::Fill { .. } => "fill",
+        CrawlStep::Select { .. } => "select",
+        CrawlStep::WaitForSelector { .. } => "wait_for_selector",
+        CrawlStep::Sleep { .. } => "sleep",
+        CrawlStep::ScrollTo { .. } => "scroll_to",
+        CrawlStep::ForceDynamic { .. } => "force_dynamic",
+        CrawlStep::ExtractVisible { .. } => "extract_visible",
+        CrawlStep::ExtractHtml { .. } => "extract_html",
+        CrawlStep::QueryVisibility { .. } => "query_visibility",
+        CrawlStep::Evaluate { .. } => "evaluate",
+        CrawlStep::CaptureScreenshot { .. } => "capture_screenshot",
+    }
 }
 
 fn build_blocked_urls(

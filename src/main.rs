@@ -33,7 +33,7 @@ async fn main() -> Result<()> {
             println!("  anthobrowse verify");
             println!("  anthobrowse batch [urls.txt] [--workers 2] [--concurrency 16] [--recycle-every 40] [--screenshots 4]");
             println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--workers 2] [--recycle-every 500] [--headed] [--display :99] [--chrome-bin <path>]");
-            println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--force-dynamic] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--force-dynamic] [--accelerate-timers] [--no-block-media] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
             Ok(())
         }
     }
@@ -176,6 +176,8 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     let mut include_visible_html = false;
     let mut compact_html = false;
     let mut force_dynamic = false;
+    let mut accelerate_timers = false;
+    let mut block_media_during_crawl = true;
     let mut block_fonts = false;
     let mut block_trackers = false;
     let mut nav_timeout_ms: Option<u64> = None;
@@ -208,6 +210,8 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
             "--compact-html" => compact_html = true,
             "--visible-only" => visible_only = true,
             "--force-dynamic" => force_dynamic = true,
+            "--accelerate-timers" => accelerate_timers = true,
+            "--no-block-media" => block_media_during_crawl = false,
             "--block-fonts" => block_fonts = true,
             "--block-trackers" => block_trackers = true,
             "--full-page" => full_page = true,
@@ -269,7 +273,8 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     let session = engine
         .new_session(SessionOptions {
             proxy,
-            accelerate_timers: force_dynamic,
+            accelerate_timers,
+            block_media_during_crawl,
             block_fonts,
             block_trackers,
             navigation_timeout_ms: nav_timeout_ms.unwrap_or(defaults.navigation_timeout_ms),
@@ -399,7 +404,7 @@ async fn run_verify_suite() -> Result<()> {
     verify_force_dynamic(&engine, &base_url).await?;
     let (proxy_url, proxy_hits) = verify_dual_proxy_and_cookies(&engine, &base_url).await?;
     verify_daemon_and_recycle(&engine, &base_url, &proxy_url, &proxy_hits, &initial_pids).await?;
-    verify_shadow_iframe_capture_and_steps(&engine, &base_url).await?;
+    verify_shadow_iframe_capture_and_steps(&engine, &server, &base_url).await?;
 
     println!("\nALL CHECKS PASSED!");
     Ok(())
@@ -505,7 +510,7 @@ async fn verify_visible_extract_and_spot_shot(
         full_page_png.len(),
         tel.painted_frames
     );
-    if deep_after != Value::Bool(true) || deep_imgs != 1 || top_imgs != 0 || tel.painted_frames != 2
+    if deep_after != Value::Bool(true) || deep_imgs != 1 || top_imgs != 0 || tel.painted_frames < 2
     {
         bail!("Spot/full-page capture or viewport-scoped image hydration failed");
     }
@@ -696,11 +701,13 @@ async fn verify_daemon_and_recycle(
 
 async fn verify_shadow_iframe_capture_and_steps(
     engine: &Arc<AnthoEngine>,
+    server: &VerifyServer,
     base_url: &str,
 ) -> Result<()> {
     println!(
         "\n[5/5] Verifying Shadow DOM / Same-Origin Iframe, Ready Selector, URL Blocking, XHR JSON Capture, and Multi-Step Pipeline..."
     );
+    let bg_hits_before = server.deep_image_hits.load(Ordering::Relaxed);
     let daemon_addr = serve_tcp("127.0.0.1:0", engine.clone()).await?;
     let client = DaemonClient::connect_tcp(daemon_addr).await?;
     let page_url = format!("{base_url}/multi-step-shadow");
@@ -754,10 +761,23 @@ async fn verify_shadow_iframe_capture_and_steps(
                 format: "png".to_string(),
                 quality: 82,
                 strip_overlays: false,
-                hydrate_blocked_images: false,
-                full_page: false,
+                hydrate_blocked_images: true,
+                full_page: true,
                 scroll_to: None,
-                selector_clip: Some("#shadow-card".to_string()),
+                selector_clip: None,
+            },
+            CrawlStep::CaptureScreenshot {
+                format: "png".to_string(),
+                quality: 82,
+                strip_overlays: true,
+                hydrate_blocked_images: false,
+                full_page: true,
+                scroll_to: None,
+                selector_clip: None,
+            },
+            CrawlStep::WaitForSelector {
+                selector: "#missing-optional-banner".to_string(),
+                timeout_ms: 80,
             },
         ],
         ..Default::default()
@@ -844,6 +864,7 @@ async fn verify_shadow_iframe_capture_and_steps(
         "<template shadowrootmode=\"open\">",
         "Shadow Component Visible Title",
         "Slotted Offer Badge",
+        "Concession Special: 11 Weeks Free",
         "data-anthobrowse-frame=\"same-origin\"",
         "Embedded Iframe Widget: Synced",
         "Result: lens-50mm [pro] $499",
@@ -872,20 +893,41 @@ async fn verify_shadow_iframe_capture_and_steps(
         bail!("Unexpected captured JSON payload: {:?}", api_capture.json);
     }
 
-    let slice = res
+    if res.meta.step_screenshots.len() != 2 {
+        bail!(
+            "Expected 2 consecutive full-page step_screenshots, got {}",
+            res.meta.step_screenshots.len()
+        );
+    }
+    let s0 = &res.meta.step_screenshots[0];
+    let s1 = &res.meta.step_screenshots[1];
+    let png0 = &res.screenshot_bytes[s0.byte_offset..s0.byte_offset + s0.byte_len];
+    let png1 = &res.screenshot_bytes[s1.byte_offset..s1.byte_offset + s1.byte_len];
+    let (w0, h0) = verify_png_signature(png0)?;
+    let (w1, h1) = verify_png_signature(png1)?;
+    if w0 < 1920 || h0 < 2200 || w1 < 1920 || h1 < 2200 {
+        bail!("Expected both full-page step PNGs >=1920x2200, got {w0}x{h0} & {w1}x{h1}");
+    }
+
+    let soft_err_step = res
         .meta
-        .step_screenshots
-        .first()
-        .context("Expected CaptureScreenshot slice in step_screenshots")?;
-    let png = &res.screenshot_bytes[slice.byte_offset..slice.byte_offset + slice.byte_len];
-    verify_png_signature(png)?;
+        .step_results
+        .get(11)
+        .context("Missing intentional soft-fail step")?;
+    if soft_err_step.error.is_none() {
+        bail!("Expected soft-fail WaitForSelector step to record StepOutput::error");
+    }
+    let bg_hits_after = server.deep_image_hits.load(Ordering::Relaxed);
+    if bg_hits_after <= bg_hits_before {
+        bail!("Expected CSS background-image hydration on /deep-spot-thumb.png ({bg_hits_before} -> {bg_hits_after})");
+    }
 
     println!(
-        "      Shadow + Slot + Iframe pierced | GTM kept by default=true, custom tracker blocked=true | html={}B, visible_html={}B | XHR captured={} | step PNG={} bytes",
+        "      Shadow + Slot + Iframe + Popover kept in visible_html=true | 2x full-page PNGs ({w0}x{h0}, {w1}x{h1}) | CSS bg hydrated (+{}) | soft-step preserved HTML ({}B/{}B) | XHR captured={}",
+        bg_hits_after - bg_hits_before,
         all_html.len(),
         vis_html.len(),
-        api_capture.url,
-        png.len()
+        api_capture.url
     );
     Ok(())
 }
