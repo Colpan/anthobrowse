@@ -1,6 +1,6 @@
 use crate::cdp::SessionNetworkTracker;
 use crate::engine::{CachedContextGuard, ShellWorker};
-use crate::proxy::{LocalProxyBridge, UpstreamProxy};
+use crate::proxy::{LocalProxyBridge, ProxyStatsSnapshot, UpstreamProxy};
 use crate::stealth::{apply_stealth_to_session, install_runtime_observers, StealthProfile};
 use crate::visibility::{
     build_html_extract_js, build_visibility_query_js, build_visible_extract_js, ElementVisibility,
@@ -74,6 +74,8 @@ pub struct SessionOptions {
     pub block_trackers: bool,
     pub accelerate_timers: bool,
     pub proxy_bypass_list: String,
+    /// Upstream proxy CONNECT/handshake timeout in milliseconds (default `20_000`).
+    pub proxy_connect_timeout_ms: u64,
     /// Navigation CDP timeout in milliseconds (default `45_000` for slow residential proxies).
     pub navigation_timeout_ms: u64,
     /// DOM/selector readiness loop timeout in milliseconds (default `15_000`).
@@ -112,6 +114,7 @@ impl Default for SessionOptions {
             block_trackers: false,
             accelerate_timers: false,
             proxy_bypass_list: String::new(),
+            proxy_connect_timeout_ms: 20_000,
             navigation_timeout_ms: 45_000,
             ready_timeout_ms: 15_000,
             extra_blocked_urls: Vec::new(),
@@ -403,6 +406,7 @@ pub struct CrawlSession {
     fail_fast_on_not_found: bool,
     net_tracker: Arc<SessionNetworkTracker>,
     _proxy_bridge: Option<Arc<LocalProxyBridge>>,
+    proxy_stats_baseline: Option<ProxyStatsSnapshot>,
     _context_guard: Option<Arc<CachedContextGuard>>,
     _worker_permit: Option<OwnedSemaphorePermit>,
     slot_available: Option<Arc<Notify>>,
@@ -424,7 +428,13 @@ impl CrawlSession {
         slot_available: Option<Arc<Notify>>,
     ) -> Result<(Self, String, Option<Arc<LocalProxyBridge>>)> {
         let proxy_bridge = match opts.proxy.clone() {
-            Some(up) => Some(Arc::new(LocalProxyBridge::start(up).await?)),
+            Some(up) => Some(Arc::new(
+                LocalProxyBridge::start_with_timeout(
+                    up,
+                    Duration::from_millis(opts.proxy_connect_timeout_ms.max(1000)),
+                )
+                .await?,
+            )),
             None => None,
         };
 
@@ -565,6 +575,8 @@ impl CrawlSession {
                 .await?;
         }
 
+        let proxy_stats_baseline = proxy_bridge.as_ref().map(|b| b.stats());
+
         Ok(Self {
             worker,
             browser_context_id,
@@ -583,6 +595,7 @@ impl CrawlSession {
             fail_fast_on_not_found: opts.fail_fast_on_not_found,
             net_tracker,
             _proxy_bridge: proxy_bridge,
+            proxy_stats_baseline,
             _context_guard: None,
             _worker_permit: worker_permit,
             slot_available,
@@ -604,6 +617,26 @@ impl CrawlSession {
         let (network_requests, network_encoded_bytes, main_status_code, final_url) =
             self.net_tracker.summary();
         let proxy_stats = self._proxy_bridge.as_ref().map(|b| b.stats());
+        let proxy_errors = match (&proxy_stats, &self.proxy_stats_baseline) {
+            (Some(cur), Some(base)) => cur.tunnel_failures.saturating_sub(base.tunnel_failures),
+            (Some(cur), None) => cur.tunnel_failures,
+            _ => 0,
+        };
+        let new_tunnels = match (&proxy_stats, &self.proxy_stats_baseline) {
+            (Some(cur), Some(base)) => cur.tunnel_attempts > base.tunnel_attempts,
+            (Some(cur), None) => cur.tunnel_attempts > 0,
+            _ => false,
+        };
+        let proxy_connect_ms = if new_tunnels {
+            proxy_stats.as_ref().and_then(|s| s.last_connect_ms)
+        } else {
+            None
+        };
+        let proxy_last_error = if proxy_errors > 0 {
+            proxy_stats.and_then(|s| s.last_error)
+        } else {
+            None
+        };
         let blocked_by = self.blocked_by.lock().ok().and_then(|g| g.clone());
         SessionTelemetry {
             worker_seq: self.worker.worker_seq,
@@ -614,9 +647,9 @@ impl CrawlSession {
             final_url,
             network_requests,
             network_encoded_bytes,
-            proxy_connect_ms: proxy_stats.as_ref().and_then(|s| s.last_connect_ms),
-            proxy_errors: proxy_stats.as_ref().map(|s| s.tunnel_failures).unwrap_or(0),
-            proxy_last_error: proxy_stats.and_then(|s| s.last_error),
+            proxy_connect_ms,
+            proxy_errors,
+            proxy_last_error,
             context_reused: self.context_reused,
             context_key: self.context_key.clone(),
             blocked_by,

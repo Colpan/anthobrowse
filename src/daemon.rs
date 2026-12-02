@@ -133,6 +133,8 @@ pub struct DaemonCrawlRequest {
     #[serde(default)]
     pub proxy_bypass_list: Option<String>,
     #[serde(default)]
+    pub proxy_connect_timeout_ms: Option<u64>,
+    #[serde(default)]
     pub context_key: Option<String>,
     #[serde(default)]
     pub context_ttl_secs: Option<u64>,
@@ -175,6 +177,7 @@ impl Default for DaemonCrawlRequest {
             fail_fast_on_not_found: false,
             proxy: None,
             proxy_bypass_list: None,
+            proxy_connect_timeout_ms: None,
             context_key: None,
             context_ttl_secs: None,
             clear_cookies_on_reuse: false,
@@ -343,6 +346,9 @@ async fn execute_crawl_request(
             block_trackers: req.block_trackers,
             accelerate_timers: req.accelerate_timers,
             proxy_bypass_list: req.proxy_bypass_list.unwrap_or_default(),
+            proxy_connect_timeout_ms: req
+                .proxy_connect_timeout_ms
+                .unwrap_or(defaults.proxy_connect_timeout_ms),
             navigation_timeout_ms: req
                 .navigation_timeout_ms
                 .unwrap_or(defaults.navigation_timeout_ms),
