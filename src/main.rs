@@ -413,7 +413,7 @@ async fn run_verify_suite() -> Result<()> {
 
     let initial_pids = engine.worker_pids().await;
     println!(
-        "[1/6] Launched `chrome-headless-shell` ({}) — Initial PID: {:?}",
+        "[1/7] Launched `chrome-headless-shell` ({}) — Initial PID: {:?}",
         engine.chrome_version().await,
         initial_pids
     );
@@ -424,6 +424,7 @@ async fn run_verify_suite() -> Result<()> {
     verify_daemon_and_recycle(&engine, &base_url, &proxy_url, &proxy_hits, &initial_pids).await?;
     verify_shadow_iframe_capture_and_steps(&engine, &server, &base_url).await?;
     verify_context_reuse_and_telemetry(&base_url, &proxy_url).await?;
+    verify_block_fast_fail_and_adaptive_settle(&base_url).await?;
 
     println!("\nALL CHECKS PASSED!");
     Ok(())
@@ -434,7 +435,7 @@ async fn verify_visible_extract_and_spot_shot(
     server: &VerifyServer,
     base_url: &str,
 ) -> Result<()> {
-    println!("\n[2/6] Verifying 0-FPS Visible-Only Extraction + Below-the-Fold Spot Screenshot...");
+    println!("\n[2/7] Verifying 0-FPS Visible-Only Extraction + Below-the-Fold Spot Screenshot...");
     let suite_url = format!("{base_url}/suite");
     let sess = engine.new_session(SessionOptions::default()).await?;
     sess.goto(&suite_url, Some("window.__HYDRATED__ === true"))
@@ -601,7 +602,7 @@ async fn verify_dual_proxy_and_cookies(
     engine: &Arc<AnthoEngine>,
     base_url: &str,
 ) -> Result<(String, Arc<std::sync::atomic::AtomicU64>)> {
-    println!("\n[3/6] Verifying Simultaneous HTTP + SOCKS5 Proxies & Cookie/Storage Isolation...");
+    println!("\n[3/7] Verifying Simultaneous HTTP + SOCKS5 Proxies & Cookie/Storage Isolation...");
     let (addr_a, hits_a) = start_mock_authenticated_proxy("user1:pass1").await?;
     let (addr_b, hits_b) = start_mock_socks5_proxy("user2", "pass2").await?;
     let proxy_a = format!("http://user1:pass1@127.0.0.1:{}", addr_a.port());
@@ -667,7 +668,7 @@ async fn verify_daemon_and_recycle(
     proxy_hits: &Arc<std::sync::atomic::AtomicU64>,
     initial_pids: &[u32],
 ) -> Result<()> {
-    println!("\n[4/6] Verifying Multiplexed Binary Daemon + Zero-Downtime Auto-Recycle...");
+    println!("\n[4/7] Verifying Multiplexed Binary Daemon + Zero-Downtime Auto-Recycle...");
     let daemon_addr = serve_tcp("127.0.0.1:0", engine.clone()).await?;
     let client = DaemonClient::connect_tcp(daemon_addr).await?;
     let suite_url = format!("{base_url}/suite");
@@ -747,7 +748,7 @@ async fn verify_shadow_iframe_capture_and_steps(
     base_url: &str,
 ) -> Result<()> {
     println!(
-        "\n[5/6] Verifying Shadow DOM / Same-Origin Iframe, Ready Selector, URL Blocking, XHR JSON Capture, and Multi-Step Pipeline..."
+        "\n[5/7] Verifying Shadow DOM / Same-Origin Iframe, Ready Selector, URL Blocking, XHR JSON Capture, and Multi-Step Pipeline..."
     );
     let bg_hits_before = server.deep_image_hits.load(Ordering::Relaxed);
     let daemon_addr = serve_tcp("127.0.0.1:0", engine.clone()).await?;
@@ -1028,7 +1029,7 @@ async fn verify_shadow_iframe_capture_and_steps(
 
 async fn verify_context_reuse_and_telemetry(base_url: &str, proxy_url: &str) -> Result<()> {
     println!(
-        "\n[6/6] Verifying Keyed BrowserContext Reuse, Cookie Clearing, and Proxy Telemetry..."
+        "\n[6/7] Verifying Keyed BrowserContext Reuse, Cookie Clearing, and Proxy Telemetry..."
     );
     let engine = AnthoEngine::launch(EngineConfig {
         worker_processes: 2,
@@ -1198,6 +1199,146 @@ async fn verify_context_reuse_and_telemetry(base_url: &str, proxy_url: &str) -> 
     println!(
         "      Context reuse ok (key={key}, status={:?}, proxy_ms={:?}, reqs={}) | cleared cookies ok | reset & evict ok | per-worker cap peak={peaks:?}",
         t1.main_status_code, t1.proxy_connect_ms, t1.network_requests
+    );
+    Ok(())
+}
+
+async fn verify_block_fast_fail_and_adaptive_settle(base_url: &str) -> Result<()> {
+    println!(
+        "\n[7/7] Verifying Fast-Fail Anti-Bot Block Detection, Context Eviction, and Adaptive DOM Settling..."
+    );
+    let engine = AnthoEngine::launch(EngineConfig {
+        worker_processes: 1,
+        max_crawls_per_worker: 50,
+        ..Default::default()
+    })
+    .await?;
+    let daemon_addr = serve_tcp("127.0.0.1:0", engine.clone()).await?;
+    let client = DaemonClient::connect_tcp(daemon_addr).await?;
+
+    // a) Cloudflare 403 block fails fast (< 2s vs 10s ready_timeout) and auto-evicts burned context_key
+    let t_cf = Instant::now();
+    let cf = client
+        .crawl(&DaemonCrawlRequest {
+            url: format!("{base_url}/cf-block"),
+            context_key: Some("burn-ip".to_string()),
+            ready_timeout_ms: Some(10_000),
+            ..Default::default()
+        })
+        .await?;
+    let cf_ms = t_cf.elapsed().as_millis();
+    let cf_tel = cf
+        .meta
+        .telemetry
+        .context("Missing telemetry on failed /cf-block crawl")?;
+    if cf.meta.ok
+        || cf_ms >= 2000
+        || cf_tel.blocked_by.as_deref() != Some("cloudflare")
+        || cf_tel.main_status_code != Some(403)
+    {
+        bail!(
+            "Unexpected /cf-block result (elapsed={cf_ms}ms, ok={}, tel={cf_tel:?}, err={:?})",
+            cf.meta.ok,
+            cf.meta.error
+        );
+    }
+    if engine.cached_context_count().await != 0 {
+        bail!(
+            "Expected blocked context_key 'burn-ip' to be auto-evicted, remaining={}",
+            engine.cached_context_count().await
+        );
+    }
+
+    // b) Akamai 403 block fails fast
+    let t_ak = Instant::now();
+    let ak = client
+        .crawl(&DaemonCrawlRequest {
+            url: format!("{base_url}/akamai-block"),
+            ready_timeout_ms: Some(10_000),
+            ..Default::default()
+        })
+        .await?;
+    let ak_ms = t_ak.elapsed().as_millis();
+    let ak_tel = ak
+        .meta
+        .telemetry
+        .context("Missing telemetry on failed /akamai-block crawl")?;
+    if ak.meta.ok
+        || ak_ms >= 2000
+        || ak_tel.blocked_by.as_deref() != Some("akamai")
+        || ak_tel.main_status_code != Some(403)
+    {
+        bail!(
+            "Unexpected /akamai-block result (elapsed={ak_ms}ms, ok={}, tel={ak_tel:?})",
+            ak.meta.ok
+        );
+    }
+
+    // c) 404 returns cleanly with fail_fast_on_not_found=false and fails fast when true
+    let nf_ok = client
+        .crawl(&DaemonCrawlRequest {
+            url: format!("{base_url}/not-found"),
+            ..Default::default()
+        })
+        .await?;
+    let nf_ok_tel = nf_ok
+        .meta
+        .telemetry
+        .context("Missing telemetry on /not-found")?;
+    if !nf_ok.meta.ok || nf_ok_tel.main_status_code != Some(404) || nf_ok_tel.blocked_by.is_some() {
+        bail!(
+            "Expected 404 to succeed with default options: ok={}, tel={nf_ok_tel:?}",
+            nf_ok.meta.ok
+        );
+    }
+
+    let nf_fail = client
+        .crawl(&DaemonCrawlRequest {
+            url: format!("{base_url}/not-found"),
+            fail_fast_on_not_found: true,
+            ..Default::default()
+        })
+        .await?;
+    let nf_fail_tel = nf_fail
+        .meta
+        .telemetry
+        .context("Missing telemetry on fail_fast_on_not_found")?;
+    if nf_fail.meta.ok
+        || nf_fail_tel.main_status_code != Some(404)
+        || nf_fail_tel.blocked_by.is_some()
+        || !nf_fail.meta.error.as_deref().unwrap_or("").contains("404")
+    {
+        bail!(
+            "Expected fail_fast_on_not_found=true to fail fast on 404 without setting blocked_by: ok={}, err={:?}, tel={nf_fail_tel:?}",
+            nf_fail.meta.ok,
+            nf_fail.meta.error
+        );
+    }
+
+    // d) Slow SPA hydration (~720ms after load) settles completely without ready_selector or sleep
+    let slow = client
+        .crawl(&DaemonCrawlRequest {
+            url: format!("{base_url}/slow-hydrate"),
+            extract_html: Some(HtmlExtractOptions {
+                include_html: true,
+                include_visible_html: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await?;
+    if !slow.meta.ok {
+        bail!("Slow hydration crawl failed: {:?}", slow.meta.error);
+    }
+    let slow_html = slow.meta.html.unwrap_or_default();
+    if !slow_html.contains("Late Hydrated Floorplans") || !slow_html.contains("18 Units Available")
+    {
+        bail!("Adaptive DOM settle returned incomplete HTML: {slow_html}");
+    }
+
+    println!(
+        "      Fast-fail ok (cf={cf_ms}ms/evicted, akamai={ak_ms}ms, 404 opt-in ok) | slow-hydrate HTML settled ({} chars)",
+        slow_html.len()
     );
     Ok(())
 }

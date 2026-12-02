@@ -110,10 +110,35 @@ impl Drop for ShellWorker {
     }
 }
 
+pub(crate) struct CachedContextGuard {
+    pub(crate) worker: Arc<ShellWorker>,
+    pub(crate) browser_context_id: String,
+    pub(crate) proxy_bridge: Option<Arc<LocalProxyBridge>>,
+}
+
+impl Drop for CachedContextGuard {
+    fn drop(&mut self) {
+        let ctx_id = std::mem::take(&mut self.browser_context_id);
+        let bridge = self.proxy_bridge.take();
+        if ctx_id.is_empty()
+            || self.worker.dead.load(Ordering::Acquire)
+            || self.worker.cdp.is_disconnected()
+        {
+            drop(bridge);
+            return;
+        }
+        let worker = self.worker.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                dispose_cached_context(&worker, &ctx_id).await;
+                drop(bridge);
+            });
+        }
+    }
+}
+
 struct CachedContext {
-    worker: Arc<ShellWorker>,
-    browser_context_id: String,
-    proxy_bridge: Option<Arc<LocalProxyBridge>>,
+    guard: Arc<CachedContextGuard>,
     proxy: Option<UpstreamProxy>,
     proxy_bypass_list: String,
     last_used: Instant,
@@ -216,15 +241,7 @@ impl AnthoEngine {
 
     pub async fn evict_context(&self, key: &str) -> bool {
         let removed = self.cached_contexts.lock().await.remove(key);
-        if let Some(entry) = removed {
-            tokio::spawn(async move {
-                dispose_cached_context(&entry.worker, &entry.browser_context_id).await;
-                drop(entry.proxy_bridge);
-            });
-            true
-        } else {
-            false
-        }
+        removed.is_some()
     }
 
     fn spawn_death_watcher(self: &Arc<Self>, slot_idx: usize, worker: Arc<ShellWorker>) {
@@ -394,69 +411,58 @@ impl AnthoEngine {
 
         if let (Some(ref key), true) = (&context_key, self.max_cached_contexts > 0) {
             let ttl = Duration::from_secs(opts.context_ttl_secs.max(1));
-            let mut to_dispose: Vec<CachedContext> = Vec::new();
+            let mut expired_or_replaced: Vec<CachedContext> = Vec::new();
             let cached_hit = {
                 let mut guard = self.cached_contexts.lock().await;
                 let now = Instant::now();
                 let stale_keys: Vec<String> = guard
                     .iter()
                     .filter(|(_, e)| {
-                        now.duration_since(e.last_used) > ttl || !e.worker.is_healthy()
+                        now.duration_since(e.last_used) > ttl || !e.guard.worker.is_healthy()
                     })
                     .map(|(k, _)| k.clone())
                     .collect();
                 for sk in stale_keys {
                     if let Some(removed) = guard.remove(&sk) {
-                        to_dispose.push(removed);
+                        expired_or_replaced.push(removed);
                     }
                 }
 
                 if opts.reset_context {
                     if let Some(removed) = guard.remove(key) {
-                        to_dispose.push(removed);
+                        expired_or_replaced.push(removed);
                     }
                     None
                 } else {
                     let compatible = guard.get(key).is_some_and(|e| {
                         e.proxy == opts.proxy
                             && e.proxy_bypass_list == opts.proxy_bypass_list
-                            && e.worker.is_healthy()
+                            && e.guard.worker.is_healthy()
                     });
                     if compatible {
                         let entry = guard.get_mut(key).expect("checked compatibility above");
                         entry.last_used = now;
-                        Some((
-                            entry.worker.clone(),
-                            entry.browser_context_id.clone(),
-                            entry.proxy_bridge.clone(),
-                        ))
+                        Some(entry.guard.clone())
                     } else {
                         if let Some(removed) = guard.remove(key) {
-                            to_dispose.push(removed);
+                            expired_or_replaced.push(removed);
                         }
                         None
                     }
                 }
             };
+            drop(expired_or_replaced);
 
-            if !to_dispose.is_empty() {
-                tokio::spawn(async move {
-                    for entry in to_dispose {
-                        dispose_cached_context(&entry.worker, &entry.browser_context_id).await;
-                        drop(entry.proxy_bridge);
-                    }
-                });
-            }
-
-            if let Some((worker, browser_context_id, proxy_bridge)) = cached_hit {
+            if let Some(ctx_guard) = cached_hit {
+                let worker = ctx_guard.worker.clone();
                 if let Some(permit) = Self::acquire_pinned_worker_permit(&worker).await {
                     let assigned = worker.mark_session_started();
                     self.maybe_schedule_worker_recycle(None, &worker, assigned);
 
                     match CrawlSession::open_in_existing_context(
                         worker.clone(),
-                        browser_context_id,
-                        proxy_bridge,
+                        ctx_guard.browser_context_id.clone(),
+                        ctx_guard.proxy_bridge.clone(),
                         opts.clone(),
                         true,
                         false,
@@ -465,16 +471,21 @@ impl AnthoEngine {
                     )
                     .await
                     {
-                        Ok(sess) => return Ok(sess),
+                        Ok(mut sess) => {
+                            sess.attach_context_guard(ctx_guard);
+                            return Ok(sess);
+                        }
                         Err(_) => {
                             if worker.active_sessions.fetch_sub(1, Ordering::AcqRel) == 1 {
                                 worker.session_drained.notify_waiters();
                             }
                             self.slot_available.notify_waiters();
+                            drop(ctx_guard);
                             self.evict_context(key).await;
                         }
                     }
                 } else {
+                    drop(ctx_guard);
                     self.evict_context(key).await;
                 }
             }
@@ -495,9 +506,15 @@ impl AnthoEngine {
         )
         .await
         {
-            Ok((sess, browser_context_id, proxy_bridge)) => {
+            Ok((mut sess, browser_context_id, proxy_bridge)) => {
                 if let Some(key) = context_key {
                     if self.max_cached_contexts > 0 {
+                        let ctx_guard = Arc::new(CachedContextGuard {
+                            worker,
+                            browser_context_id,
+                            proxy_bridge,
+                        });
+                        sess.attach_context_guard(ctx_guard.clone());
                         let mut evicted: Option<CachedContext> = None;
                         {
                             let mut guard = self.cached_contexts.lock().await;
@@ -514,21 +531,14 @@ impl AnthoEngine {
                             guard.insert(
                                 key,
                                 CachedContext {
-                                    worker,
-                                    browser_context_id,
-                                    proxy_bridge,
+                                    guard: ctx_guard,
                                     proxy: opts_for_cache.proxy,
                                     proxy_bypass_list: opts_for_cache.proxy_bypass_list,
                                     last_used: Instant::now(),
                                 },
                             );
                         }
-                        if let Some(old) = evicted {
-                            tokio::spawn(async move {
-                                dispose_cached_context(&old.worker, &old.browser_context_id).await;
-                                drop(old.proxy_bridge);
-                            });
-                        }
+                        drop(evicted);
                     }
                 }
                 Ok(sess)
@@ -593,15 +603,12 @@ impl AnthoEngine {
             let mut guard = self.cached_contexts.lock().await;
             let keys: Vec<String> = guard
                 .iter()
-                .filter(|(_, e)| Arc::ptr_eq(&e.worker, &retiring))
+                .filter(|(_, e)| Arc::ptr_eq(&e.guard.worker, &retiring))
                 .map(|(k, _)| k.clone())
                 .collect();
             keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
         };
-        for ctx in retired_contexts {
-            dispose_cached_context(&ctx.worker, &ctx.browser_context_id).await;
-            drop(ctx.proxy_bridge);
-        }
+        drop(retired_contexts);
 
         // `retiring` drops here once all sessions drop their Arc<ShellWorker>, killing old PID & temp dir!
         drop(retiring);
