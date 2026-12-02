@@ -14,8 +14,8 @@ Anthobrowse eliminates Chromium's continuous 60 Hz pixel-rendering loop during n
   * Default `HeadlessShell0Fps` disables autonomous VSync painting so JS hydration, `requestAnimationFrame`, `IntersectionObserver`, and CSS layout execute via `HeadlessExperimental.beginFrame({ noDisplayUpdates: true })` with zero pixel rasterization.
   * Pass `--headed [--display :99] [--chrome-bin /path/to/chrome]` (`BrowserMode::HeadedChrome`) to drive full Chrome under Xvfb with the exact same proxy bridge, visibility/HTML walker, and daemon pool.
 * **On-Demand Viewport & Full-Page Screenshots (`capture_screenshot`):**
-  * Blocks image/video streams at the C++ network layer (`Network.setBlockedURLs`) while crawling—leaving webfonts (`block_fonts: false`) and tag managers like GTM (`block_trackers: false`) unblocked by default so layout metrics and GTM-injected popups stay intact.
-  * When a screenshot is requested, supports both single-viewport captures and full-document `full_page: true` captures (`scroll_to`, `strip_overlays`, `selector_clip`, and on-demand `<img>` hydration across light DOM, Shadow DOM, and same-origin iframes), immediately returning to **0 FPS**.
+  * Independently controls raster image blocking (`block_media_during_crawl`, `block_video: true`, `block_fonts: false`, `block_trackers: false`), keeping heavy video/3D streams blocked even when `block_media_during_crawl=False` for full hero backgrounds, and leaving webfonts + GTM-injected popups intact by default.
+  * Supports viewport captures, stitched `full_page: true` captures (preserving `100vh` heroes and modal alignment), `only_if_overlays: true` skip-when-clean logic, `strip_overlays`, `selector_clip`, and on-demand `<img>` / CSS `background-image` hydration.
 * **CSS Visibility, Shadow DOM / Same-Origin Iframe Piercing & Virtual Overlay Piercing (`query_visibility`):**
   * Descends into open `shadowRoot` trees (`<slot>` + `shadowRoot.elementFromPoint`) and same-origin `<iframe>` documents automatically with unified viewport coordinates.
   * Classifies selectors as `visible`, `visible_if_overlay_closed` (detects content underneath modals/banners without clicking close), `occluded` (covered by local opaque elements), `hidden` (`display: none`, `visibility: hidden`, `opacity: 0`, `0x0`, off-screen, overflow-clipped), or `missing`.
@@ -27,7 +27,7 @@ Anthobrowse eliminates Chromium's continuous 60 Hz pixel-rendering loop during n
 * **Multi-Step Stateful Pipelines (`CrawlSession::run_steps` / `steps`):**
   * Chain `Goto`, `Click`, `Fill`, `Select`, `WaitForSelector`, `Sleep`, `ScrollTo`, `ForceDynamic`, `ExtractVisible`, `QueryVisibility`, `Evaluate`, and `CaptureScreenshot` inside a single warm session—keeping form state, React/Vue controlled inputs, cookies, and API captures intact across steps, with zero-Base64 sliced PNG/JPEG output in daemon responses (`step_screenshots`).
 * **Force Dynamic Content (`force_dynamic_load` / `--force-dynamic`):**
-  * Clamps delayed `setTimeout` triggers (`100ms..=10s` -> `<=35ms`), snaps CSS transitions/animations to `0.001s`, runs a paintless viewport scroll sweep, and waits briefly for newly triggered XHR/Fetch requests to settle—all at **0 FPS**.
+  * Snaps CSS transitions to `0.001s` (without clamping JS timers unless `--accelerate-timers` is explicitly set), sweeps viewport scroll to trigger `IntersectionObserver` sections, and waits for newly triggered XHR/Fetch requests to settle—all at **0 FPS**.
 * **Per-Session Proxy Tunnel & Full Context Isolation (`proxy.rs`):**
   * Each concurrent session uses an isolated `Target.createBrowserContext` (separate cookie jar, `localStorage`, `IndexedDB`, and cache) paired with an ephemeral pure-Rust TCP `CONNECT` / `SOCKS5` bridge supporting `http://[user:pass@]host:port` and `socks5://[user:pass@]host:port`.
   - Preserves native Chrome BoringSSL TLS (JA3/JA4) + HTTP/2 fingerprints end-to-end, enforces remote proxy DNS resolution, and disables non-proxied WebRTC UDP (`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`).
@@ -116,18 +116,22 @@ async def main():
     with open("out.png", "wb") as f:
         f.write(res.screenshot_bytes)  # Raw PNG bytes (zero Base64 decoding)
 
-    # Or execute a multi-step stateful pipeline in one warm session:
+    # Recommended pipeline profile (dual HTML + visible text + raw & conditional uncovered full-page PNG):
     flow = await client.crawl(
-        capture_url_patterns=["*/api/search*"],
+        block_media_during_crawl=False,
+        navigation_timeout_ms=45000,
+        ready_timeout_ms=15000,
         steps=[
-            {"action": "goto", "url": "https://example.com/search", "ready_selector": "#q"},
-            {"action": "fill", "selector": "#q", "value": "anthotype"},
-            {"action": "click", "selector": "button[type=submit]"},
-            {"action": "wait_for_selector", "selector": "#results", "timeout_ms": 5000},
+            {"action": "goto", "url": "https://example.com"},
+            {"action": "sleep", "ms": 2500},
+            {"action": "force_dynamic", "options": {}},
             {"action": "extract_visible", "options": {}},
+            {"action": "extract_html", "options": {"include_html": True, "include_visible_html": True}},
+            {"action": "capture_screenshot", "format": "png", "strip_overlays": False, "full_page": True},
+            {"action": "capture_screenshot", "format": "png", "strip_overlays": True, "only_if_overlays": True, "full_page": True},
         ],
     )
-    print(flow.meta["step_results"][-1]["visible_page"]["stats"])
+    print(flow.meta["step_results"][3]["visible_page"]["stats"])
     await client.close()
 
 asyncio.run(main())

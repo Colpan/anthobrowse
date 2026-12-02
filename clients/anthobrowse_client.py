@@ -70,6 +70,8 @@ class AnthobrowseClient:
         extract_html: Optional[Dict[str, Any]] = None,
         force_dynamic: Optional[Dict[str, Any]] = None,
         accelerate_timers: bool = False,
+        block_media_during_crawl: bool = True,
+        block_video: bool = True,
         block_fonts: bool = False,
         block_trackers: bool = False,
         navigation_timeout_ms: Optional[int] = None,
@@ -78,6 +80,7 @@ class AnthobrowseClient:
         extra_blocked_urls: Optional[List[str]] = None,
         capture_url_patterns: Optional[List[str]] = None,
         steps: Optional[List[Dict[str, Any]]] = None,
+        strict_steps: bool = False,
         screenshot: Optional[Dict[str, Any]] = None,
     ) -> CrawlResponse:
         self._next_id = (self._next_id + 1) & 0xFFFFFFFF
@@ -93,6 +96,8 @@ class AnthobrowseClient:
                 "extract_html": extract_html,
                 "force_dynamic": force_dynamic,
                 "accelerate_timers": accelerate_timers,
+                "block_media_during_crawl": block_media_during_crawl,
+                "block_video": block_video,
                 "block_fonts": block_fonts,
                 "block_trackers": block_trackers,
                 "navigation_timeout_ms": navigation_timeout_ms,
@@ -101,6 +106,7 @@ class AnthobrowseClient:
                 "extra_blocked_urls": extra_blocked_urls or [],
                 "capture_url_patterns": capture_url_patterns or [],
                 "steps": steps or [],
+                "strict_steps": strict_steps,
                 "screenshot": screenshot,
             }
         ).encode("utf-8")

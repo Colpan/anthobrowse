@@ -685,23 +685,30 @@ const MULTI_STEP_SHADOW_HTML: &str = r#"<!DOCTYPE html>
   <script defer src="/blocked-tracker.js"></script>
   <script defer src="/googletagmanager.com/gtm.js"></script>
 </head>
-<body style="font-family:sans-serif;margin:20px">
+<body style="font-family:sans-serif;margin:20px;min-height:2200px">
+  <header id="sticky-site-nav" style="position:sticky;top:0;width:100%;height:48px;z-index:500;background:#123;color:#fff">Nav</header>
   <div id="hidden-seo" style="display:none">Hidden CMS SEO Junk</div>
-  <div id="host-wrap">
-    <div id="shadow-host"><span id="slotted-badge">Slotted Offer Badge</span></div>
-  </div>
-  <iframe id="inner-frame" src="/shadow-iframe" style="width:320px;height:60px;border:1px solid #ccc;display:block;margin:12px 0"></iframe>
+  <section id="hero-bg" style="height:100vh;background-image:url('/deep-spot-thumb.png');background-size:cover;padding:24px">
+    <div id="host-wrap">
+      <div id="shadow-host"><span id="slotted-badge">Slotted Offer Badge</span></div>
+    </div>
+    <iframe id="inner-frame" src="/shadow-iframe" style="width:320px;height:60px;border:1px solid #ccc;display:block;margin:12px 0"></iframe>
 
-  <form id="search-form" onsubmit="return false;">
-    <input id="query-input" type="text" placeholder="Search SKU" />
-    <select id="tier-select">
-      <option value="standard">Standard</option>
-      <option value="pro">Pro</option>
-    </select>
-    <button id="submit-search" type="button">Search Catalog</button>
-  </form>
-  <div id="async-mount"></div>
-  <div id="search-result"></div>
+    <form id="search-form" onsubmit="return false;">
+      <input id="query-input" type="text" placeholder="Search SKU" />
+      <select id="tier-select">
+        <option value="standard">Standard</option>
+        <option value="pro">Pro</option>
+      </select>
+      <button id="submit-search" type="button">Search Catalog</button>
+    </form>
+    <div id="async-mount"></div>
+    <div id="search-result"></div>
+  </section>
+  <div id="concession-dialog" role="dialog" aria-modal="true" style="position:fixed;top:64px;right:24px;width:280px;padding:12px;background:#fff;border:2px solid #222;z-index:900">
+    <strong>Concession Special: 11 Weeks Free</strong>
+  </div>
+  <footer id="deep-shadow-footer" style="margin-top:1100px">Bottom Gallery End</footer>
 
   <script>
     const host = document.getElementById('shadow-host');
