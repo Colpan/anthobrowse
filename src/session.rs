@@ -1181,8 +1181,8 @@ impl CrawlSession {
                         const r = getViewportRect(el);
                         const topPin = s.top !== 'auto' ? (parseFloat(s.top) || 0) : null;
                         const botPin = s.bottom !== 'auto' ? (parseFloat(s.bottom) || 0) : null;
-                        const stuckTop = topPin !== null && r.top <= Math.max(24, topPin + 4) && r.bottom > 0;
-                        const stuckBottom = botPin !== null && r.bottom >= evh - Math.max(24, botPin + 4) && r.top < evh;
+                        const stuckTop = topPin !== null && r.top <= Math.max(24, topPin + 4) && r.bottom >= 0;
+                        const stuckBottom = botPin !== null && r.bottom >= evh - Math.max(24, botPin + 4) && r.top <= evh;
                         shouldHide = stuckTop || stuckBottom;
                     }}
                     if (shouldHide) {{
