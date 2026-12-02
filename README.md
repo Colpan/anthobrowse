@@ -28,14 +28,15 @@ Anthobrowse eliminates Chromium's continuous 60 Hz pixel-rendering loop during n
   * Chain `Goto`, `Click`, `Fill`, `Select`, `WaitForSelector`, `Sleep`, `ScrollTo`, `ForceDynamic`, `ExtractVisible`, `QueryVisibility`, `Evaluate`, and `CaptureScreenshot` inside a single warm session—keeping form state, React/Vue controlled inputs, cookies, and API captures intact across steps, with zero-Base64 sliced PNG/JPEG output in daemon responses (`step_screenshots`).
 * **Force Dynamic Content (`force_dynamic_load` / `--force-dynamic`):**
   * Snaps CSS transitions to `0.001s` (without clamping JS timers unless `--accelerate-timers` is explicitly set), sweeps viewport scroll to trigger `IntersectionObserver` sections, and waits for newly triggered XHR/Fetch requests to settle—all at **0 FPS**.
-* **Per-Session Proxy Tunnel & Full Context Isolation (`proxy.rs`):**
-  * Each concurrent session uses an isolated `Target.createBrowserContext` (separate cookie jar, `localStorage`, `IndexedDB`, and cache) paired with an ephemeral pure-Rust TCP `CONNECT` / `SOCKS5` bridge supporting `http://[user:pass@]host:port` and `socks5://[user:pass@]host:port`.
-  - Preserves native Chrome BoringSSL TLS (JA3/JA4) + HTTP/2 fingerprints end-to-end, enforces remote proxy DNS resolution, and disables non-proxied WebRTC UDP (`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`).
+* **Per-Session Proxy Tunnel & Optional Keyed Context Reuse (`proxy.rs` / `engine.rs`):**
+  * By default each concurrent session uses an isolated `Target.createBrowserContext` (separate cookie jar, `localStorage`, `IndexedDB`, and cache) paired with an ephemeral pure-Rust TCP `CONNECT` / `SOCKS5` bridge supporting `http://[user:pass@]host:port` and `socks5://[user:pass@]host:port`.
+  * Pass `context_key` (with optional `context_ttl_secs`, `clear_cookies_on_reuse`, and `reset_context`) to pin and reuse a warm `BrowserContext` + `LocalProxyBridge` across crawls on a stable proxy IP—preserving TLS/HTTP2 sockets, Blink's JS/font/asset cache, and cookies (or wiping cookies between domains while keeping the warm cache), with `proxy_connect_ms`, `main_status_code`, and `context_reused` telemetry returned in `meta["telemetry"]`.
+  - Preserves native Chrome BoringSSL TLS (JA3/JA4) + HTTP/2 fingerprints end-to-end, enforces remote proxy DNS resolution, bounds proxy handshakes with fast timeouts + `TCP_NODELAY`, and disables non-proxied WebRTC UDP (`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`).
 * **Stealth Alignment (`stealth.rs`):**
   * Version-matched `User-Agent` and `Sec-CH-UA` Client Hints, aligned `1920x1080` screen/outer dimensions, `navigator.webdriver = false`, `window.chrome`, PDF plugins, and clean WebGL vendor/renderer strings.
-* **Zero-Base64 Multiplexed Binary Daemon (`daemon.rs`) & Auto-Recycling (`engine.rs`):**
-  * Persistent **Unix Domain Socket** (`--unix /tmp/anthobrowse.sock` on Linux/macOS) and **`TCP_NODELAY`** server (`--tcp 127.0.0.1:9876`) with zero Base64 image bloat (`[u32 req_id][u32 meta_len][u32 img_len][json_meta][raw_image_bytes]`).
-  * Includes a zero-dependency async Python client at [`clients/anthobrowse_client.py`](clients/anthobrowse_client.py) and zero-downtime worker process recycling (`max_crawls_per_worker`).
+* **Zero-Base64 Multiplexed Binary Daemon (`daemon.rs`), Least-Loaded Pool & Crash Recovery (`engine.rs`):**
+  * Persistent **Unix Domain Socket** (`--unix /tmp/anthobrowse.sock` on Linux/macOS) and **`TCP_NODELAY`** server (`--tcp 127.0.0.1:9876`) with zero Base64 image bloat (`[u32 req_id][u32 meta_len][u32 img_len][json_meta][raw_image_bytes]`) and `spawn_blocking` offloaded RGB JPEG stitching.
+  * Routes new sessions to the least-loaded healthy worker, automatically detects and replaces crashed CDP workers, and recycles workers cleanly after `--recycle-every` crawls with configurable V8 heap (`--js-max-heap-mb`, default `256` MiB). Includes [`clients/anthobrowse_client.py`](clients/anthobrowse_client.py).
 
 ---
 
