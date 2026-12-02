@@ -686,6 +686,7 @@ const MULTI_STEP_SHADOW_HTML: &str = r#"<!DOCTYPE html>
   <script defer src="/googletagmanager.com/gtm.js"></script>
 </head>
 <body style="font-family:sans-serif;margin:20px;min-height:2200px">
+  <header id="sticky-site-nav" style="position:sticky;top:0;width:100%;height:48px;z-index:500;background:#123;color:#fff">Nav</header>
   <div id="hidden-seo" style="display:none">Hidden CMS SEO Junk</div>
   <section id="hero-bg" style="height:100vh;background-image:url('/deep-spot-thumb.png');background-size:cover;padding:24px">
     <div id="host-wrap">
@@ -704,7 +705,7 @@ const MULTI_STEP_SHADOW_HTML: &str = r#"<!DOCTYPE html>
     <div id="async-mount"></div>
     <div id="search-result"></div>
   </section>
-  <div id="concession-dialog" role="dialog" aria-modal="true" style="position:fixed;top:24px;right:24px;width:280px;padding:12px;background:#fff;border:2px solid #222;z-index:200">
+  <div id="concession-dialog" role="dialog" aria-modal="true" style="position:fixed;top:64px;right:24px;width:280px;padding:12px;background:#fff;border:2px solid #222;z-index:900">
     <strong>Concession Special: 11 Weeks Free</strong>
   </div>
   <footer id="deep-shadow-footer" style="margin-top:1100px">Bottom Gallery End</footer>

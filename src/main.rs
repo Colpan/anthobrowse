@@ -33,7 +33,7 @@ async fn main() -> Result<()> {
             println!("  anthobrowse verify");
             println!("  anthobrowse batch [urls.txt] [--workers 2] [--concurrency 16] [--recycle-every 40] [--screenshots 4]");
             println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--workers 2] [--recycle-every 500] [--headed] [--display :99] [--chrome-bin <path>]");
-            println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--force-dynamic] [--accelerate-timers] [--no-block-media] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--force-dynamic] [--accelerate-timers] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
             Ok(())
         }
     }
@@ -178,6 +178,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     let mut force_dynamic = false;
     let mut accelerate_timers = false;
     let mut block_media_during_crawl = true;
+    let mut block_video = true;
     let mut block_fonts = false;
     let mut block_trackers = false;
     let mut nav_timeout_ms: Option<u64> = None;
@@ -212,6 +213,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
             "--force-dynamic" => force_dynamic = true,
             "--accelerate-timers" => accelerate_timers = true,
             "--no-block-media" => block_media_during_crawl = false,
+            "--no-block-video" => block_video = false,
             "--block-fonts" => block_fonts = true,
             "--block-trackers" => block_trackers = true,
             "--full-page" => full_page = true,
@@ -275,6 +277,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
             proxy,
             accelerate_timers,
             block_media_during_crawl,
+            block_video,
             block_fonts,
             block_trackers,
             navigation_timeout_ms: nav_timeout_ms.unwrap_or(defaults.navigation_timeout_ms),
