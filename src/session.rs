@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::{Notify, OwnedSemaphorePermit};
 
 const BLOCKED_IMAGE_PATTERNS: &[&str] = &[
     "*.png",
@@ -387,6 +388,8 @@ pub struct CrawlSession {
     ready_timeout_ms: u64,
     net_tracker: Arc<SessionNetworkTracker>,
     _proxy_bridge: Option<Arc<LocalProxyBridge>>,
+    _worker_permit: Option<OwnedSemaphorePermit>,
+    slot_available: Option<Arc<Notify>>,
     context_key: Option<String>,
     context_reused: bool,
     dispose_context_on_close: bool,
@@ -400,6 +403,8 @@ impl CrawlSession {
         worker: Arc<ShellWorker>,
         opts: SessionOptions,
         dispose_context_on_close: bool,
+        worker_permit: Option<OwnedSemaphorePermit>,
+        slot_available: Option<Arc<Notify>>,
     ) -> Result<(Self, String, Option<Arc<LocalProxyBridge>>)> {
         let proxy_bridge = match opts.proxy.clone() {
             Some(up) => Some(Arc::new(LocalProxyBridge::start(up).await?)),
@@ -431,12 +436,15 @@ impl CrawlSession {
             opts,
             false,
             dispose_context_on_close,
+            worker_permit,
+            slot_available,
         )
         .await?;
 
         Ok((sess, browser_context_id, proxy_bridge))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn open_in_existing_context(
         worker: Arc<ShellWorker>,
         browser_context_id: String,
@@ -444,6 +452,8 @@ impl CrawlSession {
         opts: SessionOptions,
         context_reused: bool,
         dispose_context_on_close: bool,
+        worker_permit: Option<OwnedSemaphorePermit>,
+        slot_available: Option<Arc<Notify>>,
     ) -> Result<Self> {
         let profile = opts
             .stealth
@@ -549,6 +559,8 @@ impl CrawlSession {
             ready_timeout_ms: opts.ready_timeout_ms.max(500),
             net_tracker,
             _proxy_bridge: proxy_bridge,
+            _worker_permit: worker_permit,
+            slot_available,
             context_key: opts.context_key,
             context_reused,
             dispose_context_on_close,
@@ -1649,6 +1661,8 @@ impl CrawlSession {
             &self.target_id,
             &self.browser_context_id,
             self.dispose_context_on_close,
+            self._worker_permit.take(),
+            self.slot_available.as_deref(),
         )
         .await;
         Ok(())
@@ -1664,8 +1678,19 @@ impl Drop for CrawlSession {
             let tid = self.target_id.clone();
             let cid = self.browser_context_id.clone();
             let dispose_ctx = self.dispose_context_on_close;
+            let permit = self._worker_permit.take();
+            let slot_avail = self.slot_available.take();
             tokio::spawn(async move {
-                dispose_cdp_session(&worker, &sid, &tid, &cid, dispose_ctx).await;
+                dispose_cdp_session(
+                    &worker,
+                    &sid,
+                    &tid,
+                    &cid,
+                    dispose_ctx,
+                    permit,
+                    slot_avail.as_deref(),
+                )
+                .await;
             });
         }
     }
@@ -1677,6 +1702,8 @@ async fn dispose_cdp_session(
     target_id: &str,
     browser_context_id: &str,
     dispose_context: bool,
+    permit: Option<OwnedSemaphorePermit>,
+    slot_available: Option<&Notify>,
 ) {
     worker.cdp.unregister_network_tracker(session_id);
     let _ = worker
@@ -1695,6 +1722,10 @@ async fn dispose_cdp_session(
     }
     if worker.active_sessions.fetch_sub(1, Ordering::AcqRel) == 1 {
         worker.session_drained.notify_waiters();
+    }
+    drop(permit);
+    if let Some(n) = slot_available {
+        n.notify_waiters();
     }
 }
 

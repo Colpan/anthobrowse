@@ -36,7 +36,7 @@ Anthobrowse eliminates Chromium's continuous 60 Hz pixel-rendering loop during n
   * Version-matched `User-Agent` and `Sec-CH-UA` Client Hints, aligned `1920x1080` screen/outer dimensions, `navigator.webdriver = false`, `window.chrome`, PDF plugins, and clean WebGL vendor/renderer strings.
 * **Zero-Base64 Multiplexed Binary Daemon (`daemon.rs`), Least-Loaded Pool & Crash Recovery (`engine.rs`):**
   * Persistent **Unix Domain Socket** (`--unix /tmp/anthobrowse.sock` on Linux/macOS) and **`TCP_NODELAY`** server (`--tcp 127.0.0.1:9876`) with zero Base64 image bloat (`[u32 req_id][u32 meta_len][u32 img_len][json_meta][raw_image_bytes]`) and `spawn_blocking` offloaded RGB JPEG stitching.
-  * Routes new sessions to the least-loaded healthy worker, automatically detects and replaces crashed CDP workers, and recycles workers cleanly after `--recycle-every` crawls with configurable V8 heap (`--js-max-heap-mb`, default `256` MiB). Includes [`clients/anthobrowse_client.py`](clients/anthobrowse_client.py).
+  * Routes new sessions to the least-loaded healthy worker capped at `--max-contexts-per-worker` (default `4`, queuing excess requests cleanly before starting navigation timers), automatically detects and replaces crashed CDP workers, and recycles workers cleanly after `--recycle-every` crawls with configurable V8 heap (`--js-max-heap-mb`, default `256` MiB). Includes [`clients/anthobrowse_client.py`](clients/anthobrowse_client.py).
 
 ---
 

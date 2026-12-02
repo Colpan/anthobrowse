@@ -12,7 +12,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -41,6 +41,9 @@ pub struct EngineConfig {
     pub browser_mode: BrowserMode,
     /// Per-renderer V8 `--max-old-space-size` cap in MiB (default `256`).
     pub js_max_old_space_mb: u32,
+    /// Maximum active concurrent contexts/tabs per browser worker process (default `4`, `0` = unlimited).
+    /// Excess requests queue cleanly before starting navigation timers instead of overloading workers.
+    pub max_contexts_per_worker: usize,
     /// Maximum number of warm reusable `BrowserContext` entries cached for `context_key` reuse (default `64`).
     pub max_cached_contexts: usize,
 }
@@ -53,6 +56,7 @@ impl Default for EngineConfig {
             max_crawls_per_worker: 500,
             browser_mode: BrowserMode::HeadlessShell0Fps,
             js_max_old_space_mb: 256,
+            max_contexts_per_worker: 4,
             max_cached_contexts: 64,
         }
     }
@@ -69,6 +73,8 @@ pub struct ShellWorker {
     pub frame_lock: tokio::sync::Mutex<()>,
     pub assigned_crawls: AtomicU64,
     pub active_sessions: AtomicUsize,
+    pub peak_active_sessions: AtomicUsize,
+    pub(crate) session_slots: Option<Arc<Semaphore>>,
     pub session_drained: Notify,
     pub recycling: AtomicBool,
     pub dead: AtomicBool,
@@ -85,6 +91,14 @@ impl ShellWorker {
         !self.dead.load(Ordering::Acquire)
             && !self.recycling.load(Ordering::Acquire)
             && !self.cdp.is_disconnected()
+    }
+
+    pub(crate) fn mark_session_started(&self) -> u64 {
+        let assigned = self.assigned_crawls.fetch_add(1, Ordering::Relaxed) + 1;
+        let now_active = self.active_sessions.fetch_add(1, Ordering::AcqRel) + 1;
+        self.peak_active_sessions
+            .fetch_max(now_active, Ordering::AcqRel);
+        assigned
     }
 }
 
@@ -112,9 +126,11 @@ pub struct AnthoEngine {
     browser_mode: BrowserMode,
     js_max_old_space_mb: u32,
     max_crawls_per_worker: u64,
+    max_contexts_per_worker: usize,
     max_cached_contexts: usize,
     workers: RwLock<Vec<Arc<ShellWorker>>>,
     cached_contexts: Mutex<HashMap<String, CachedContext>>,
+    slot_available: Arc<Notify>,
     rr_index: AtomicUsize,
     next_worker_seq: AtomicU64,
     recycle_count: AtomicU64,
@@ -131,6 +147,7 @@ impl AnthoEngine {
         };
 
         let js_max_old_space_mb = cfg.js_max_old_space_mb.max(64);
+        let max_contexts_per_worker = cfg.max_contexts_per_worker;
         let count = cfg.worker_processes.max(1);
         let mut workers = Vec::with_capacity(count);
         for idx in 0..count {
@@ -139,6 +156,7 @@ impl AnthoEngine {
                 idx as u64,
                 &cfg.browser_mode,
                 js_max_old_space_mb,
+                max_contexts_per_worker,
             )
             .await?;
             workers.push(Arc::new(w));
@@ -149,9 +167,11 @@ impl AnthoEngine {
             browser_mode: cfg.browser_mode,
             js_max_old_space_mb,
             max_crawls_per_worker: cfg.max_crawls_per_worker,
+            max_contexts_per_worker,
             max_cached_contexts: cfg.max_cached_contexts,
             workers: RwLock::new(workers.clone()),
             cached_contexts: Mutex::new(HashMap::new()),
+            slot_available: Arc::new(Notify::new()),
             rr_index: AtomicUsize::new(0),
             next_worker_seq: AtomicU64::new(count as u64),
             recycle_count: AtomicU64::new(0),
@@ -166,6 +186,15 @@ impl AnthoEngine {
 
     pub async fn worker_pids(&self) -> Vec<u32> {
         self.workers.read().await.iter().map(|w| w.pid()).collect()
+    }
+
+    pub async fn worker_peak_active_sessions(&self) -> Vec<usize> {
+        self.workers
+            .read()
+            .await
+            .iter()
+            .map(|w| w.peak_active_sessions.load(Ordering::Acquire))
+            .collect()
     }
 
     pub fn total_recycles(&self) -> u64 {
@@ -216,66 +245,107 @@ impl AnthoEngine {
         });
     }
 
-    async fn pick_least_loaded_worker(self: &Arc<Self>) -> Result<(usize, Arc<ShellWorker>)> {
-        let start_idx = self.rr_index.fetch_add(1, Ordering::Relaxed);
-        let guard = self.workers.read().await;
-        let len = guard.len();
-        if len == 0 {
-            bail!("No worker processes available in AnthoEngine");
-        }
+    async fn acquire_least_loaded_worker(
+        self: &Arc<Self>,
+    ) -> Result<(usize, Arc<ShellWorker>, Option<OwnedSemaphorePermit>)> {
+        loop {
+            let notified = self.slot_available.notified();
+            let start_idx = self.rr_index.fetch_add(1, Ordering::Relaxed);
+            let mut candidates: Vec<(usize, usize, bool, Arc<ShellWorker>)> = Vec::new();
+            let mut all_disconnected = true;
+            let mut fallback_slot: Option<(usize, Arc<ShellWorker>)> = None;
 
-        let mut best_healthy: Option<(usize, usize, Arc<ShellWorker>)> = None;
-        let mut best_fallback: Option<(usize, usize, Arc<ShellWorker>)> = None;
-
-        for offset in 0..len {
-            let idx = (start_idx + offset) % len;
-            let w = &guard[idx];
-            if w.dead.load(Ordering::Acquire) || w.cdp.is_disconnected() {
-                continue;
-            }
-            let load = w.active_sessions.load(Ordering::Relaxed);
-            if !w.recycling.load(Ordering::Acquire) {
-                if best_healthy
-                    .as_ref()
-                    .is_none_or(|(_, best_load, _)| load < *best_load)
-                {
-                    best_healthy = Some((idx, load, w.clone()));
-                }
-            } else if best_fallback
-                .as_ref()
-                .is_none_or(|(_, best_load, _)| load < *best_load)
             {
-                best_fallback = Some((idx, load, w.clone()));
+                let guard = self.workers.read().await;
+                let len = guard.len();
+                if len == 0 {
+                    bail!("No worker processes available in AnthoEngine");
+                }
+                for offset in 0..len {
+                    let idx = (start_idx + offset) % len;
+                    let w = &guard[idx];
+                    if fallback_slot.is_none() {
+                        fallback_slot = Some((idx, w.clone()));
+                    }
+                    if w.dead.load(Ordering::Acquire) || w.cdp.is_disconnected() {
+                        continue;
+                    }
+                    all_disconnected = false;
+                    let load = w.active_sessions.load(Ordering::Relaxed);
+                    let recycling = w.recycling.load(Ordering::Acquire);
+                    candidates.push((idx, load, recycling, w.clone()));
+                }
+            }
+
+            // Prefer healthy non-recycling workers with the lowest active load.
+            candidates.sort_by_key(|(_, load, recycling, _)| (*recycling, *load));
+            for (idx, _, _, w) in candidates {
+                match w.session_slots {
+                    Some(ref sem) => {
+                        if let Ok(permit) = sem.clone().try_acquire_owned() {
+                            return Ok((idx, w, Some(permit)));
+                        }
+                    }
+                    None => return Ok((idx, w, None)),
+                }
+            }
+
+            if all_disconnected {
+                let Some((slot_idx, dead_worker)) = fallback_slot else {
+                    bail!("No worker slots available");
+                };
+                if dead_worker
+                    .recycling
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    let _ = self
+                        .replace_and_drain_worker(slot_idx, dead_worker.clone())
+                        .await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                let guard = self.workers.read().await;
+                let w = guard[slot_idx].clone();
+                if w.dead.load(Ordering::Acquire) || w.cdp.is_disconnected() {
+                    bail!("Worker process unavailable after self-heal attempt");
+                }
+                let permit = match w.session_slots {
+                    Some(ref sem) => Some(
+                        sem.clone()
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| anyhow!("Worker semaphore closed"))?,
+                    ),
+                    None => None,
+                };
+                return Ok((slot_idx, w, permit));
+            }
+
+            // All live workers are at `max_contexts_per_worker`; wait until any slot or replacement frees up.
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
             }
         }
+    }
 
-        if let Some((idx, _, w)) = best_healthy.or(best_fallback) {
-            return Ok((idx, w));
+    async fn acquire_pinned_worker_permit(
+        worker: &Arc<ShellWorker>,
+    ) -> Option<Option<OwnedSemaphorePermit>> {
+        let Some(ref sem) = worker.session_slots else {
+            return worker.is_healthy().then_some(None);
+        };
+        if !worker.is_healthy() {
+            return None;
         }
-
-        // All slots disconnected unexpectedly — replace slot 0 inline so callers self-heal.
-        let slot_idx = start_idx % len;
-        let dead_worker = guard[slot_idx].clone();
-        drop(guard);
-
-        if dead_worker
-            .recycling
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            let _ = self
-                .replace_and_drain_worker(slot_idx, dead_worker.clone())
-                .await;
-        } else {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::select! {
+            res = sem.clone().acquire_owned() => match res {
+                Ok(p) if worker.is_healthy() => Some(Some(p)),
+                _ => None,
+            },
+            _ = worker.cdp.close_notified() => None,
         }
-
-        let guard = self.workers.read().await;
-        let w = guard[slot_idx].clone();
-        if w.dead.load(Ordering::Acquire) || w.cdp.is_disconnected() {
-            bail!("Worker process unavailable after self-heal attempt");
-        }
-        Ok((slot_idx, w))
     }
 
     fn maybe_schedule_worker_recycle(
@@ -379,39 +449,52 @@ impl AnthoEngine {
             }
 
             if let Some((worker, browser_context_id, proxy_bridge)) = cached_hit {
-                let assigned = worker.assigned_crawls.fetch_add(1, Ordering::Relaxed) + 1;
-                worker.active_sessions.fetch_add(1, Ordering::Relaxed);
-                self.maybe_schedule_worker_recycle(None, &worker, assigned);
+                if let Some(permit) = Self::acquire_pinned_worker_permit(&worker).await {
+                    let assigned = worker.mark_session_started();
+                    self.maybe_schedule_worker_recycle(None, &worker, assigned);
 
-                match CrawlSession::open_in_existing_context(
-                    worker.clone(),
-                    browser_context_id,
-                    proxy_bridge,
-                    opts.clone(),
-                    true,
-                    false,
-                )
-                .await
-                {
-                    Ok(sess) => return Ok(sess),
-                    Err(_) => {
-                        if worker.active_sessions.fetch_sub(1, Ordering::AcqRel) == 1 {
-                            worker.session_drained.notify_waiters();
+                    match CrawlSession::open_in_existing_context(
+                        worker.clone(),
+                        browser_context_id,
+                        proxy_bridge,
+                        opts.clone(),
+                        true,
+                        false,
+                        permit,
+                        Some(self.slot_available.clone()),
+                    )
+                    .await
+                    {
+                        Ok(sess) => return Ok(sess),
+                        Err(_) => {
+                            if worker.active_sessions.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                worker.session_drained.notify_waiters();
+                            }
+                            self.slot_available.notify_waiters();
+                            self.evict_context(key).await;
                         }
-                        self.evict_context(key).await;
                     }
+                } else {
+                    self.evict_context(key).await;
                 }
             }
         }
 
         let cache_context = context_key.is_some() && self.max_cached_contexts > 0;
-        let (slot_idx, worker) = self.pick_least_loaded_worker().await?;
-        let assigned = worker.assigned_crawls.fetch_add(1, Ordering::Relaxed) + 1;
-        worker.active_sessions.fetch_add(1, Ordering::Relaxed);
+        let (slot_idx, worker, permit) = self.acquire_least_loaded_worker().await?;
+        let assigned = worker.mark_session_started();
         self.maybe_schedule_worker_recycle(Some(slot_idx), &worker, assigned);
 
         let opts_for_cache = opts.clone();
-        match CrawlSession::create_context_and_tab(worker.clone(), opts, !cache_context).await {
+        match CrawlSession::create_context_and_tab(
+            worker.clone(),
+            opts,
+            !cache_context,
+            permit,
+            Some(self.slot_available.clone()),
+        )
+        .await
+        {
             Ok((sess, browser_context_id, proxy_bridge)) => {
                 if let Some(key) = context_key {
                     if self.max_cached_contexts > 0 {
@@ -454,6 +537,7 @@ impl AnthoEngine {
                 if worker.active_sessions.fetch_sub(1, Ordering::AcqRel) == 1 {
                     worker.session_drained.notify_waiters();
                 }
+                self.slot_available.notify_waiters();
                 Err(e)
             }
         }
@@ -472,6 +556,7 @@ impl AnthoEngine {
                 seq,
                 &self.browser_mode,
                 self.js_max_old_space_mb,
+                self.max_contexts_per_worker,
             )
             .await?,
         );
@@ -489,6 +574,7 @@ impl AnthoEngine {
 
         if swapped {
             self.spawn_death_watcher(slot_idx, replacement);
+            self.slot_available.notify_waiters();
         }
 
         // Wait gracefully for all in-flight sessions on `retiring` to finish (up to 60s safety cap)
@@ -606,6 +692,7 @@ async fn spawn_worker(
     worker_seq: u64,
     mode: &BrowserMode,
     js_max_old_space_mb: u32,
+    max_contexts_per_worker: usize,
 ) -> Result<ShellWorker> {
     let port = pick_free_port()?;
     let profile_dir = env::temp_dir().join(format!(
@@ -725,6 +812,9 @@ async fn spawn_worker(
         frame_lock: tokio::sync::Mutex::new(()),
         assigned_crawls: AtomicU64::new(0),
         active_sessions: AtomicUsize::new(0),
+        peak_active_sessions: AtomicUsize::new(0),
+        session_slots: (max_contexts_per_worker > 0)
+            .then(|| Arc::new(Semaphore::new(max_contexts_per_worker))),
         session_drained: Notify::new(),
         recycling: AtomicBool::new(false),
         dead: AtomicBool::new(false),

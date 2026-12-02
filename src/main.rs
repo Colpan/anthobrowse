@@ -33,7 +33,7 @@ async fn main() -> Result<()> {
             println!("Usage:");
             println!("  anthobrowse verify");
             println!("  anthobrowse batch [urls.txt] [--workers 2] [--concurrency 16] [--recycle-every 40] [--screenshots 4]");
-            println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--workers 2] [--recycle-every 500] [--js-max-heap-mb 256] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--workers 2] [--recycle-every 500] [--max-contexts-per-worker 4] [--js-max-heap-mb 256] [--headed] [--display :99] [--chrome-bin <path>]");
             println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--force-dynamic] [--accelerate-timers] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
             Ok(())
         }
@@ -91,6 +91,7 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
     let mut unix_sock: Option<String> = None;
     let mut workers = 2usize;
     let mut recycle_every = 500u64;
+    let mut max_contexts_per_worker = 4usize;
     let mut js_max_old_space_mb = 256u32;
     let mut headed = false;
     let mut display: Option<String> = None;
@@ -113,6 +114,10 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
             }
             "--recycle-every" if i + 1 < args.len() => {
                 recycle_every = args[i + 1].parse().unwrap_or(500);
+                i += 1;
+            }
+            "--max-contexts-per-worker" if i + 1 < args.len() => {
+                max_contexts_per_worker = args[i + 1].parse().unwrap_or(4);
                 i += 1;
             }
             "--js-max-heap-mb" if i + 1 < args.len() => {
@@ -144,13 +149,14 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
         max_crawls_per_worker: recycle_every,
         browser_mode,
         js_max_old_space_mb,
+        max_contexts_per_worker,
         ..Default::default()
     })
     .await?;
 
     let bound = serve_tcp(&tcp_bind, engine.clone()).await?;
     println!(
-        "Anthobrowse Binary Multiplexed Daemon listening on tcp://{bound} (workers={workers}, recycle_every={recycle_every})"
+        "Anthobrowse Binary Multiplexed Daemon listening on tcp://{bound} (workers={workers}, max_contexts_per_worker={max_contexts_per_worker}, recycle_every={recycle_every})"
     );
 
     #[cfg(unix)]
@@ -1149,8 +1155,48 @@ async fn verify_context_reuse_and_telemetry(base_url: &str, proxy_url: &str) -> 
         bail!("Expected evict_context to remove cached entry ({before_evict} -> {after_evict})");
     }
 
+    // 5) Per-worker concurrency cap queues bursts without overloading a worker process
+    let capped_engine = AnthoEngine::launch(EngineConfig {
+        worker_processes: 1,
+        max_crawls_per_worker: 50,
+        max_contexts_per_worker: 2,
+        ..Default::default()
+    })
+    .await?;
+    let capped_addr = serve_tcp("127.0.0.1:0", capped_engine.clone()).await?;
+    let capped_client = DaemonClient::connect_tcp(capped_addr).await?;
+    let mut futs = Vec::new();
+    for idx in 0..5 {
+        let c = capped_client.clone();
+        let u = format!("{base_url}/suite?burst={idx}");
+        futs.push(tokio::spawn(async move {
+            c.crawl(&DaemonCrawlRequest {
+                steps: vec![
+                    CrawlStep::Goto {
+                        url: u,
+                        ready_js: None,
+                        ready_selector: None,
+                    },
+                    CrawlStep::Sleep { ms: 60 },
+                ],
+                ..Default::default()
+            })
+            .await
+        }));
+    }
+    for fut in futs {
+        let res = fut.await??;
+        if !res.meta.ok {
+            bail!("Capped burst crawl failed: {:?}", res.meta.error);
+        }
+    }
+    let peaks = capped_engine.worker_peak_active_sessions().await;
+    if peaks != vec![2] {
+        bail!("Expected per-worker peak active sessions == [2], got {peaks:?}");
+    }
+
     println!(
-        "      Context reuse ok (key={key}, status={:?}, proxy_ms={:?}, reqs={}) | cleared cookies ok | reset & evict ok",
+        "      Context reuse ok (key={key}, status={:?}, proxy_ms={:?}, reqs={}) | cleared cookies ok | reset & evict ok | per-worker cap peak={peaks:?}",
         t1.main_status_code, t1.proxy_connect_ms, t1.network_requests
     );
     Ok(())
