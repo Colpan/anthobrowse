@@ -1162,21 +1162,33 @@ impl CrawlSession {
                     st.textContent = css;
                     target.appendChild(st);
                 }};
+                let hidden_props = [
+                    ['data-ab-tile-tr', 'transition', 'none'],
+                    ['data-ab-tile-an', 'animation-play-state', 'paused'],
+                    ['data-ab-tile-vis', 'visibility', 'hidden'],
+                    ['data-ab-tile-op', 'opacity', '0'],
+                    ['data-ab-tile-pe', 'pointer-events', 'none'],
+                ];
                 let hidden = 0;
+                const evh = window.innerHeight || 1080;
                 for (const el of deepQuerySelectorAll('*', document, 0)) {{
                     if (el.hasAttribute('data-ab-tile-hide')) continue;
                     const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-                    const pos = win.getComputedStyle(el).position;
-                    if (pos === 'fixed' || pos === 'sticky') {{
+                    const s = win.getComputedStyle(el);
+                    const pos = s.position;
+                    let shouldHide = pos === 'fixed';
+                    if (!shouldHide && pos === 'sticky') {{
+                        const r = getViewportRect(el);
+                        const topPin = s.top !== 'auto' ? (parseFloat(s.top) || 0) : null;
+                        const botPin = s.bottom !== 'auto' ? (parseFloat(s.bottom) || 0) : null;
+                        const stuckTop = topPin !== null && r.top <= Math.max(24, topPin + 4) && r.bottom > 0;
+                        const stuckBottom = botPin !== null && r.bottom >= evh - Math.max(24, botPin + 4) && r.top < evh;
+                        shouldHide = stuckTop || stuckBottom;
+                    }}
+                    if (shouldHide) {{
                         try {{ ensureStyle(el); }} catch (_) {{}}
                         el.setAttribute('data-ab-tile-hide', '1');
-                        for (const [attr, prop, val] of [
-                            ['data-ab-tile-tr', 'transition', 'none'],
-                            ['data-ab-tile-an', 'animation-play-state', 'paused'],
-                            ['data-ab-tile-vis', 'visibility', 'hidden'],
-                            ['data-ab-tile-op', 'opacity', '0'],
-                            ['data-ab-tile-pe', 'pointer-events', 'none'],
-                        ]) {{
+                        for (const [attr, prop, val] of hidden_props) {{
                             el.setAttribute(attr, el.style.getPropertyValue(prop) || '__none__');
                             el.style.setProperty(prop, val, 'important');
                         }}
@@ -1204,15 +1216,19 @@ impl CrawlSession {
                 }
                 prev_actual_y = actual_y;
                 let _ = self.tick_paintless(1).await;
-                if self
-                    .evaluate(&hide_fixed_js)
-                    .await
-                    .ok()
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0)
-                    > 0
-                {
-                    let _ = self.tick_paintless(1).await;
+                for _ in 0..2 {
+                    if self
+                        .evaluate(&hide_fixed_js)
+                        .await
+                        .ok()
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                        > 0
+                    {
+                        let _ = self.tick_paintless(1).await;
+                    } else {
+                        break;
+                    }
                 }
 
                 let tile = self.capture_single_viewport_frame("png", None).await?;

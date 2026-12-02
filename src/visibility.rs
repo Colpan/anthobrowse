@@ -365,22 +365,67 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
     return (domIndexMap.get(a) || 0) - (domIndexMap.get(b) || 0);
   }
 
+  function isNavChromeNode(el, s, r, ariaModal, role) {
+    if (ariaModal || role === 'dialog' || role === 'alertdialog') return false;
+    if (el.tagName === 'HEADER' || el.tagName === 'NAV') return true;
+    const pos = s.position;
+    if ((pos === 'fixed' || pos === 'sticky') && r.top <= 12 && r.width >= vw * 0.7 && r.height <= 130) {
+      if (el.querySelector('header, nav') !== null) return true;
+      const links = el.querySelectorAll('a[href]').length;
+      if (links >= 3 && !/(cookie|consent|gdpr|privacy|accept all|reject)/i.test(el.innerText || '')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function hasOverlayPaintOrContent(el, s) {
+    if (['IFRAME', 'IMG', 'SVG', 'CANVAS', 'VIDEO'].includes(el.tagName)) return true;
+    if (!isTransparentBg(s.backgroundColor)) return true;
+    if (s.backgroundImage && s.backgroundImage !== 'none') return true;
+    if (s.backdropFilter && s.backdropFilter !== 'none') return true;
+    if ((el.innerText || '').trim().length > 0) return true;
+    return el.querySelector('img, svg, iframe, button, input, video, canvas') !== null;
+  }
+
+  function classifyTransientOverlay(el, s, r) {
+    const pos = s.position;
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    const ariaModal = el.getAttribute('aria-modal') === 'true';
+    if (isNavChromeNode(el, s, r, ariaModal, role)) return null;
+
+    const onW = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+    const onH = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+    if (onW <= 20 || onH <= 20) return null;
+
+    const isDialog = ariaModal || role === 'dialog' || role === 'alertdialog';
+    if (isDialog) {
+      return hasOverlayPaintOrContent(el, s) ? 'modal' : null;
+    }
+
+    if (pos !== 'fixed' && pos !== 'sticky') return null;
+    if (!hasOverlayPaintOrContent(el, s)) return null;
+
+    const z = parseInt(s.zIndex || '0', 10) || 0;
+    const onAreaRatio = (onW * onH) / Math.max(1, vw * vh);
+    const spansEdge = onW >= vw * 0.7 && onH >= 70 && onH <= 360 && (r.bottom >= vh - 30 || r.top <= 30);
+    if (z >= 100 && (onAreaRatio >= 0.14 || onH >= vh * 0.85 || spansEdge)) {
+      return 'banner';
+    }
+    if (pos === 'fixed' && z >= 500 && onW >= 250 && onH >= 110) {
+      return 'banner';
+    }
+    return null;
+  }
+
   function isTransientOverlay(el, targetEl) {
     let cur = el;
     while (cur && cur.nodeType === 1) {
       if (cur === document.body || cur === document.documentElement) break;
       if (targetEl && visualContains(cur, targetEl)) return false;
       const s = getStyle(cur);
-      const pos = s.position;
-      const role = (cur.getAttribute('role') || '').toLowerCase();
-      const ariaModal = cur.getAttribute('aria-modal') === 'true';
-      const rect = rectInViewport(cur);
-      const areaRatio = (Math.max(0, rect.width) * Math.max(0, rect.height)) / Math.max(1, vw * vh);
-      const spansEdge = rect.width >= vw * 0.85 || rect.height >= vh * 0.85;
-      const z = parseInt(s.zIndex || '0', 10) || 0;
-
-      if (ariaModal || role === 'dialog' || role === 'alertdialog') return true;
-      if ((pos === 'fixed' || pos === 'sticky') && (areaRatio >= 0.12 || spansEdge || z >= 100)) return true;
+      const r = rectInViewport(cur);
+      if (classifyTransientOverlay(cur, s, r)) return true;
       cur = parentVisual(cur);
     }
     return false;
@@ -407,18 +452,11 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
         opaqueBoxes.push({ node, rect: r });
       }
 
-      const pos = s.position;
-      const role = (node.getAttribute('role') || '').toLowerCase();
-      const ariaModal = node.getAttribute('aria-modal') === 'true';
-      const areaRatio = (r.width * r.height) / Math.max(1, vw * vh);
-      const spansBottomOrTop = (pos === 'fixed' || pos === 'sticky') && r.width >= vw * 0.7 && r.height <= 320 && (r.bottom >= vh - 25 || r.top <= 25);
-      const z = parseInt(s.zIndex || '0', 10) || 0;
-      const isNavChrome = (node.tagName === 'HEADER' || node.tagName === 'NAV') && !ariaModal && role !== 'dialog' && role !== 'alertdialog';
-
-      if (!isNavChrome && (ariaModal || role === 'dialog' || role === 'alertdialog' || ((pos === 'fixed' || pos === 'sticky') && (areaRatio >= 0.14 || spansBottomOrTop) && z >= 100))) {
+      const ovKind = classifyTransientOverlay(node, s, r);
+      if (ovKind) {
         overlayRoots.push({
           node,
-          kind: (ariaModal || role === 'dialog' || role === 'alertdialog') ? 'modal' : 'banner',
+          kind: ovKind,
           rect: { x: round1(r.left), y: round1(r.top), w: round1(r.width), h: round1(r.height) }
         });
       }
@@ -1046,8 +1084,10 @@ pub const STRIP_TRANSIENT_OVERLAYS_JS: &str = r#"(() => {
   };
 
   const hasVisibleOrPaintedContent = (el, s) => {
+    if (['IFRAME', 'IMG', 'SVG', 'CANVAS', 'VIDEO'].includes(el.tagName)) return true;
     if (!isTransparentColor(s.backgroundColor)) return true;
     if (s.backgroundImage && s.backgroundImage !== 'none') return true;
+    if (s.backdropFilter && s.backdropFilter !== 'none') return true;
     if ((el.innerText || '').trim().length > 0) return true;
     return el.querySelector('img, svg, iframe, button, input, video, canvas') !== null;
   };
@@ -1059,6 +1099,19 @@ pub const STRIP_TRANSIENT_OVERLAYS_JS: &str = r#"(() => {
     return (root && root.host) ? root.host : null;
   };
 
+  const isNavChromeNode = (el, pos, r, ariaModal, role) => {
+    if (ariaModal || role === 'dialog' || role === 'alertdialog') return false;
+    if (el.tagName === 'HEADER' || el.tagName === 'NAV') return true;
+    if ((pos === 'fixed' || pos === 'sticky') && r.top <= 12 && r.width >= vw * 0.7 && r.height <= 130) {
+      if (el.querySelector('header, nav') !== null) return true;
+      const links = el.querySelectorAll('a[href]').length;
+      if (links >= 3 && !/(cookie|consent|gdpr|privacy|accept all|reject)/i.test(el.innerText || '')) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const scanRoot = (root) => {
     if (!root) return;
     for (const el of root.querySelectorAll('*')) {
@@ -1066,26 +1119,22 @@ pub const STRIP_TRANSIENT_OVERLAYS_JS: &str = r#"(() => {
       if (el.tagName === 'HTML' || el.tagName === 'BODY') continue;
       const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
       const s = win.getComputedStyle(el);
-      if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') === 0) continue;
+      if (s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse' || parseFloat(s.opacity || '1') <= 0.02) continue;
       const pos = s.position;
       const role = (el.getAttribute('role') || '').toLowerCase();
       const ariaModal = el.getAttribute('aria-modal') === 'true';
       const r = el.getBoundingClientRect();
       if (r.width <= 1 || r.height <= 1) continue;
-      const areaRatio = (Math.max(0, r.width) * Math.max(0, r.height)) / Math.max(1, vw * vh);
+      const onW = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+      const onH = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+      if (onW <= 20 || onH <= 20) continue;
+      if (isNavChromeNode(el, pos, r, ariaModal, role)) continue;
+
+      const onAreaRatio = (onW * onH) / Math.max(1, vw * vh);
       const z = parseInt(s.zIndex || '0', 10) || 0;
-      const isHeaderBar = (pos === 'fixed' || pos === 'sticky')
-        && r.top <= 12
-        && r.width >= vw * 0.7
-        && r.height <= 130
-        && el.querySelector('header, nav') !== null;
-      const isNavChrome = (el.tagName === 'HEADER' || el.tagName === 'NAV' || isHeaderBar)
-        && !ariaModal
-        && role !== 'dialog'
-        && role !== 'alertdialog';
-      if (isNavChrome) continue;
 
       if (ariaModal || role === 'dialog' || role === 'alertdialog') {
+        if (!hasVisibleOrPaintedContent(el, s)) continue;
         let target = el;
         let p = parentVisual(el);
         while (p && p.tagName !== 'BODY' && p.tagName !== 'HTML') {
@@ -1104,11 +1153,11 @@ pub const STRIP_TRANSIENT_OVERLAYS_JS: &str = r#"(() => {
         && hasVisibleOrPaintedContent(el, s)
         && (
           (z >= 100 && (
-            areaRatio >= 0.14
-            || r.height >= vh * 0.85
-            || (r.width >= vw * 0.7 && r.height >= 70 && r.height <= 360 && (r.bottom >= vh - 30 || r.top <= 30))
+            onAreaRatio >= 0.14
+            || onH >= vh * 0.85
+            || (onW >= vw * 0.7 && onH >= 70 && onH <= 360 && (r.bottom >= vh - 30 || r.top <= 30))
           ))
-          || (pos === 'fixed' && z >= 500 && r.width >= 250 && r.height >= 110)
+          || (pos === 'fixed' && z >= 500 && onW >= 250 && onH >= 110)
         )
       ) {
         toHide.add(el);

@@ -107,14 +107,20 @@ const PAGE_INSPECT_JS: &str = r#"(() => {
     const pos = s.position;
     const role = (el.getAttribute('role') || '').toLowerCase();
     const ariaModal = el.getAttribute('aria-modal') === 'true';
-    const areaRatio = (r.width * r.height) / Math.max(1, vw * vh);
-    const spansBottom = pos === 'fixed' && r.bottom >= vh - 20 && r.width >= vw * 0.7 && r.height <= 320;
+    const onW = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+    const onH = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+    if (onW <= 20 || onH <= 20) continue;
+    const areaRatio = (onW * onH) / Math.max(1, vw * vh);
+    const spansBottom = pos === 'fixed' && r.bottom >= vh - 20 && onW >= vw * 0.7 && onH <= 320;
     const z = parseInt(s.zIndex || '0', 10) || 0;
+    const hasPaint = ['IFRAME', 'IMG', 'SVG', 'CANVAS', 'VIDEO'].includes(el.tagName)
+      || (s.backgroundColor && s.backgroundColor !== 'transparent' && !/^rgba?\([^)]*,\s*0(?:\.0+)?\)$/.test(s.backgroundColor))
+      || (el.textContent || '').trim().length > 0;
 
-    if ((ariaModal || role === 'dialog' || role === 'alertdialog' || ((pos === 'fixed' || pos === 'sticky') && (areaRatio >= 0.14 || spansBottom) && z >= 100)) && overlays.length < 5) {
+    if ((ariaModal || role === 'dialog' || role === 'alertdialog' || (hasPaint && ((pos === 'fixed' || pos === 'sticky') && (areaRatio >= 0.14 || spansBottom) && z >= 100 || (pos === 'fixed' && z >= 500 && onW >= 250 && onH >= 110)))) && overlays.length < 5) {
       const label = (el.id ? '#' + el.id : el.tagName.toLowerCase() + (el.className && typeof el.className === 'string' ? '.' + el.className.trim().split(/\s+/)[0] : ''));
       const snippet = (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80);
-      if (snippet.length > 0 || areaRatio >= 0.2) {
+      if (snippet.length > 0 || areaRatio >= 0.2 || el.tagName === 'IFRAME') {
         overlays.push(label + (snippet ? ': "' + snippet + '"' : ''));
       }
     }

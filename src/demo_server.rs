@@ -730,6 +730,7 @@ const MULTI_STEP_SHADOW_HTML: &str = r#"<!DOCTYPE html>
 <body style="font-family:sans-serif;margin:20px;min-height:2200px">
   <header id="sticky-site-nav" style="position:sticky;top:0;width:100%;height:48px;z-index:500;background:#123;color:#fff"><span style="visibility:visible !important">Nav</span></header>
   <div id="empty-tracker-anchor" style="position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0);pointer-events:none"></div>
+  <div id="offscreen-drawer" style="position:fixed;top:0;left:-500px;width:360px;height:900px;background:#fff;z-index:2000">Offscreen Nav</div>
   <div id="floating-cookie-box" style="position:fixed;bottom:16px;right:16px;width:360px;height:140px;background:#fff;z-index:2000;border:1px solid #333;padding:12px">Accept Cookies</div>
   <div id="hidden-seo" style="display:none">Hidden CMS SEO Junk</div>
   <section id="hero-bg" style="height:100vh;background-image:url('/deep-spot-thumb.png');background-size:cover;padding:24px">

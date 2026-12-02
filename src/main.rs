@@ -816,7 +816,7 @@ async fn verify_shadow_iframe_capture_and_steps(
                 selector_clip: None,
             },
             CrawlStep::Evaluate {
-                expression: "({ dialog: document.getElementById('concession-dialog')?.hasAttribute('data-anthobrowse-stripped'), cookie: document.getElementById('floating-cookie-box')?.hasAttribute('data-anthobrowse-stripped'), nav: document.getElementById('sticky-site-nav')?.hasAttribute('data-anthobrowse-stripped'), empty: document.getElementById('empty-tracker-anchor')?.hasAttribute('data-anthobrowse-stripped') })".to_string(),
+                expression: "({ dialog: document.getElementById('concession-dialog')?.hasAttribute('data-anthobrowse-stripped'), cookie: document.getElementById('floating-cookie-box')?.hasAttribute('data-anthobrowse-stripped'), nav: document.getElementById('sticky-site-nav')?.hasAttribute('data-anthobrowse-stripped'), empty: document.getElementById('empty-tracker-anchor')?.hasAttribute('data-anthobrowse-stripped'), offscreen: document.getElementById('offscreen-drawer')?.hasAttribute('data-anthobrowse-stripped') })".to_string(),
             },
             CrawlStep::WaitForSelector {
                 selector: "#missing-optional-banner".to_string(),
@@ -859,19 +859,25 @@ async fn verify_shadow_iframe_capture_and_steps(
         bail!("Expected GTM script to NOT be blocked by default: {script_flags}");
     }
 
-    let visible_text = res
+    let visible_page = res
         .meta
         .step_results
         .get(7)
         .and_then(|s| s.visible_page.as_ref())
-        .map(|p| {
-            p.main_blocks
-                .iter()
-                .map(|b| b.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
+        .context("Missing ExtractVisible step")?;
+    if visible_page.stats.overlays_count != 2 {
+        bail!(
+            "Expected ExtractVisible to detect exactly 2 active overlays (concession + floating cookie), got {}: {:?}",
+            visible_page.stats.overlays_count,
+            visible_page.overlays
+        );
+    }
+    let visible_text = visible_page
+        .main_blocks
+        .iter()
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     for needle in [
         "Shadow Component Visible Title",
         "Slotted Offer Badge",
@@ -978,6 +984,7 @@ async fn verify_shadow_iframe_capture_and_steps(
         || strip_audit.get("cookie").and_then(Value::as_bool) != Some(true)
         || strip_audit.get("nav").and_then(Value::as_bool) != Some(false)
         || strip_audit.get("empty").and_then(Value::as_bool) != Some(false)
+        || strip_audit.get("offscreen").and_then(Value::as_bool) != Some(false)
     {
         bail!("Unexpected strip_overlays target audit: {strip_audit}");
     }
