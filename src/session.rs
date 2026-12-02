@@ -539,7 +539,13 @@ impl CrawlSession {
         }
 
         apply_stealth_to_session(&worker.cdp, &session_id, &profile).await?;
-        install_runtime_observers(&worker.cdp, &session_id, opts.accelerate_timers).await?;
+        install_runtime_observers(
+            &worker.cdp,
+            &session_id,
+            opts.dom_settle_ms > 0,
+            opts.accelerate_timers,
+        )
+        .await?;
 
         let initial_blocked = build_blocked_urls(
             opts.block_media_during_crawl,
@@ -738,7 +744,8 @@ impl CrawlSession {
             }
         }
 
-        self.check_fast_fail_block(url, true).await?;
+        // Check HTTP status immediately (zero CDP JS eval unless status is suspicious)
+        self.check_fast_fail_block(url, false).await?;
 
         let custom_check_expr = if let Some(sel) = ready_selector {
             let custom_clause = ready_js_expr
@@ -761,8 +768,10 @@ impl CrawlSession {
         let fallback_after = Duration::from_millis((self.ready_timeout_ms / 2).clamp(2500, 6000));
         let quiet_target_ms = self.dom_settle_ms;
         let quiet_net_target = Duration::from_millis(quiet_target_ms);
+        let max_timer_wait = Duration::from_millis(quiet_target_ms.clamp(450, 900));
         let mut ready_complete_since: Option<Instant> = None;
         let mut prev_dom_nodes = 0u64;
+        let mut last_dom_nodes = 0u64;
         let mut stable_checks = 0u32;
         let mut step = 0usize;
 
@@ -770,14 +779,20 @@ impl CrawlSession {
             if step % 3 == 1 {
                 let _ = self.tick_paintless(1).await;
             }
-            if step > 0 && step.is_multiple_of(5) {
-                self.check_fast_fail_block(url, true).await?;
-            } else {
-                self.check_fast_fail_block(url, false).await?;
-            }
+            self.check_fast_fail_block(url, step > 0 && step.is_multiple_of(8))
+                .await?;
 
             if let Some(ref expr) = custom_check_expr {
                 if let Ok(val) = self.evaluate(expr).await {
+                    if val == Value::Bool(true) {
+                        break;
+                    }
+                }
+            } else if quiet_target_ms == 0 {
+                if let Ok(val) = self
+                    .evaluate("document.readyState === 'complete' && !!document.body && (document.body.children.length > 0)")
+                    .await
+                {
                     if val == Value::Bool(true) {
                         break;
                     }
@@ -793,19 +808,17 @@ impl CrawlSession {
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     let dom_nodes = st.get("domNodes").and_then(Value::as_u64).unwrap_or(0);
+                    last_dom_nodes = dom_nodes;
                     let dom_quiet_ms = st.get("domQuietMs").and_then(Value::as_u64).unwrap_or(0);
                     let pending_timers =
                         st.get("pendingTimers").and_then(Value::as_u64).unwrap_or(0);
 
                     if ready_complete {
                         let since = *ready_complete_since.get_or_insert_with(Instant::now);
-                        if quiet_target_ms == 0 {
-                            break;
-                        }
                         let (crit_inflight, crit_quiet) =
                             self.net_tracker.critical_inflight_and_quiet();
                         let timers_settled =
-                            pending_timers == 0 || since.elapsed() >= Duration::from_millis(2000);
+                            pending_timers == 0 || since.elapsed() >= max_timer_wait;
                         if crit_inflight == 0
                             && crit_quiet >= quiet_net_target
                             && dom_quiet_ms >= quiet_target_ms
@@ -832,12 +845,17 @@ impl CrawlSession {
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
 
-        if custom_check_expr.is_some() && self.dom_settle_ms > 0 {
+        if custom_check_expr.is_some() && quiet_target_ms > 0 {
             self.net_tracker
-                .wait_quiescent(1, Duration::from_millis(200), Duration::from_millis(800))
+                .wait_quiescent(
+                    1,
+                    Duration::from_millis(quiet_target_ms.min(200)),
+                    Duration::from_millis(quiet_target_ms.clamp(250, 500)),
+                )
                 .await;
         }
-        self.check_fast_fail_block(url, true).await?;
+        let check_end_dom = last_dom_nodes < 200;
+        self.check_fast_fail_block(url, check_end_dom).await?;
         let _ = self.tick_paintless(1).await;
         Ok(())
     }
@@ -2083,8 +2101,18 @@ fn step_action_name(step: &CrawlStep) -> &'static str {
 
 const DETECT_BLOCK_JS: &str = r#"(() => {
   const title = (document.title || '').trim();
-  const body = document.body ? (document.body.innerText || '') : '';
-  const bodyHead = body.slice(0, 1500);
+  const hasBlockTitle = title === 'Just a moment...'
+    || title === 'Attention Required! | Cloudflare'
+    || title.includes('Cloudflare')
+    || title.includes('Access Denied')
+    || title.includes('Access to this page has been denied')
+    || title.includes('Human Verification')
+    || title.includes('Verify you are human');
+  // Fast exit without reading body text on populated normal pages
+  if (!hasBlockTitle && document.getElementsByTagName('*').length >= 250) {
+    return null;
+  }
+  const bodyHead = document.body ? (document.body.textContent || '').slice(0, 1500) : '';
   if (
     title === 'Just a moment...'
     || title === 'Attention Required! | Cloudflare'
