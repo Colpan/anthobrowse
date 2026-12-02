@@ -1157,7 +1157,8 @@ impl CrawlSession {
 
         let scroll_res: Result<()> = async {
             let mut covered = vh;
-            while covered < total_h {
+            let mut prev_actual_y = 0u32;
+            while covered < total_h && tiles.len() < 16 {
                 let target_y = covered.min(total_h.saturating_sub(vh));
                 let actual_y = self
                     .evaluate(&format!(
@@ -1166,6 +1167,10 @@ impl CrawlSession {
                     .await?
                     .as_u64()
                     .unwrap_or(target_y as u64) as u32;
+                if actual_y <= prev_actual_y || actual_y.saturating_add(vh) <= covered {
+                    break;
+                }
+                prev_actual_y = actual_y;
                 let _ = self.tick_paintless(1).await;
                 if self
                     .evaluate(&hide_fixed_js)
@@ -1179,10 +1184,13 @@ impl CrawlSession {
                 }
 
                 let tile = self.capture_single_viewport_frame("png", None).await?;
-                let crop_top = covered.saturating_sub(actual_y).min(vh.saturating_sub(1));
-                let added = vh.saturating_sub(crop_top).max(1);
+                let crop_top = covered.saturating_sub(actual_y);
+                let added = vh.saturating_sub(crop_top);
+                if added == 0 {
+                    break;
+                }
                 tiles.push((tile, crop_top));
-                covered = covered.saturating_add(added);
+                covered = actual_y.saturating_add(vh);
             }
             Ok(())
         }
