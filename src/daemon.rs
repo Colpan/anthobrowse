@@ -127,6 +127,14 @@ pub struct DaemonCrawlRequest {
     #[serde(default)]
     pub proxy_bypass_list: Option<String>,
     #[serde(default)]
+    pub context_key: Option<String>,
+    #[serde(default)]
+    pub context_ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub clear_cookies_on_reuse: bool,
+    #[serde(default)]
+    pub reset_context: bool,
+    #[serde(default)]
     pub extra_blocked_urls: Vec<String>,
     #[serde(default)]
     pub capture_url_patterns: Vec<String>,
@@ -158,6 +166,10 @@ impl Default for DaemonCrawlRequest {
             ready_timeout_ms: None,
             proxy: None,
             proxy_bypass_list: None,
+            context_key: None,
+            context_ttl_secs: None,
+            clear_cookies_on_reuse: false,
+            reset_context: false,
             extra_blocked_urls: Vec::new(),
             capture_url_patterns: Vec::new(),
             steps: Vec::new(),
@@ -326,6 +338,10 @@ async fn execute_crawl_request(
                 ready_timeout_ms: req.ready_timeout_ms.unwrap_or(defaults.ready_timeout_ms),
                 extra_blocked_urls: req.extra_blocked_urls,
                 capture_url_patterns: req.capture_url_patterns,
+                context_key: req.context_key,
+                context_ttl_secs: req.context_ttl_secs.unwrap_or(defaults.context_ttl_secs),
+                clear_cookies_on_reuse: req.clear_cookies_on_reuse,
+                reset_context: req.reset_context,
             })
             .await?;
 
@@ -573,5 +589,13 @@ mod tests {
         assert_eq!(spec.format, "jpeg");
         assert_eq!(spec.quality, 82);
         assert!(matches!(spec.to_options().format, ImageFormat::Jpeg(82)));
+
+        let req: DaemonCrawlRequest = serde_json::from_str(
+            r#"{"url":"https://example.com","context_key":"ip-1","clear_cookies_on_reuse":true,"context_ttl_secs":120}"#,
+        )
+        .unwrap();
+        assert_eq!(req.context_key.as_deref(), Some("ip-1"));
+        assert!(req.clear_cookies_on_reuse);
+        assert_eq!(req.context_ttl_secs, Some(120));
     }
 }

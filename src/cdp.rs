@@ -2,12 +2,12 @@ use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
 
 #[derive(Clone, Debug)]
@@ -24,6 +24,11 @@ struct TrackerState {
     capture_patterns: Vec<String>,
     pending_captures: HashMap<String, CapturedResponseMeta>,
     finished_captures: Vec<CapturedResponseMeta>,
+    main_frame_id: Option<String>,
+    main_status_code: Option<u16>,
+    final_url: Option<String>,
+    request_count: u64,
+    encoded_bytes: u64,
 }
 
 pub struct SessionNetworkTracker {
@@ -39,16 +44,42 @@ impl SessionNetworkTracker {
                 capture_patterns,
                 pending_captures: HashMap::new(),
                 finished_captures: Vec::new(),
+                main_frame_id: None,
+                main_status_code: None,
+                final_url: None,
+                request_count: 0,
+                encoded_bytes: 0,
             }),
         }
     }
 
-    fn update(&self, req_id: &str, started: bool) {
+    pub fn set_main_frame_id(&self, frame_id: &str) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.main_frame_id = Some(frame_id.to_string());
+        }
+    }
+
+    pub fn reset_navigation_metrics(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.main_status_code = None;
+            guard.final_url = None;
+            guard.request_count = 0;
+            guard.encoded_bytes = 0;
+            guard.in_flight.clear();
+            guard.pending_captures.clear();
+            guard.finished_captures.clear();
+        }
+    }
+
+    fn update(&self, req_id: &str, started: bool, encoded_delta: u64) {
         if let Ok(mut guard) = self.state.lock() {
             if started {
-                guard.in_flight.insert(req_id.to_string());
+                if guard.in_flight.insert(req_id.to_string()) {
+                    guard.request_count = guard.request_count.saturating_add(1);
+                }
             } else {
                 guard.in_flight.remove(req_id);
+                guard.encoded_bytes = guard.encoded_bytes.saturating_add(encoded_delta);
                 if let Some(meta) = guard.pending_captures.remove(req_id) {
                     if guard.finished_captures.len() < 100 {
                         guard.finished_captures.push(meta);
@@ -59,9 +90,30 @@ impl SessionNetworkTracker {
         }
     }
 
-    fn on_response_received(&self, req_id: &str, url: &str, status: u16, mime_type: &str) {
+    fn on_response_received(
+        &self,
+        req_id: &str,
+        frame_id: &str,
+        rtype: &str,
+        url: &str,
+        status: u16,
+        mime_type: &str,
+    ) {
         if let Ok(mut guard) = self.state.lock() {
+            if rtype == "Document" && !url.starts_with("data:") && url != "about:blank" {
+                let matches_main = match guard.main_frame_id {
+                    Some(ref mf) => mf == frame_id,
+                    None => true,
+                };
+                if matches_main {
+                    guard.main_status_code = Some(status);
+                    guard.final_url = Some(url.to_string());
+                }
+            }
             if guard.capture_patterns.is_empty() || guard.finished_captures.len() >= 100 {
+                return;
+            }
+            if !matches!(rtype, "XHR" | "Fetch") && !mime_type.contains("json") {
                 return;
             }
             let matched = guard
@@ -80,6 +132,20 @@ impl SessionNetworkTracker {
                 );
             }
         }
+    }
+
+    pub fn summary(&self) -> (u64, u64, Option<u16>, Option<String>) {
+        self.state
+            .lock()
+            .map(|g| {
+                (
+                    g.request_count,
+                    g.encoded_bytes,
+                    g.main_status_code,
+                    g.final_url.clone(),
+                )
+            })
+            .unwrap_or((0, 0, None, None))
     }
 
     pub fn drain_finished_captures(&self) -> Vec<CapturedResponseMeta> {
@@ -118,6 +184,8 @@ pub struct CdpConnection {
     tx: mpsc::UnboundedSender<Message>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     net_trackers: Arc<Mutex<HashMap<String, Arc<SessionNetworkTracker>>>>,
+    disconnected: Arc<AtomicBool>,
+    close_notify: Arc<Notify>,
 }
 
 impl CdpConnection {
@@ -180,8 +248,13 @@ impl CdpConnection {
             }
         });
 
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let close_notify = Arc::new(Notify::new());
+
         let pending_reader = pending.clone();
         let trackers_reader = net_trackers.clone();
+        let disc_reader = disconnected.clone();
+        let notify_reader = close_notify.clone();
         tokio::spawn(async move {
             while let Some(Ok(msg)) = read.next().await {
                 let Message::Text(txt) = msg else { continue };
@@ -200,6 +273,11 @@ impl CdpConnection {
                     dispatch_network_event(&trackers_reader, sid, method, &val);
                 }
             }
+            disc_reader.store(true, Ordering::Release);
+            if let Ok(mut pending_map) = pending_reader.lock() {
+                pending_map.clear();
+            }
+            notify_reader.notify_waiters();
         });
 
         Ok(Arc::new(Self {
@@ -207,7 +285,17 @@ impl CdpConnection {
             tx,
             pending,
             net_trackers,
+            disconnected,
+            close_notify,
         }))
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::Acquire)
+    }
+
+    pub fn close_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.close_notify.notified()
     }
 
     pub fn register_network_tracker(
@@ -312,11 +400,15 @@ fn dispatch_network_event(
             if matches!(rtype, "WebSocket" | "EventSource" | "Ping") || url.starts_with("data:") {
                 return;
             }
-            tracker.update(req_id, true);
+            tracker.update(req_id, true, 0);
         }
         "Network.responseReceived" => {
             let rtype = val
                 .pointer("/params/type")
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            let frame_id = val
+                .pointer("/params/frameId")
                 .and_then(|s| s.as_str())
                 .unwrap_or("");
             let mime = val
@@ -331,12 +423,17 @@ fn dispatch_network_event(
                 .pointer("/params/response/status")
                 .and_then(|n| n.as_u64())
                 .unwrap_or(0) as u16;
-            if matches!(rtype, "XHR" | "Fetch") || mime.contains("json") {
-                tracker.on_response_received(req_id, url, status, mime);
-            }
+            tracker.on_response_received(req_id, frame_id, rtype, url, status, mime);
         }
-        "Network.loadingFinished" | "Network.loadingFailed" | "Network.requestServedFromCache" => {
-            tracker.update(req_id, false);
+        "Network.loadingFinished" => {
+            let encoded = val
+                .pointer("/params/encodedDataLength")
+                .and_then(|n| n.as_u64())
+                .unwrap_or(0);
+            tracker.update(req_id, false, encoded);
+        }
+        "Network.loadingFailed" | "Network.requestServedFromCache" => {
+            tracker.update(req_id, false, 0);
         }
         _ => {}
     }

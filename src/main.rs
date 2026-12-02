@@ -33,7 +33,7 @@ async fn main() -> Result<()> {
             println!("Usage:");
             println!("  anthobrowse verify");
             println!("  anthobrowse batch [urls.txt] [--workers 2] [--concurrency 16] [--recycle-every 40] [--screenshots 4]");
-            println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--workers 2] [--recycle-every 500] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--workers 2] [--recycle-every 500] [--max-contexts-per-worker 4] [--js-max-heap-mb 256] [--headed] [--display :99] [--chrome-bin <path>]");
             println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--force-dynamic] [--accelerate-timers] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
             Ok(())
         }
@@ -91,6 +91,8 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
     let mut unix_sock: Option<String> = None;
     let mut workers = 2usize;
     let mut recycle_every = 500u64;
+    let mut max_contexts_per_worker = 4usize;
+    let mut js_max_old_space_mb = 256u32;
     let mut headed = false;
     let mut display: Option<String> = None;
     let mut chrome_bin: Option<std::path::PathBuf> = None;
@@ -112,6 +114,14 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
             }
             "--recycle-every" if i + 1 < args.len() => {
                 recycle_every = args[i + 1].parse().unwrap_or(500);
+                i += 1;
+            }
+            "--max-contexts-per-worker" if i + 1 < args.len() => {
+                max_contexts_per_worker = args[i + 1].parse().unwrap_or(4);
+                i += 1;
+            }
+            "--js-max-heap-mb" if i + 1 < args.len() => {
+                js_max_old_space_mb = args[i + 1].parse().unwrap_or(256);
                 i += 1;
             }
             "--headed" => headed = true,
@@ -138,12 +148,15 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
         worker_processes: workers,
         max_crawls_per_worker: recycle_every,
         browser_mode,
+        js_max_old_space_mb,
+        max_contexts_per_worker,
+        ..Default::default()
     })
     .await?;
 
     let bound = serve_tcp(&tcp_bind, engine.clone()).await?;
     println!(
-        "Anthobrowse Binary Multiplexed Daemon listening on tcp://{bound} (workers={workers}, recycle_every={recycle_every})"
+        "Anthobrowse Binary Multiplexed Daemon listening on tcp://{bound} (workers={workers}, max_contexts_per_worker={max_contexts_per_worker}, recycle_every={recycle_every})"
     );
 
     #[cfg(unix)]
@@ -400,7 +413,7 @@ async fn run_verify_suite() -> Result<()> {
 
     let initial_pids = engine.worker_pids().await;
     println!(
-        "[1/5] Launched `chrome-headless-shell` ({}) — Initial PID: {:?}",
+        "[1/6] Launched `chrome-headless-shell` ({}) — Initial PID: {:?}",
         engine.chrome_version().await,
         initial_pids
     );
@@ -410,6 +423,7 @@ async fn run_verify_suite() -> Result<()> {
     let (proxy_url, proxy_hits) = verify_dual_proxy_and_cookies(&engine, &base_url).await?;
     verify_daemon_and_recycle(&engine, &base_url, &proxy_url, &proxy_hits, &initial_pids).await?;
     verify_shadow_iframe_capture_and_steps(&engine, &server, &base_url).await?;
+    verify_context_reuse_and_telemetry(&base_url, &proxy_url).await?;
 
     println!("\nALL CHECKS PASSED!");
     Ok(())
@@ -420,7 +434,7 @@ async fn verify_visible_extract_and_spot_shot(
     server: &VerifyServer,
     base_url: &str,
 ) -> Result<()> {
-    println!("\n[2/5] Verifying 0-FPS Visible-Only Extraction + Below-the-Fold Spot Screenshot...");
+    println!("\n[2/6] Verifying 0-FPS Visible-Only Extraction + Below-the-Fold Spot Screenshot...");
     let suite_url = format!("{base_url}/suite");
     let sess = engine.new_session(SessionOptions::default()).await?;
     sess.goto(&suite_url, Some("window.__HYDRATED__ === true"))
@@ -587,7 +601,7 @@ async fn verify_dual_proxy_and_cookies(
     engine: &Arc<AnthoEngine>,
     base_url: &str,
 ) -> Result<(String, Arc<std::sync::atomic::AtomicU64>)> {
-    println!("\n[3/5] Verifying Simultaneous HTTP + SOCKS5 Proxies & Cookie/Storage Isolation...");
+    println!("\n[3/6] Verifying Simultaneous HTTP + SOCKS5 Proxies & Cookie/Storage Isolation...");
     let (addr_a, hits_a) = start_mock_authenticated_proxy("user1:pass1").await?;
     let (addr_b, hits_b) = start_mock_socks5_proxy("user2", "pass2").await?;
     let proxy_a = format!("http://user1:pass1@127.0.0.1:{}", addr_a.port());
@@ -653,7 +667,7 @@ async fn verify_daemon_and_recycle(
     proxy_hits: &Arc<std::sync::atomic::AtomicU64>,
     initial_pids: &[u32],
 ) -> Result<()> {
-    println!("\n[4/5] Verifying Multiplexed Binary Daemon + Zero-Downtime Auto-Recycle...");
+    println!("\n[4/6] Verifying Multiplexed Binary Daemon + Zero-Downtime Auto-Recycle...");
     let daemon_addr = serve_tcp("127.0.0.1:0", engine.clone()).await?;
     let client = DaemonClient::connect_tcp(daemon_addr).await?;
     let suite_url = format!("{base_url}/suite");
@@ -733,7 +747,7 @@ async fn verify_shadow_iframe_capture_and_steps(
     base_url: &str,
 ) -> Result<()> {
     println!(
-        "\n[5/5] Verifying Shadow DOM / Same-Origin Iframe, Ready Selector, URL Blocking, XHR JSON Capture, and Multi-Step Pipeline..."
+        "\n[5/6] Verifying Shadow DOM / Same-Origin Iframe, Ready Selector, URL Blocking, XHR JSON Capture, and Multi-Step Pipeline..."
     );
     let bg_hits_before = server.deep_image_hits.load(Ordering::Relaxed);
     let daemon_addr = serve_tcp("127.0.0.1:0", engine.clone()).await?;
@@ -1008,6 +1022,182 @@ async fn verify_shadow_iframe_capture_and_steps(
         all_html.len(),
         vis_html.len(),
         api_capture.url
+    );
+    Ok(())
+}
+
+async fn verify_context_reuse_and_telemetry(base_url: &str, proxy_url: &str) -> Result<()> {
+    println!(
+        "\n[6/6] Verifying Keyed BrowserContext Reuse, Cookie Clearing, and Proxy Telemetry..."
+    );
+    let engine = AnthoEngine::launch(EngineConfig {
+        worker_processes: 2,
+        max_crawls_per_worker: 100,
+        ..Default::default()
+    })
+    .await?;
+    let daemon_addr = serve_tcp("127.0.0.1:0", engine.clone()).await?;
+    let client = DaemonClient::connect_tcp(daemon_addr).await?;
+    let key = "sticky-ip-alpha".to_string();
+
+    // 1) Initial crawl under `context_key` sets a cookie and warms BrowserContext + LocalProxyBridge
+    let first = client
+        .crawl(&DaemonCrawlRequest {
+            proxy: Some(proxy_url.to_string()),
+            proxy_bypass_list: Some("<-loopback>".to_string()),
+            context_key: Some(key.clone()),
+            steps: vec![
+                CrawlStep::Goto {
+                    url: format!("{base_url}/cookie-test?val=STICKY"),
+                    ready_js: None,
+                    ready_selector: None,
+                },
+                CrawlStep::Evaluate {
+                    expression:
+                        "(() => { document.cookie = 'reuse_marker=KEPT; path=/'; return document.cookie; })()"
+                            .to_string(),
+                },
+            ],
+            ..Default::default()
+        })
+        .await?;
+    if !first.meta.ok {
+        bail!("Initial keyed crawl failed: {:?}", first.meta.error);
+    }
+    let t1 = first
+        .meta
+        .telemetry
+        .context("Missing telemetry on crawl 1")?;
+    if t1.context_reused || t1.context_key.as_deref() != Some(key.as_str()) {
+        bail!("Expected first keyed crawl to initialize fresh context: {t1:?}");
+    }
+    if t1.main_status_code != Some(200) || t1.proxy_connect_ms.is_none() || t1.proxy_errors != 0 {
+        bail!("Unexpected proxy/document telemetry on crawl 1: {t1:?}");
+    }
+
+    // 2) Subsequent crawl with same `context_key` reuses warm BrowserContext + cookies
+    let second = client
+        .crawl(&DaemonCrawlRequest {
+            url: format!("{base_url}/suite"),
+            proxy: Some(proxy_url.to_string()),
+            proxy_bypass_list: Some("<-loopback>".to_string()),
+            context_key: Some(key.clone()),
+            extract_js: Some("document.cookie".to_string()),
+            ..Default::default()
+        })
+        .await?;
+    if !second.meta.ok {
+        bail!("Reused keyed crawl failed: {:?}", second.meta.error);
+    }
+    let t2 = second
+        .meta
+        .telemetry
+        .context("Missing telemetry on crawl 2")?;
+    let cookies2 = second
+        .meta
+        .extracted
+        .as_ref()
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !t2.context_reused || !cookies2.contains("reuse_marker=KEPT") {
+        bail!("Expected context reuse and preserved cookie (`{cookies2}`): {t2:?}");
+    }
+
+    // 3) Reuse with `clear_cookies_on_reuse: true` keeps context warm while wiping cookies
+    let third = client
+        .crawl(&DaemonCrawlRequest {
+            url: format!("{base_url}/suite"),
+            proxy: Some(proxy_url.to_string()),
+            proxy_bypass_list: Some("<-loopback>".to_string()),
+            context_key: Some(key.clone()),
+            clear_cookies_on_reuse: true,
+            extract_js: Some("document.cookie".to_string()),
+            ..Default::default()
+        })
+        .await?;
+    let t3 = third
+        .meta
+        .telemetry
+        .context("Missing telemetry on crawl 3")?;
+    let cookies3 = third
+        .meta
+        .extracted
+        .as_ref()
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !t3.context_reused || cookies3.contains("reuse_marker=KEPT") {
+        bail!("Expected clear_cookies_on_reuse to clear cookies (`{cookies3}`): {t3:?}");
+    }
+
+    // 4) `reset_context: true` replaces cached BrowserContext cleanly
+    let fourth = client
+        .crawl(&DaemonCrawlRequest {
+            url: format!("{base_url}/suite"),
+            proxy: Some(proxy_url.to_string()),
+            proxy_bypass_list: Some("<-loopback>".to_string()),
+            context_key: Some(key.clone()),
+            reset_context: true,
+            ..Default::default()
+        })
+        .await?;
+    let t4 = fourth
+        .meta
+        .telemetry
+        .context("Missing telemetry on crawl 4")?;
+    if t4.context_reused {
+        bail!("Expected reset_context=true to force fresh context: {t4:?}");
+    }
+
+    let before_evict = engine.cached_context_count().await;
+    let evicted = engine.evict_context(&key).await;
+    let after_evict = engine.cached_context_count().await;
+    if !evicted || before_evict == 0 || after_evict != before_evict - 1 {
+        bail!("Expected evict_context to remove cached entry ({before_evict} -> {after_evict})");
+    }
+
+    // 5) Per-worker concurrency cap queues bursts without overloading a worker process
+    let capped_engine = AnthoEngine::launch(EngineConfig {
+        worker_processes: 1,
+        max_crawls_per_worker: 50,
+        max_contexts_per_worker: 2,
+        ..Default::default()
+    })
+    .await?;
+    let capped_addr = serve_tcp("127.0.0.1:0", capped_engine.clone()).await?;
+    let capped_client = DaemonClient::connect_tcp(capped_addr).await?;
+    let mut futs = Vec::new();
+    for idx in 0..5 {
+        let c = capped_client.clone();
+        let u = format!("{base_url}/suite?burst={idx}");
+        futs.push(tokio::spawn(async move {
+            c.crawl(&DaemonCrawlRequest {
+                steps: vec![
+                    CrawlStep::Goto {
+                        url: u,
+                        ready_js: None,
+                        ready_selector: None,
+                    },
+                    CrawlStep::Sleep { ms: 60 },
+                ],
+                ..Default::default()
+            })
+            .await
+        }));
+    }
+    for fut in futs {
+        let res = fut.await??;
+        if !res.meta.ok {
+            bail!("Capped burst crawl failed: {:?}", res.meta.error);
+        }
+    }
+    let peaks = capped_engine.worker_peak_active_sessions().await;
+    if peaks != vec![2] {
+        bail!("Expected per-worker peak active sessions == [2], got {peaks:?}");
+    }
+
+    println!(
+        "      Context reuse ok (key={key}, status={:?}, proxy_ms={:?}, reqs={}) | cleared cookies ok | reset & evict ok | per-worker cap peak={peaks:?}",
+        t1.main_status_code, t1.proxy_connect_ms, t1.network_requests
     );
     Ok(())
 }

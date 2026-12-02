@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::{Notify, OwnedSemaphorePermit};
 
 const BLOCKED_IMAGE_PATTERNS: &[&str] = &[
     "*.png",
@@ -81,6 +82,16 @@ pub struct SessionOptions {
     pub extra_blocked_urls: Vec<String>,
     /// URL substring or `*` wildcard patterns for XHR/Fetch JSON capture via `take_captured_responses`.
     pub capture_url_patterns: Vec<String>,
+    /// Optional stable key to reuse an existing `BrowserContext` + `LocalProxyBridge` (TLS/H2 sockets,
+    /// HTTP asset cache, cookies) across crawls instead of tearing down after each tab.
+    pub context_key: Option<String>,
+    /// Idle TTL in seconds before an unused cached `BrowserContext` is evicted (default `600`).
+    pub context_ttl_secs: u64,
+    /// When reusing a cached `context_key`, clears cookies (`Network.clearBrowserCookies`) before opening
+    /// the new tab while keeping Blink's HTTP script/asset cache and warm proxy sockets intact.
+    pub clear_cookies_on_reuse: bool,
+    /// Forces disposal and fresh creation of any cached context for `context_key` (e.g. after IP block).
+    pub reset_context: bool,
 }
 
 impl Default for SessionOptions {
@@ -98,6 +109,10 @@ impl Default for SessionOptions {
             ready_timeout_ms: 15_000,
             extra_blocked_urls: Vec::new(),
             capture_url_patterns: Vec::new(),
+            context_key: None,
+            context_ttl_secs: 600,
+            clear_cookies_on_reuse: false,
+            reset_context: false,
         }
     }
 }
@@ -336,6 +351,24 @@ pub struct SessionTelemetry {
     pub worker_pid: u32,
     pub paintless_ticks: u64,
     pub painted_frames: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_status_code: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_url: Option<String>,
+    #[serde(default)]
+    pub network_requests: u64,
+    #[serde(default)]
+    pub network_encoded_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_connect_ms: Option<u64>,
+    #[serde(default)]
+    pub proxy_errors: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_last_error: Option<String>,
+    #[serde(default)]
+    pub context_reused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_key: Option<String>,
 }
 
 /// An isolated `BrowserContext` + tab running at **0 FPS (zero pixel painting)**
@@ -354,20 +387,27 @@ pub struct CrawlSession {
     navigation_timeout_ms: u64,
     ready_timeout_ms: u64,
     net_tracker: Arc<SessionNetworkTracker>,
-    _proxy_bridge: Option<LocalProxyBridge>,
+    _proxy_bridge: Option<Arc<LocalProxyBridge>>,
+    _worker_permit: Option<OwnedSemaphorePermit>,
+    slot_available: Option<Arc<Notify>>,
+    context_key: Option<String>,
+    context_reused: bool,
+    dispose_context_on_close: bool,
     paintless_ticks: AtomicU64,
     painted_frames: AtomicU64,
     closed: bool,
 }
 
 impl CrawlSession {
-    pub(crate) async fn create(worker: Arc<ShellWorker>, opts: SessionOptions) -> Result<Self> {
-        let profile = opts
-            .stealth
-            .unwrap_or_else(|| StealthProfile::default_for_version(&worker.chrome_version));
-
-        let proxy_bridge = match opts.proxy {
-            Some(up) => Some(LocalProxyBridge::start(up).await?),
+    pub(crate) async fn create_context_and_tab(
+        worker: Arc<ShellWorker>,
+        opts: SessionOptions,
+        dispose_context_on_close: bool,
+        worker_permit: Option<OwnedSemaphorePermit>,
+        slot_available: Option<Arc<Notify>>,
+    ) -> Result<(Self, String, Option<Arc<LocalProxyBridge>>)> {
+        let proxy_bridge = match opts.proxy.clone() {
+            Some(up) => Some(Arc::new(LocalProxyBridge::start(up).await?)),
             None => None,
         };
 
@@ -375,7 +415,7 @@ impl CrawlSession {
         if let Some(ref bridge) = proxy_bridge {
             ctx_params["proxyServer"] = Value::String(bridge.browser_context_proxy_arg());
             if !opts.proxy_bypass_list.is_empty() {
-                ctx_params["proxyBypassList"] = Value::String(opts.proxy_bypass_list);
+                ctx_params["proxyBypassList"] = Value::String(opts.proxy_bypass_list.clone());
             }
         }
 
@@ -388,6 +428,36 @@ impl CrawlSession {
             .and_then(|s| s.as_str())
             .ok_or_else(|| anyhow!("Missing browserContextId: {ctx_res}"))?
             .to_string();
+
+        let sess = Self::open_in_existing_context(
+            worker,
+            browser_context_id.clone(),
+            proxy_bridge.clone(),
+            opts,
+            false,
+            dispose_context_on_close,
+            worker_permit,
+            slot_available,
+        )
+        .await?;
+
+        Ok((sess, browser_context_id, proxy_bridge))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn open_in_existing_context(
+        worker: Arc<ShellWorker>,
+        browser_context_id: String,
+        proxy_bridge: Option<Arc<LocalProxyBridge>>,
+        opts: SessionOptions,
+        context_reused: bool,
+        dispose_context_on_close: bool,
+        worker_permit: Option<OwnedSemaphorePermit>,
+        slot_available: Option<Arc<Notify>>,
+    ) -> Result<Self> {
+        let profile = opts
+            .stealth
+            .unwrap_or_else(|| StealthProfile::default_for_version(&worker.chrome_version));
 
         let mut create_params = json!({
             "url": "about:blank",
@@ -438,6 +508,12 @@ impl CrawlSession {
             .cdp
             .call("Network.enable", json!({}), Some(&session_id))
             .await?;
+        if context_reused && opts.clear_cookies_on_reuse {
+            let _ = worker
+                .cdp
+                .call("Network.clearBrowserCookies", json!({}), Some(&session_id))
+                .await;
+        }
         if worker.is_begin_frame_controlled {
             worker
                 .cdp
@@ -483,6 +559,11 @@ impl CrawlSession {
             ready_timeout_ms: opts.ready_timeout_ms.max(500),
             net_tracker,
             _proxy_bridge: proxy_bridge,
+            _worker_permit: worker_permit,
+            slot_available,
+            context_key: opts.context_key,
+            context_reused,
+            dispose_context_on_close,
             paintless_ticks: AtomicU64::new(0),
             painted_frames: AtomicU64::new(0),
             closed: false,
@@ -490,11 +571,23 @@ impl CrawlSession {
     }
 
     pub fn telemetry(&self) -> SessionTelemetry {
+        let (network_requests, network_encoded_bytes, main_status_code, final_url) =
+            self.net_tracker.summary();
+        let proxy_stats = self._proxy_bridge.as_ref().map(|b| b.stats());
         SessionTelemetry {
             worker_seq: self.worker.worker_seq,
             worker_pid: self.worker.pid(),
             paintless_ticks: self.paintless_ticks.load(Ordering::Relaxed),
             painted_frames: self.painted_frames.load(Ordering::Relaxed),
+            main_status_code,
+            final_url,
+            network_requests,
+            network_encoded_bytes,
+            proxy_connect_ms: proxy_stats.as_ref().and_then(|s| s.last_connect_ms),
+            proxy_errors: proxy_stats.as_ref().map(|s| s.tunnel_failures).unwrap_or(0),
+            proxy_last_error: proxy_stats.and_then(|s| s.last_error),
+            context_reused: self.context_reused,
+            context_key: self.context_key.clone(),
         }
     }
 
@@ -594,6 +687,7 @@ impl CrawlSession {
             None
         };
 
+        self.net_tracker.reset_navigation_metrics();
         let nav_res = self
             .worker
             .cdp
@@ -608,7 +702,15 @@ impl CrawlSession {
         if let Some(t) = ticker {
             let _ = t.await;
         }
-        nav_res?;
+        let nav_val = nav_res?;
+        if let Some(fid) = nav_val.get("frameId").and_then(|s| s.as_str()) {
+            self.net_tracker.set_main_frame_id(fid);
+        }
+        if let Some(err_text) = nav_val.get("errorText").and_then(|s| s.as_str()) {
+            if err_text != "net::ERR_ABORTED" {
+                return Err(anyhow!("Navigation failed for {url}: {err_text}"));
+            }
+        }
 
         let check_expr = if let Some(sel) = ready_selector {
             let custom_clause = ready_js_expr
@@ -934,7 +1036,12 @@ impl CrawlSession {
                         let cy = rect_val.get("y").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                         let cw = rect_val.get("w").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
                         let ch = rect_val.get("h").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-                        crop_image_buffer(&full_bytes, cx, cy, cw, ch, opts.format)
+                        let target_fmt = opts.format;
+                        tokio::task::spawn_blocking(move || {
+                            crop_image_buffer(&full_bytes, cx, cy, cw, ch, target_fmt)
+                        })
+                        .await
+                        .map_err(|e| anyhow!("crop join error: {e}"))?
                     }
                 } else {
                     Ok(full_bytes)
@@ -1143,7 +1250,9 @@ impl CrawlSession {
 
         let mut tiles: Vec<(Vec<u8>, u32)> = vec![(tile0, 0)];
         if total_h <= vh {
-            return stitch_image_tiles(&tiles, format);
+            return tokio::task::spawn_blocking(move || stitch_image_tiles(&tiles, format))
+                .await
+                .map_err(|e| anyhow!("stitch join error: {e}"))?;
         }
 
         let hide_fixed_js = format!(
@@ -1280,7 +1389,9 @@ impl CrawlSession {
         let _ = self.tick_paintless(1).await;
 
         scroll_res?;
-        stitch_image_tiles(&tiles, format)
+        tokio::task::spawn_blocking(move || stitch_image_tiles(&tiles, format))
+            .await
+            .map_err(|e| anyhow!("stitch join error: {e}"))?
     }
 
     /// Fetches and clears captured XHR/Fetch response bodies matching `SessionOptions::capture_url_patterns`.
@@ -1549,6 +1660,9 @@ impl CrawlSession {
             &self.session_id,
             &self.target_id,
             &self.browser_context_id,
+            self.dispose_context_on_close,
+            self._worker_permit.take(),
+            self.slot_available.as_deref(),
         )
         .await;
         Ok(())
@@ -1563,8 +1677,20 @@ impl Drop for CrawlSession {
             let sid = self.session_id.clone();
             let tid = self.target_id.clone();
             let cid = self.browser_context_id.clone();
+            let dispose_ctx = self.dispose_context_on_close;
+            let permit = self._worker_permit.take();
+            let slot_avail = self.slot_available.take();
             tokio::spawn(async move {
-                dispose_cdp_session(&worker, &sid, &tid, &cid).await;
+                dispose_cdp_session(
+                    &worker,
+                    &sid,
+                    &tid,
+                    &cid,
+                    dispose_ctx,
+                    permit,
+                    slot_avail.as_deref(),
+                )
+                .await;
             });
         }
     }
@@ -1575,12 +1701,35 @@ async fn dispose_cdp_session(
     session_id: &str,
     target_id: &str,
     browser_context_id: &str,
+    dispose_context: bool,
+    permit: Option<OwnedSemaphorePermit>,
+    slot_available: Option<&Notify>,
 ) {
     worker.cdp.unregister_network_tracker(session_id);
     let _ = worker
         .cdp
         .call("Target.closeTarget", json!({ "targetId": target_id }), None)
         .await;
+    if dispose_context {
+        let _ = worker
+            .cdp
+            .call(
+                "Target.disposeBrowserContext",
+                json!({ "browserContextId": browser_context_id }),
+                None,
+            )
+            .await;
+    }
+    if worker.active_sessions.fetch_sub(1, Ordering::AcqRel) == 1 {
+        worker.session_drained.notify_waiters();
+    }
+    drop(permit);
+    if let Some(n) = slot_available {
+        n.notify_waiters();
+    }
+}
+
+pub(crate) async fn dispose_cached_context(worker: &ShellWorker, browser_context_id: &str) {
     let _ = worker
         .cdp
         .call(
@@ -1589,74 +1738,122 @@ async fn dispose_cdp_session(
             None,
         )
         .await;
-    if worker.active_sessions.fetch_sub(1, Ordering::AcqRel) == 1 {
-        worker.session_drained.notify_waiters();
+}
+
+#[inline]
+fn blend_white(c: u8, alpha: u8) -> u8 {
+    if alpha == 255 {
+        c
+    } else {
+        let a = alpha as u16;
+        let inv = 255 - a;
+        ((c as u16 * a + 255 * inv) / 255) as u8
     }
 }
 
-fn append_rgba_band(
-    rgba_rows: &mut Vec<u8>,
+fn append_pixel_band(
+    out_rows: &mut Vec<u8>,
     buf: &[u8],
     info: &png::OutputInfo,
     rect: (u32, u32, u32, u32),
     target_w: u32,
+    channels: usize,
 ) -> Result<()> {
     let (x, y, w, h) = rect;
     let src_w = info.width as usize;
     let cx = x as usize;
     let cw = w as usize;
     let tw = target_w as usize;
-    match info.color_type {
-        png::ColorType::Rgba => {
+    let pad_bytes = tw.saturating_sub(cw) * channels;
+    let pad_byte = if channels == 3 { 255u8 } else { 0u8 };
+
+    match (info.color_type, channels) {
+        (png::ColorType::Rgba, 4) => {
             let src_stride = src_w * 4;
             let copy_bytes = cw * 4;
             for row in y..(y + h) {
                 let s = (row as usize * src_stride) + (cx * 4);
-                rgba_rows.extend_from_slice(&buf[s..s + copy_bytes]);
-                if cw < tw {
-                    rgba_rows.extend(std::iter::repeat_n(0u8, (tw - cw) * 4));
+                out_rows.extend_from_slice(&buf[s..s + copy_bytes]);
+                if pad_bytes > 0 {
+                    out_rows.extend(std::iter::repeat_n(pad_byte, pad_bytes));
                 }
             }
         }
-        png::ColorType::Rgb => {
+        (png::ColorType::Rgba, 3) => {
+            let src_stride = src_w * 4;
+            for row in y..(y + h) {
+                let s = (row as usize * src_stride) + (cx * 4);
+                for px in buf[s..s + cw * 4].as_chunks::<4>().0 {
+                    let a = px[3];
+                    if a == 255 {
+                        out_rows.extend_from_slice(&px[..3]);
+                    } else {
+                        out_rows.push(blend_white(px[0], a));
+                        out_rows.push(blend_white(px[1], a));
+                        out_rows.push(blend_white(px[2], a));
+                    }
+                }
+                if pad_bytes > 0 {
+                    out_rows.extend(std::iter::repeat_n(pad_byte, pad_bytes));
+                }
+            }
+        }
+        (png::ColorType::Rgb, 3) => {
+            let src_stride = src_w * 3;
+            let copy_bytes = cw * 3;
+            for row in y..(y + h) {
+                let s = (row as usize * src_stride) + (cx * 3);
+                out_rows.extend_from_slice(&buf[s..s + copy_bytes]);
+                if pad_bytes > 0 {
+                    out_rows.extend(std::iter::repeat_n(pad_byte, pad_bytes));
+                }
+            }
+        }
+        (png::ColorType::Rgb, 4) => {
             let src_stride = src_w * 3;
             for row in y..(y + h) {
                 let s = (row as usize * src_stride) + (cx * 3);
-                for px in 0..cw {
-                    let o = s + px * 3;
-                    rgba_rows.extend_from_slice(&[buf[o], buf[o + 1], buf[o + 2], 255]);
+                for px in buf[s..s + cw * 3].as_chunks::<3>().0 {
+                    out_rows.extend_from_slice(&[px[0], px[1], px[2], 255]);
                 }
-                if cw < tw {
-                    rgba_rows.extend(std::iter::repeat_n(0u8, (tw - cw) * 4));
+                if pad_bytes > 0 {
+                    out_rows.extend(std::iter::repeat_n(pad_byte, pad_bytes));
                 }
             }
         }
-        png::ColorType::GrayscaleAlpha => {
+        (png::ColorType::GrayscaleAlpha, ch) => {
             let src_stride = src_w * 2;
             for row in y..(y + h) {
                 let s = (row as usize * src_stride) + (cx * 2);
-                for px in 0..cw {
-                    let o = s + px * 2;
-                    rgba_rows.extend_from_slice(&[buf[o], buf[o], buf[o], buf[o + 1]]);
+                for px in buf[s..s + cw * 2].as_chunks::<2>().0 {
+                    if ch == 4 {
+                        out_rows.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+                    } else {
+                        let v = blend_white(px[0], px[1]);
+                        out_rows.extend_from_slice(&[v, v, v]);
+                    }
                 }
-                if cw < tw {
-                    rgba_rows.extend(std::iter::repeat_n(0u8, (tw - cw) * 4));
+                if pad_bytes > 0 {
+                    out_rows.extend(std::iter::repeat_n(pad_byte, pad_bytes));
                 }
             }
         }
-        png::ColorType::Grayscale => {
+        (png::ColorType::Grayscale, ch) => {
             for row in y..(y + h) {
                 let s = (row as usize * src_w) + cx;
-                for px in 0..cw {
-                    let v = buf[s + px];
-                    rgba_rows.extend_from_slice(&[v, v, v, 255]);
+                for &v in &buf[s..s + cw] {
+                    if ch == 4 {
+                        out_rows.extend_from_slice(&[v, v, v, 255]);
+                    } else {
+                        out_rows.extend_from_slice(&[v, v, v]);
+                    }
                 }
-                if cw < tw {
-                    rgba_rows.extend(std::iter::repeat_n(0u8, (tw - cw) * 4));
+                if pad_bytes > 0 {
+                    out_rows.extend(std::iter::repeat_n(pad_byte, pad_bytes));
                 }
             }
         }
-        other => {
+        (other, _) => {
             return Err(anyhow!("Unsupported PNG color type: {other:?}"));
         }
     }
@@ -1664,7 +1861,7 @@ fn append_rgba_band(
 }
 
 fn encode_image_bytes(
-    rgba_rows: &[u8],
+    pixels: &[u8],
     width: u32,
     height: u32,
     format: ImageFormat,
@@ -1680,28 +1877,15 @@ fn encode_image_bytes(
             encoder.set_compression(png::Compression::Fast);
             encoder.set_filter(png::FilterType::Sub);
             let mut writer = encoder.write_header()?;
-            writer.write_image_data(rgba_rows)?;
+            writer.write_image_data(pixels)?;
         }
         ImageFormat::Jpeg(quality) => {
             let w16 = u16::try_from(w)
                 .map_err(|_| anyhow!("JPEG width {w} exceeds encoder u16 limit"))?;
             let h16 = u16::try_from(h)
                 .map_err(|_| anyhow!("JPEG height {h} exceeds encoder u16 limit"))?;
-            let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-            for px in rgba_rows.as_chunks::<4>().0 {
-                let a = px[3];
-                if a == 255 {
-                    rgb.extend_from_slice(&px[..3]);
-                } else {
-                    let alpha = a as u16;
-                    let inv = 255 - alpha;
-                    rgb.push(((px[0] as u16 * alpha + 255 * inv) / 255) as u8);
-                    rgb.push(((px[1] as u16 * alpha + 255 * inv) / 255) as u8);
-                    rgb.push(((px[2] as u16 * alpha + 255 * inv) / 255) as u8);
-                }
-            }
             let encoder = jpeg_encoder::Encoder::new(&mut out, quality.clamp(1, 100));
-            encoder.encode(&rgb, w16, h16, jpeg_encoder::ColorType::Rgb)?;
+            encoder.encode(pixels, w16, h16, jpeg_encoder::ColorType::Rgb)?;
         }
     }
     Ok(out)
@@ -1726,16 +1910,24 @@ fn crop_image_buffer(
     let cy = y.min(src_h.saturating_sub(1));
     let cw = w.min(src_w - cx).max(1);
     let ch = h.min(src_h - cy).max(1);
+    let channels = match format {
+        ImageFormat::Png => 4,
+        ImageFormat::Jpeg(_) => 3,
+    };
 
-    let mut rgba_rows = Vec::with_capacity((cw * ch) as usize * 4);
-    append_rgba_band(&mut rgba_rows, &buf, &info, (cx, cy, cw, ch), cw)?;
-    encode_image_bytes(&rgba_rows, cw, ch, format)
+    let mut out_rows = Vec::with_capacity((cw * ch) as usize * channels);
+    append_pixel_band(&mut out_rows, &buf, &info, (cx, cy, cw, ch), cw, channels)?;
+    encode_image_bytes(&out_rows, cw, ch, format)
 }
 
 fn stitch_image_tiles(tiles: &[(Vec<u8>, u32)], format: ImageFormat) -> Result<Vec<u8>> {
     let mut width = 0u32;
     let mut total_height = 0u32;
-    let mut rgba_rows = Vec::new();
+    let channels = match format {
+        ImageFormat::Png => 4,
+        ImageFormat::Jpeg(_) => 3,
+    };
+    let mut out_rows = Vec::new();
 
     for (tile_bytes, crop_top) in tiles {
         let mut decoder = png::Decoder::new(std::io::Cursor::new(tile_bytes));
@@ -1746,22 +1938,24 @@ fn stitch_image_tiles(tiles: &[(Vec<u8>, u32)], format: ImageFormat) -> Result<V
 
         if width == 0 {
             width = info.width;
+            out_rows.reserve((width as usize) * (info.height as usize) * tiles.len() * channels);
         }
         let tile_w = info.width.min(width);
         let start_row = (*crop_top).min(info.height);
         let keep_rows = info.height.saturating_sub(start_row);
         total_height = total_height.saturating_add(keep_rows);
 
-        append_rgba_band(
-            &mut rgba_rows,
+        append_pixel_band(
+            &mut out_rows,
             &buf,
             &info,
             (0, start_row, tile_w, keep_rows),
             width,
+            channels,
         )?;
     }
 
-    encode_image_bytes(&rgba_rows, width, total_height, format)
+    encode_image_bytes(&out_rows, width, total_height, format)
 }
 
 fn step_action_name(step: &CrawlStep) -> &'static str {
