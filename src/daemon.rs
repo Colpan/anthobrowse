@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DaemonScreenshotSpec {
-    #[serde(default = "default_png")]
+    #[serde(default = "default_jpeg")]
     pub format: String,
     #[serde(default = "default_quality")]
     pub quality: u8,
@@ -40,7 +40,7 @@ pub struct DaemonScreenshotSpec {
 impl Default for DaemonScreenshotSpec {
     fn default() -> Self {
         Self {
-            format: default_png(),
+            format: default_jpeg(),
             quality: default_quality(),
             strip_overlays: false,
             only_if_overlays: false,
@@ -73,8 +73,8 @@ impl DaemonScreenshotSpec {
     }
 }
 
-fn default_png() -> String {
-    "png".to_string()
+fn default_jpeg() -> String {
+    "jpeg".to_string()
 }
 fn default_quality() -> u8 {
     82
@@ -560,5 +560,18 @@ impl DaemonClient {
             .map_err(|_| anyhow!("DaemonClient writer closed"))?;
 
         orx.await.context("DaemonClient response channel dropped")?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_screenshot_defaults_to_jpeg() {
+        let spec: DaemonScreenshotSpec = serde_json::from_str("{}").unwrap();
+        assert_eq!(spec.format, "jpeg");
+        assert_eq!(spec.quality, 82);
+        assert!(matches!(spec.to_options().format, ImageFormat::Jpeg(82)));
     }
 }

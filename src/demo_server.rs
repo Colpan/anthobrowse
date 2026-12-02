@@ -449,6 +449,48 @@ pub fn verify_png_signature(bytes: &[u8]) -> Result<(u32, u32)> {
     Ok((w, h))
 }
 
+pub fn verify_jpeg_signature(bytes: &[u8]) -> Result<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 || bytes[2] != 0xFF {
+        bail!("Invalid JPEG signature (len={})", bytes.len());
+    }
+    let mut i = 2usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if marker == 0xD9 || marker == 0xDA || i + 1 >= bytes.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            break;
+        }
+        if matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        ) && seg_len >= 7
+        {
+            let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+            let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            return Ok((w, h));
+        }
+        i += seg_len;
+    }
+    bail!("JPEG missing SOF dimensions (len={})", bytes.len());
+}
+
 const SUITE_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -686,7 +728,10 @@ const MULTI_STEP_SHADOW_HTML: &str = r#"<!DOCTYPE html>
   <script defer src="/googletagmanager.com/gtm.js"></script>
 </head>
 <body style="font-family:sans-serif;margin:20px;min-height:2200px">
-  <header id="sticky-site-nav" style="position:sticky;top:0;width:100%;height:48px;z-index:500;background:#123;color:#fff">Nav</header>
+  <header id="sticky-site-nav" style="position:sticky;top:0;width:100%;height:48px;z-index:500;background:#123;color:#fff"><span style="visibility:visible !important">Nav</span></header>
+  <div id="empty-tracker-anchor" style="position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0);pointer-events:none"></div>
+  <div id="offscreen-drawer" style="position:fixed;top:0;left:-500px;width:360px;height:900px;background:#fff;z-index:2000">Offscreen Nav</div>
+  <div id="floating-cookie-box" style="position:fixed;bottom:16px;right:16px;width:360px;height:140px;background:#fff;z-index:2000;border:1px solid #333;padding:12px">Accept Cookies</div>
   <div id="hidden-seo" style="display:none">Hidden CMS SEO Junk</div>
   <section id="hero-bg" style="height:100vh;background-image:url('/deep-spot-thumb.png');background-size:cover;padding:24px">
     <div id="host-wrap">

@@ -9,7 +9,8 @@ use anthobrowse::{
 use anyhow::{bail, Context, Result};
 use batch::{run_batch, BatchConfig};
 use demo_server::{
-    start_mock_authenticated_proxy, start_mock_socks5_proxy, verify_png_signature, VerifyServer,
+    start_mock_authenticated_proxy, start_mock_socks5_proxy, verify_jpeg_signature,
+    verify_png_signature, VerifyServer,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -482,6 +483,17 @@ async fn verify_visible_extract_and_spot_shot(
         })
         .await?;
     let (dw, dh) = verify_png_signature(&deep_crop)?;
+    let deep_crop_jpeg = sess
+        .capture_screenshot(ScreenshotOptions {
+            selector_clip: Some("#deep-spot-card".to_string()),
+            hydrate_blocked_images: false,
+            ..Default::default()
+        })
+        .await?;
+    let (djw, djh) = verify_jpeg_signature(&deep_crop_jpeg)?;
+    if djw != dw || djh != dh {
+        bail!("Expected clipped JPEG ({djw}x{djh}) to match PNG crop ({dw}x{dh})");
+    }
     let full_page_png = sess
         .capture_screenshot(ScreenshotOptions {
             format: ImageFormat::Png,
@@ -494,6 +506,18 @@ async fn verify_visible_extract_and_spot_shot(
     let (fw, fh) = verify_png_signature(&full_page_png)?;
     if fw < 1920 || fh <= 1500 {
         bail!("Expected full_page PNG taller than 1500px, got {fw}x{fh}");
+    }
+    let full_page_jpeg = sess
+        .capture_screenshot(ScreenshotOptions {
+            strip_overlays: true,
+            hydrate_blocked_images: false,
+            full_page: true,
+            ..Default::default()
+        })
+        .await?;
+    let (fjw, fjh) = verify_jpeg_signature(&full_page_jpeg)?;
+    if fjw != fw || fjh != fh {
+        bail!("Expected full_page JPEG ({fjw}x{fjh}) to match PNG ({fw}x{fh})");
     }
     let deep_after = sess.evaluate("!!window.__DEEP_INTERSECTED__").await?;
     let top_imgs = server.top_image_hits.load(Ordering::Relaxed);
@@ -762,7 +786,7 @@ async fn verify_shadow_iframe_capture_and_steps(
                 },
             },
             CrawlStep::CaptureScreenshot {
-                format: "png".to_string(),
+                format: "jpeg".to_string(),
                 quality: 82,
                 strip_overlays: false,
                 only_if_overlays: false,
@@ -772,7 +796,7 @@ async fn verify_shadow_iframe_capture_and_steps(
                 selector_clip: None,
             },
             CrawlStep::CaptureScreenshot {
-                format: "png".to_string(),
+                format: "jpeg".to_string(),
                 quality: 82,
                 strip_overlays: true,
                 only_if_overlays: true,
@@ -782,7 +806,7 @@ async fn verify_shadow_iframe_capture_and_steps(
                 selector_clip: None,
             },
             CrawlStep::CaptureScreenshot {
-                format: "png".to_string(),
+                format: "jpeg".to_string(),
                 quality: 82,
                 strip_overlays: true,
                 only_if_overlays: true,
@@ -790,6 +814,9 @@ async fn verify_shadow_iframe_capture_and_steps(
                 full_page: true,
                 scroll_to: None,
                 selector_clip: None,
+            },
+            CrawlStep::Evaluate {
+                expression: "({ dialog: document.getElementById('concession-dialog')?.hasAttribute('data-anthobrowse-stripped'), cookie: document.getElementById('floating-cookie-box')?.hasAttribute('data-anthobrowse-stripped'), nav: document.getElementById('sticky-site-nav')?.hasAttribute('data-anthobrowse-stripped'), empty: document.getElementById('empty-tracker-anchor')?.hasAttribute('data-anthobrowse-stripped'), offscreen: document.getElementById('offscreen-drawer')?.hasAttribute('data-anthobrowse-stripped') })".to_string(),
             },
             CrawlStep::WaitForSelector {
                 selector: "#missing-optional-banner".to_string(),
@@ -832,19 +859,25 @@ async fn verify_shadow_iframe_capture_and_steps(
         bail!("Expected GTM script to NOT be blocked by default: {script_flags}");
     }
 
-    let visible_text = res
+    let visible_page = res
         .meta
         .step_results
         .get(7)
         .and_then(|s| s.visible_page.as_ref())
-        .map(|p| {
-            p.main_blocks
-                .iter()
-                .map(|b| b.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
+        .context("Missing ExtractVisible step")?;
+    if visible_page.stats.overlays_count != 2 {
+        bail!(
+            "Expected ExtractVisible to detect exactly 2 active overlays (concession + floating cookie), got {}: {:?}",
+            visible_page.stats.overlays_count,
+            visible_page.overlays
+        );
+    }
+    let visible_text = visible_page
+        .main_blocks
+        .iter()
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     for needle in [
         "Shadow Component Visible Title",
         "Slotted Offer Badge",
@@ -917,12 +950,12 @@ async fn verify_shadow_iframe_capture_and_steps(
     }
     let s0 = &res.meta.step_screenshots[0];
     let s1 = &res.meta.step_screenshots[1];
-    let png0 = &res.screenshot_bytes[s0.byte_offset..s0.byte_offset + s0.byte_len];
-    let png1 = &res.screenshot_bytes[s1.byte_offset..s1.byte_offset + s1.byte_len];
-    let (w0, h0) = verify_png_signature(png0)?;
-    let (w1, h1) = verify_png_signature(png1)?;
+    let jpg0 = &res.screenshot_bytes[s0.byte_offset..s0.byte_offset + s0.byte_len];
+    let jpg1 = &res.screenshot_bytes[s1.byte_offset..s1.byte_offset + s1.byte_len];
+    let (w0, h0) = verify_jpeg_signature(jpg0)?;
+    let (w1, h1) = verify_jpeg_signature(jpg1)?;
     if w0 < 1920 || h0 < 2200 || w1 < 1920 || h1 < 2200 {
-        bail!("Expected both full-page step PNGs >=1920x2200, got {w0}x{h0} & {w1}x{h1}");
+        bail!("Expected both full-page step JPEGs >=1920x2200, got {w0}x{h0} & {w1}x{h1}");
     }
 
     let skipped_shot = res
@@ -941,10 +974,25 @@ async fn verify_shadow_iframe_capture_and_steps(
         bail!("Expected only_if_overlays screenshot step to skip cleanly: {skipped_shot:?}");
     }
 
-    let soft_err_step = res
+    let strip_audit = res
         .meta
         .step_results
         .get(12)
+        .and_then(|s| s.extracted.as_ref())
+        .context("Missing strip_overlays audit step")?;
+    if strip_audit.get("dialog").and_then(Value::as_bool) != Some(true)
+        || strip_audit.get("cookie").and_then(Value::as_bool) != Some(true)
+        || strip_audit.get("nav").and_then(Value::as_bool) != Some(false)
+        || strip_audit.get("empty").and_then(Value::as_bool) != Some(false)
+        || strip_audit.get("offscreen").and_then(Value::as_bool) != Some(false)
+    {
+        bail!("Unexpected strip_overlays target audit: {strip_audit}");
+    }
+
+    let soft_err_step = res
+        .meta
+        .step_results
+        .get(13)
         .context("Missing intentional soft-fail step")?;
     if soft_err_step.error.is_none() {
         bail!("Expected soft-fail WaitForSelector step to record StepOutput::error");
@@ -955,7 +1003,7 @@ async fn verify_shadow_iframe_capture_and_steps(
     }
 
     println!(
-        "      Shadow + Slot + Iframe + Popover kept in visible_html=true | 2x full-page PNGs ({w0}x{h0}, {w1}x{h1}) | CSS bg hydrated (+{}) | soft-step preserved HTML ({}B/{}B) | XHR captured={}",
+        "      Shadow + Slot + Iframe + Popover kept in visible_html=true | 2x full-page JPEGs ({w0}x{h0}, {w1}x{h1}) | CSS bg hydrated (+{}) | soft-step preserved HTML ({}B/{}B) | XHR captured={}",
         bg_hits_after - bg_hits_before,
         all_html.len(),
         vis_html.len(),

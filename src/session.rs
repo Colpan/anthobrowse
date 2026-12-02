@@ -164,7 +164,7 @@ pub enum CrawlStep {
         expression: String,
     },
     CaptureScreenshot {
-        #[serde(default = "default_png_str")]
+        #[serde(default = "default_jpeg_str")]
         format: String,
         #[serde(default = "default_q82")]
         quality: u8,
@@ -188,8 +188,8 @@ pub enum CrawlStep {
 fn default_wait_ms() -> u64 {
     5000
 }
-fn default_png_str() -> String {
-    "png".to_string()
+fn default_jpeg_str() -> String {
+    "jpeg".to_string()
 }
 fn default_q82() -> u8 {
     82
@@ -319,7 +319,7 @@ pub struct ScreenshotOptions {
 impl Default for ScreenshotOptions {
     fn default() -> Self {
         Self {
-            format: ImageFormat::Png,
+            format: ImageFormat::Jpeg(82),
             strip_overlays: false,
             only_if_overlays: false,
             hydrate_blocked_images: true,
@@ -883,39 +883,34 @@ impl CrawlSession {
             ImageFormat::Png => ("png", None),
             ImageFormat::Jpeg(q) => ("jpeg", Some(q.clamp(1, 100))),
         };
-        let effective_fmt = if opts.selector_clip.is_some()
-            || (opts.full_page && self.worker.is_begin_frame_controlled)
-        {
+        let needs_lossless_intermediate = opts.selector_clip.is_some()
+            || (opts.full_page && self.worker.is_begin_frame_controlled);
+        let capture_fmt = if needs_lossless_intermediate {
             "png"
         } else {
             fmt_str
         };
+        let capture_quality = if needs_lossless_intermediate {
+            None
+        } else {
+            quality_val
+        };
 
         let capture_result: Result<Vec<u8>> = if self.worker.is_begin_frame_controlled {
             if opts.full_page {
-                self.capture_stitched_full_page_png().await
+                let target_format = if opts.selector_clip.is_some() {
+                    ImageFormat::Png
+                } else {
+                    opts.format
+                };
+                self.capture_stitched_full_page(target_format).await
             } else {
-                self.capture_single_viewport_frame(
-                    effective_fmt,
-                    if opts.selector_clip.is_none() {
-                        quality_val
-                    } else {
-                        None
-                    },
-                )
-                .await
+                self.capture_single_viewport_frame(capture_fmt, capture_quality)
+                    .await
             }
         } else {
-            self.capture_chrome_page_screenshot(
-                effective_fmt,
-                if opts.selector_clip.is_none() {
-                    quality_val
-                } else {
-                    None
-                },
-                opts.full_page,
-            )
-            .await
+            self.capture_chrome_page_screenshot(capture_fmt, capture_quality, opts.full_page)
+                .await
         };
 
         let final_bytes = match capture_result {
@@ -939,7 +934,7 @@ impl CrawlSession {
                         let cy = rect_val.get("y").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                         let cw = rect_val.get("w").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
                         let ch = rect_val.get("h").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-                        crop_png_buffer(&full_bytes, cx, cy, cw, ch)
+                        crop_image_buffer(&full_bytes, cx, cy, cw, ch, opts.format)
                     }
                 } else {
                     Ok(full_bytes)
@@ -1123,9 +1118,9 @@ impl CrawlSession {
         Ok(B64.decode(b64)?)
     }
 
-    /// Captures a full-page PNG by stitching `1920x1080` viewport frames instead of resizing
+    /// Captures a full-page image by stitching `1920x1080` viewport frames instead of resizing
     /// device metrics height—keeping `100vh` heroes and `position: fixed` overlays undistorted.
-    async fn capture_stitched_full_page_png(&self) -> Result<Vec<u8>> {
+    async fn capture_stitched_full_page(&self, format: ImageFormat) -> Result<Vec<u8>> {
         let geom = self
             .evaluate(
                 r#"(() => ({
@@ -1142,23 +1137,61 @@ impl CrawlSession {
         let total_h = (geom.get("sh").and_then(|v| v.as_u64()).unwrap_or(1080) as u32).max(vh);
 
         let tile0 = self.capture_single_viewport_frame("png", None).await?;
-        if total_h <= vh {
+        if total_h <= vh && matches!(format, ImageFormat::Png) {
             return Ok(tile0);
         }
 
         let mut tiles: Vec<(Vec<u8>, u32)> = vec![(tile0, 0)];
+        if total_h <= vh {
+            return stitch_image_tiles(&tiles, format);
+        }
 
         let hide_fixed_js = format!(
             r#"(() => {{
                 {DEEP_QUERY_HELPERS_JS}
+                const css = '[data-ab-tile-hide="1"], [data-ab-tile-hide="1"] * {{ transition: none !important; animation-play-state: paused !important; opacity: 0 !important; visibility: hidden !important; pointer-events: none !important; }} [data-ab-tile-restoring="1"], [data-ab-tile-restoring="1"] * {{ transition: none !important; }}';
+                const ensureStyle = (el) => {{
+                    const root = el.getRootNode && el.getRootNode();
+                    if (!root || typeof root.querySelector !== 'function') return;
+                    if (root.querySelector('style[data-ab-tile-style="1"]')) return;
+                    const doc = el.ownerDocument || document;
+                    const target = root.head || (root.nodeType === 9 ? root.documentElement : root);
+                    if (!target) return;
+                    const st = doc.createElement('style');
+                    st.setAttribute('data-ab-tile-style', '1');
+                    st.textContent = css;
+                    target.appendChild(st);
+                }};
+                let hidden_props = [
+                    ['data-ab-tile-tr', 'transition', 'none'],
+                    ['data-ab-tile-an', 'animation-play-state', 'paused'],
+                    ['data-ab-tile-vis', 'visibility', 'hidden'],
+                    ['data-ab-tile-op', 'opacity', '0'],
+                    ['data-ab-tile-pe', 'pointer-events', 'none'],
+                ];
                 let hidden = 0;
+                const evh = window.innerHeight || 1080;
                 for (const el of deepQuerySelectorAll('*', document, 0)) {{
                     if (el.hasAttribute('data-ab-tile-hide')) continue;
                     const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-                    const pos = win.getComputedStyle(el).position;
-                    if (pos === 'fixed' || pos === 'sticky') {{
-                        el.setAttribute('data-ab-tile-hide', el.style.getPropertyValue('visibility') || '__none__');
-                        el.style.setProperty('visibility', 'hidden', 'important');
+                    const s = win.getComputedStyle(el);
+                    const pos = s.position;
+                    let shouldHide = pos === 'fixed';
+                    if (!shouldHide && pos === 'sticky') {{
+                        const r = getViewportRect(el);
+                        const topPin = s.top !== 'auto' ? (parseFloat(s.top) || 0) : null;
+                        const botPin = s.bottom !== 'auto' ? (parseFloat(s.bottom) || 0) : null;
+                        const stuckTop = topPin !== null && r.top <= Math.max(24, topPin + 4) && r.bottom >= 0;
+                        const stuckBottom = botPin !== null && r.bottom >= evh - Math.max(24, botPin + 4) && r.top <= evh;
+                        shouldHide = stuckTop || stuckBottom;
+                    }}
+                    if (shouldHide) {{
+                        try {{ ensureStyle(el); }} catch (_) {{}}
+                        el.setAttribute('data-ab-tile-hide', '1');
+                        for (const [attr, prop, val] of hidden_props) {{
+                            el.setAttribute(attr, el.style.getPropertyValue(prop) || '__none__');
+                            el.style.setProperty(prop, val, 'important');
+                        }}
                         hidden++;
                     }}
                 }}
@@ -1183,15 +1216,19 @@ impl CrawlSession {
                 }
                 prev_actual_y = actual_y;
                 let _ = self.tick_paintless(1).await;
-                if self
-                    .evaluate(&hide_fixed_js)
-                    .await
-                    .ok()
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0)
-                    > 0
-                {
-                    let _ = self.tick_paintless(1).await;
+                for _ in 0..2 {
+                    if self
+                        .evaluate(&hide_fixed_js)
+                        .await
+                        .ok()
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                        > 0
+                    {
+                        let _ = self.tick_paintless(1).await;
+                    } else {
+                        break;
+                    }
                 }
 
                 let tile = self.capture_single_viewport_frame("png", None).await?;
@@ -1210,11 +1247,31 @@ impl CrawlSession {
         let restore_fixed_js = format!(
             r#"(() => {{
                 {DEEP_QUERY_HELPERS_JS}
-                for (const el of deepQuerySelectorAll('[data-ab-tile-hide]', document, 0)) {{
-                    const orig = el.getAttribute('data-ab-tile-hide');
+                const restoreProp = (el, attr, prop) => {{
+                    const orig = el.getAttribute(attr);
+                    el.removeAttribute(attr);
+                    if (orig && orig !== '__none__') el.style.setProperty(prop, orig);
+                    else el.style.removeProperty(prop);
+                }};
+                const els = deepQuerySelectorAll('[data-ab-tile-hide]', document, 0);
+                for (const el of els) {{
                     el.removeAttribute('data-ab-tile-hide');
-                    if (orig && orig !== '__none__') el.style.setProperty('visibility', orig);
-                    else el.style.removeProperty('visibility');
+                    el.setAttribute('data-ab-tile-restoring', '1');
+                    restoreProp(el, 'data-ab-tile-an', 'animation-play-state');
+                    restoreProp(el, 'data-ab-tile-vis', 'visibility');
+                    restoreProp(el, 'data-ab-tile-op', 'opacity');
+                    restoreProp(el, 'data-ab-tile-pe', 'pointer-events');
+                }}
+                for (const el of els) {{
+                    const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+                    void win.getComputedStyle(el).visibility;
+                }}
+                for (const el of els) {{
+                    el.removeAttribute('data-ab-tile-restoring');
+                    restoreProp(el, 'data-ab-tile-tr', 'transition');
+                }}
+                for (const st of deepQuerySelectorAll('style[data-ab-tile-style="1"]', document, 0)) {{
+                    st.remove();
                 }}
                 window.scrollTo({{ left: 0, top: 0, behavior: 'instant' }});
             }})()"#
@@ -1223,7 +1280,7 @@ impl CrawlSession {
         let _ = self.tick_paintless(1).await;
 
         scroll_res?;
-        stitch_png_tiles(&tiles)
+        stitch_image_tiles(&tiles, format)
     }
 
     /// Fetches and clears captured XHR/Fetch response bodies matching `SessionOptions::capture_url_patterns`.
@@ -1537,19 +1594,132 @@ async fn dispose_cdp_session(
     }
 }
 
-fn crop_png_buffer(png_bytes: &[u8], x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>> {
+fn append_rgba_band(
+    rgba_rows: &mut Vec<u8>,
+    buf: &[u8],
+    info: &png::OutputInfo,
+    rect: (u32, u32, u32, u32),
+    target_w: u32,
+) -> Result<()> {
+    let (x, y, w, h) = rect;
+    let src_w = info.width as usize;
+    let cx = x as usize;
+    let cw = w as usize;
+    let tw = target_w as usize;
+    match info.color_type {
+        png::ColorType::Rgba => {
+            let src_stride = src_w * 4;
+            let copy_bytes = cw * 4;
+            for row in y..(y + h) {
+                let s = (row as usize * src_stride) + (cx * 4);
+                rgba_rows.extend_from_slice(&buf[s..s + copy_bytes]);
+                if cw < tw {
+                    rgba_rows.extend(std::iter::repeat_n(0u8, (tw - cw) * 4));
+                }
+            }
+        }
+        png::ColorType::Rgb => {
+            let src_stride = src_w * 3;
+            for row in y..(y + h) {
+                let s = (row as usize * src_stride) + (cx * 3);
+                for px in 0..cw {
+                    let o = s + px * 3;
+                    rgba_rows.extend_from_slice(&[buf[o], buf[o + 1], buf[o + 2], 255]);
+                }
+                if cw < tw {
+                    rgba_rows.extend(std::iter::repeat_n(0u8, (tw - cw) * 4));
+                }
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let src_stride = src_w * 2;
+            for row in y..(y + h) {
+                let s = (row as usize * src_stride) + (cx * 2);
+                for px in 0..cw {
+                    let o = s + px * 2;
+                    rgba_rows.extend_from_slice(&[buf[o], buf[o], buf[o], buf[o + 1]]);
+                }
+                if cw < tw {
+                    rgba_rows.extend(std::iter::repeat_n(0u8, (tw - cw) * 4));
+                }
+            }
+        }
+        png::ColorType::Grayscale => {
+            for row in y..(y + h) {
+                let s = (row as usize * src_w) + cx;
+                for px in 0..cw {
+                    let v = buf[s + px];
+                    rgba_rows.extend_from_slice(&[v, v, v, 255]);
+                }
+                if cw < tw {
+                    rgba_rows.extend(std::iter::repeat_n(0u8, (tw - cw) * 4));
+                }
+            }
+        }
+        other => {
+            return Err(anyhow!("Unsupported PNG color type: {other:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn encode_image_bytes(
+    rgba_rows: &[u8],
+    width: u32,
+    height: u32,
+    format: ImageFormat,
+) -> Result<Vec<u8>> {
+    let w = width.max(1);
+    let h = height.max(1);
+    let mut out = Vec::new();
+    match format {
+        ImageFormat::Png => {
+            let mut encoder = png::Encoder::new(&mut out, w, h);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::Fast);
+            encoder.set_filter(png::FilterType::Sub);
+            let mut writer = encoder.write_header()?;
+            writer.write_image_data(rgba_rows)?;
+        }
+        ImageFormat::Jpeg(quality) => {
+            let w16 = u16::try_from(w)
+                .map_err(|_| anyhow!("JPEG width {w} exceeds encoder u16 limit"))?;
+            let h16 = u16::try_from(h)
+                .map_err(|_| anyhow!("JPEG height {h} exceeds encoder u16 limit"))?;
+            let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+            for px in rgba_rows.as_chunks::<4>().0 {
+                let a = px[3];
+                if a == 255 {
+                    rgb.extend_from_slice(&px[..3]);
+                } else {
+                    let alpha = a as u16;
+                    let inv = 255 - alpha;
+                    rgb.push(((px[0] as u16 * alpha + 255 * inv) / 255) as u8);
+                    rgb.push(((px[1] as u16 * alpha + 255 * inv) / 255) as u8);
+                    rgb.push(((px[2] as u16 * alpha + 255 * inv) / 255) as u8);
+                }
+            }
+            let encoder = jpeg_encoder::Encoder::new(&mut out, quality.clamp(1, 100));
+            encoder.encode(&rgb, w16, h16, jpeg_encoder::ColorType::Rgb)?;
+        }
+    }
+    Ok(out)
+}
+
+fn crop_image_buffer(
+    png_bytes: &[u8],
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    format: ImageFormat,
+) -> Result<Vec<u8>> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
     let mut reader = decoder.read_info()?;
     let mut buf = vec![0u8; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf)?;
-    let bpp = match info.color_type {
-        png::ColorType::Rgba => 4usize,
-        png::ColorType::Rgb => 3usize,
-        png::ColorType::GrayscaleAlpha => 2usize,
-        png::ColorType::Grayscale => 1usize,
-        _ => 4usize,
-    };
     let src_w = info.width;
     let src_h = info.height;
     let cx = x.min(src_w.saturating_sub(1));
@@ -1557,26 +1727,12 @@ fn crop_png_buffer(png_bytes: &[u8], x: u32, y: u32, w: u32, h: u32) -> Result<V
     let cw = w.min(src_w - cx).max(1);
     let ch = h.min(src_h - cy).max(1);
 
-    let mut cropped = Vec::with_capacity((cw * ch) as usize * bpp);
-    let row_stride = src_w as usize * bpp;
-    for row in cy..(cy + ch) {
-        let start = (row as usize * row_stride) + (cx as usize * bpp);
-        let end = start + (cw as usize * bpp);
-        cropped.extend_from_slice(&buf[start..end]);
-    }
-
-    let mut out = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut out, cw, ch);
-        encoder.set_color(info.color_type);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header()?;
-        writer.write_image_data(&cropped)?;
-    }
-    Ok(out)
+    let mut rgba_rows = Vec::with_capacity((cw * ch) as usize * 4);
+    append_rgba_band(&mut rgba_rows, &buf, &info, (cx, cy, cw, ch), cw)?;
+    encode_image_bytes(&rgba_rows, cw, ch, format)
 }
 
-fn stitch_png_tiles(tiles: &[(Vec<u8>, u32)]) -> Result<Vec<u8>> {
+fn stitch_image_tiles(tiles: &[(Vec<u8>, u32)], format: ImageFormat) -> Result<Vec<u8>> {
     let mut width = 0u32;
     let mut total_height = 0u32;
     let mut rgba_rows = Vec::new();
@@ -1596,48 +1752,16 @@ fn stitch_png_tiles(tiles: &[(Vec<u8>, u32)]) -> Result<Vec<u8>> {
         let keep_rows = info.height.saturating_sub(start_row);
         total_height = total_height.saturating_add(keep_rows);
 
-        match info.color_type {
-            png::ColorType::Rgba => {
-                let src_stride = info.width as usize * 4;
-                let copy_bytes = tile_w as usize * 4;
-                for row in start_row..info.height {
-                    let s = row as usize * src_stride;
-                    rgba_rows.extend_from_slice(&buf[s..s + copy_bytes]);
-                    if tile_w < width {
-                        rgba_rows.extend(std::iter::repeat_n(0u8, (width - tile_w) as usize * 4));
-                    }
-                }
-            }
-            png::ColorType::Rgb => {
-                let src_stride = info.width as usize * 3;
-                for row in start_row..info.height {
-                    let s = row as usize * src_stride;
-                    for px in 0..tile_w as usize {
-                        let o = s + px * 3;
-                        rgba_rows.extend_from_slice(&[buf[o], buf[o + 1], buf[o + 2], 255]);
-                    }
-                    if tile_w < width {
-                        rgba_rows.extend(std::iter::repeat_n(0u8, (width - tile_w) as usize * 4));
-                    }
-                }
-            }
-            other => {
-                return Err(anyhow!("Unsupported PNG tile color type: {other:?}"));
-            }
-        }
+        append_rgba_band(
+            &mut rgba_rows,
+            &buf,
+            &info,
+            (0, start_row, tile_w, keep_rows),
+            width,
+        )?;
     }
 
-    let mut out = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut out, width.max(1), total_height.max(1));
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        encoder.set_filter(png::FilterType::Sub);
-        let mut writer = encoder.write_header()?;
-        writer.write_image_data(&rgba_rows)?;
-    }
-    Ok(out)
+    encode_image_bytes(&rgba_rows, width, total_height, format)
 }
 
 fn step_action_name(step: &CrawlStep) -> &'static str {
@@ -1680,4 +1804,48 @@ fn build_blocked_urls(
     }
     urls.extend(extra.iter().cloned());
     urls
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_defaults_to_jpeg_82() {
+        let opts = ScreenshotOptions::default();
+        assert!(matches!(opts.format, ImageFormat::Jpeg(82)));
+
+        let step: CrawlStep = serde_json::from_str(r#"{"action":"capture_screenshot"}"#).unwrap();
+        match step {
+            CrawlStep::CaptureScreenshot {
+                format, quality, ..
+            } => {
+                assert_eq!(format, "jpeg");
+                assert_eq!(quality, 82);
+            }
+            other => panic!("unexpected step: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn encode_crop_and_stitch_support_jpeg_and_png() {
+        let mut rgba = Vec::with_capacity(8 * 6 * 4);
+        for y in 0..6u8 {
+            for x in 0..8u8 {
+                rgba.extend_from_slice(&[x * 30, y * 40, 128, 255]);
+            }
+        }
+        let tile_png = encode_image_bytes(&rgba, 8, 6, ImageFormat::Png).unwrap();
+        assert_eq!(&tile_png[0..8], b"\x89PNG\r\n\x1a\n");
+
+        let cropped_jpeg = crop_image_buffer(&tile_png, 2, 1, 4, 3, ImageFormat::Jpeg(85)).unwrap();
+        assert_eq!(&cropped_jpeg[0..3], &[0xFF, 0xD8, 0xFF]);
+
+        let stitched_jpeg = stitch_image_tiles(
+            &[(tile_png.clone(), 0), (tile_png, 2)],
+            ImageFormat::Jpeg(82),
+        )
+        .unwrap();
+        assert_eq!(&stitched_jpeg[0..3], &[0xFF, 0xD8, 0xFF]);
+    }
 }
