@@ -346,6 +346,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
                     full_page,
                     scroll_to: scroll_selector.map(ScrollTarget::Selector),
                     selector_clip: clip_selector,
+                    ..Default::default()
                 })
                 .await?;
             std::fs::write(&path, &bytes)?;
@@ -761,6 +762,7 @@ async fn verify_shadow_iframe_capture_and_steps(
                 format: "png".to_string(),
                 quality: 82,
                 strip_overlays: false,
+                only_if_overlays: false,
                 hydrate_blocked_images: true,
                 full_page: true,
                 scroll_to: None,
@@ -770,6 +772,17 @@ async fn verify_shadow_iframe_capture_and_steps(
                 format: "png".to_string(),
                 quality: 82,
                 strip_overlays: true,
+                only_if_overlays: true,
+                hydrate_blocked_images: false,
+                full_page: true,
+                scroll_to: None,
+                selector_clip: None,
+            },
+            CrawlStep::CaptureScreenshot {
+                format: "png".to_string(),
+                quality: 82,
+                strip_overlays: true,
+                only_if_overlays: true,
                 hydrate_blocked_images: false,
                 full_page: true,
                 scroll_to: None,
@@ -909,10 +922,26 @@ async fn verify_shadow_iframe_capture_and_steps(
         bail!("Expected both full-page step PNGs >=1920x2200, got {w0}x{h0} & {w1}x{h1}");
     }
 
-    let soft_err_step = res
+    let skipped_shot = res
         .meta
         .step_results
         .get(11)
+        .context("Missing conditional skipped screenshot step")?;
+    if skipped_shot.screenshot_index.is_some()
+        || skipped_shot
+            .extracted
+            .as_ref()
+            .and_then(|v| v.get("skipped"))
+            .and_then(Value::as_str)
+            != Some("no_transient_overlays")
+    {
+        bail!("Expected only_if_overlays screenshot step to skip cleanly: {skipped_shot:?}");
+    }
+
+    let soft_err_step = res
+        .meta
+        .step_results
+        .get(12)
         .context("Missing intentional soft-fail step")?;
     if soft_err_step.error.is_none() {
         bail!("Expected soft-fail WaitForSelector step to record StepOutput::error");

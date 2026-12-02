@@ -164,6 +164,10 @@ pub enum CrawlStep {
         quality: u8,
         #[serde(default)]
         strip_overlays: bool,
+        /// When `true` alongside `strip_overlays: true`, skips rendering this screenshot if no
+        /// transient overlays/modals were stripped on the page (avoiding duplicate work).
+        #[serde(default)]
+        only_if_overlays: bool,
         #[serde(default = "default_true_step")]
         hydrate_blocked_images: bool,
         #[serde(default)]
@@ -245,7 +249,7 @@ fn default_scroll_steps() -> usize {
     14
 }
 fn default_settle_ms() -> u64 {
-    1200
+    900
 }
 
 impl Default for DynamicLoadOptions {
@@ -254,7 +258,7 @@ impl Default for DynamicLoadOptions {
             snap_css_transitions: true,
             scroll_sweep: true,
             max_scroll_steps: 14,
-            network_settle_ms: 1200,
+            network_settle_ms: 900,
         }
     }
 }
@@ -293,6 +297,8 @@ pub struct ScreenshotOptions {
     pub format: ImageFormat,
     /// Virtually hides transient fixed/sticky cookie walls & modal dialogs before painting the frame.
     pub strip_overlays: bool,
+    /// When `true` alongside `strip_overlays: true`, skips capture if 0 transient overlays were found.
+    pub only_if_overlays: bool,
     /// Unblocks images and loads intersecting `<img>` elements (or all `<img>` when `full_page` is true) before painting, then re-blocks.
     pub hydrate_blocked_images: bool,
     /// Capture full document (`scrollWidth x scrollHeight`, capped at `16384px`) instead of a single `1920x1080` viewport.
@@ -309,6 +315,7 @@ impl Default for ScreenshotOptions {
         Self {
             format: ImageFormat::Png,
             strip_overlays: false,
+            only_if_overlays: false,
             hydrate_blocked_images: true,
             full_page: false,
             scroll_to: None,
@@ -789,25 +796,33 @@ impl CrawlSession {
             self.net_tracker
                 .wait_quiescent(
                     1,
-                    Duration::from_millis(300),
+                    Duration::from_millis(250),
                     Duration::from_millis(opts.network_settle_ms),
                 )
                 .await;
-            let _ = self.tick_paintless(2).await;
+            let _ = self.tick_paintless(1).await;
         }
 
         Ok(())
     }
 
     /// **On-Demand Viewport or Distortion-Free Full-Page Capture:**
-    /// 1. Positions viewport (resets to `(0, 0)` when `full_page` is set).
-    /// 2. Optionally strips transient modals/sticky headers (`strip_overlays`).
+    /// 1. Optionally strips transient modals/sticky headers (`strip_overlays`), returning empty if
+    ///    `only_if_overlays` is set and 0 transient overlays were present.
+    /// 2. Positions viewport (resets to `(0, 0)` when `full_page` is set).
     /// 3. Hydrates blocked `<img>` (`decode()`) AND visible CSS `background-image` URLs (`hydrate_blocked_images`).
     /// 4. Under `HeadlessShell0Fps`: captures a `1920x1080` single frame (with damage-bump retry if empty),
     ///    or stitches `1920x1080` tiles for `full_page: true` without resizing `100vh` / displacing modals.
     ///    Under `HeadedChrome`: captures via `Page.captureScreenshot` with `captureBeyondViewport`.
     /// 5. Restores scroll/fixed elements/URL blocks and returns to **0 FPS**.
     pub async fn capture_screenshot(&self, opts: ScreenshotOptions) -> Result<Vec<u8>> {
+        if opts.strip_overlays {
+            let stripped = self.strip_transient_overlays().await?;
+            if opts.only_if_overlays && stripped == 0 {
+                return Ok(Vec::new());
+            }
+        }
+
         if let Some(ref target) = opts.scroll_to {
             self.scroll_to_spot(target).await?;
         } else if opts.full_page {
@@ -833,10 +848,6 @@ impl CrawlSession {
                 self.scroll_to_spot(&ScrollTarget::Selector(sel.clone()))
                     .await?;
             }
-        }
-
-        if opts.strip_overlays {
-            let _ = self.strip_transient_overlays().await?;
         }
 
         if self.media_blocked && opts.hydrate_blocked_images {
@@ -1129,6 +1140,7 @@ impl CrawlSession {
         let hide_fixed_js = format!(
             r#"(() => {{
                 {DEEP_QUERY_HELPERS_JS}
+                let hidden = 0;
                 for (const el of deepQuerySelectorAll('*', document, 0)) {{
                     if (el.hasAttribute('data-ab-tile-hide')) continue;
                     const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
@@ -1136,8 +1148,10 @@ impl CrawlSession {
                     if (pos === 'fixed' || pos === 'sticky') {{
                         el.setAttribute('data-ab-tile-hide', el.style.getPropertyValue('visibility') || '__none__');
                         el.style.setProperty('visibility', 'hidden', 'important');
+                        hidden++;
                     }}
                 }}
+                return hidden;
             }})()"#
         );
 
@@ -1153,8 +1167,16 @@ impl CrawlSession {
                     .as_u64()
                     .unwrap_or(target_y as u64) as u32;
                 let _ = self.tick_paintless(1).await;
-                let _ = self.evaluate(&hide_fixed_js).await;
-                let _ = self.tick_paintless(1).await;
+                if self
+                    .evaluate(&hide_fixed_js)
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+                    > 0
+                {
+                    let _ = self.tick_paintless(1).await;
+                }
 
                 let tile = self.capture_single_viewport_frame("png", None).await?;
                 let crop_top = covered.saturating_sub(actual_y).min(vh.saturating_sub(1));
@@ -1406,6 +1428,7 @@ impl CrawlSession {
                 format,
                 quality,
                 strip_overlays,
+                only_if_overlays,
                 hydrate_blocked_images,
                 full_page,
                 scroll_to,
@@ -1421,15 +1444,20 @@ impl CrawlSession {
                     .capture_screenshot(ScreenshotOptions {
                         format: fmt,
                         strip_overlays: *strip_overlays,
+                        only_if_overlays: *only_if_overlays,
                         hydrate_blocked_images: *hydrate_blocked_images,
                         full_page: *full_page,
                         scroll_to: scroll_to.clone(),
                         selector_clip: selector_clip.clone(),
                     })
                     .await?;
-                let idx = screenshots.len();
-                screenshots.push(bytes);
-                out.screenshot_index = Some(idx);
+                if bytes.is_empty() && *only_if_overlays {
+                    out.extracted = Some(json!({ "skipped": "no_transient_overlays" }));
+                } else {
+                    let idx = screenshots.len();
+                    screenshots.push(bytes);
+                    out.screenshot_index = Some(idx);
+                }
             }
         }
         Ok(out)
@@ -1585,6 +1613,8 @@ fn stitch_png_tiles(tiles: &[(Vec<u8>, u32)]) -> Result<Vec<u8>> {
         let mut encoder = png::Encoder::new(&mut out, width.max(1), total_height.max(1));
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        encoder.set_filter(png::FilterType::Sub);
         let mut writer = encoder.write_header()?;
         writer.write_image_data(&rgba_rows)?;
     }
