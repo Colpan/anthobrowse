@@ -1688,7 +1688,7 @@ fn encode_image_bytes(
             let h16 = u16::try_from(h)
                 .map_err(|_| anyhow!("JPEG height {h} exceeds encoder u16 limit"))?;
             let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-            for px in rgba_rows.chunks_exact(4) {
+            for px in rgba_rows.as_chunks::<4>().0 {
                 let a = px[3];
                 if a == 255 {
                     rgb.extend_from_slice(&px[..3]);
