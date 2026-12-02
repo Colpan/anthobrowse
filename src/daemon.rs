@@ -25,6 +25,8 @@ pub struct DaemonScreenshotSpec {
     pub quality: u8,
     #[serde(default)]
     pub strip_overlays: bool,
+    #[serde(default)]
+    pub only_if_overlays: bool,
     #[serde(default = "default_true")]
     pub hydrate_blocked_images: bool,
     #[serde(default)]
@@ -41,6 +43,7 @@ impl Default for DaemonScreenshotSpec {
             format: default_png(),
             quality: default_quality(),
             strip_overlays: false,
+            only_if_overlays: false,
             hydrate_blocked_images: true,
             full_page: false,
             scroll_to: None,
@@ -61,6 +64,7 @@ impl DaemonScreenshotSpec {
         ScreenshotOptions {
             format,
             strip_overlays: self.strip_overlays,
+            only_if_overlays: self.only_if_overlays,
             hydrate_blocked_images: self.hydrate_blocked_images,
             full_page: self.full_page,
             scroll_to: self.scroll_to.clone(),

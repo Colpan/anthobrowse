@@ -116,18 +116,22 @@ async def main():
     with open("out.png", "wb") as f:
         f.write(res.screenshot_bytes)  # Raw PNG bytes (zero Base64 decoding)
 
-    # Or execute a multi-step stateful pipeline in one warm session:
+    # Recommended pipeline profile (dual HTML + visible text + raw & conditional uncovered full-page PNG):
     flow = await client.crawl(
-        capture_url_patterns=["*/api/search*"],
+        block_media_during_crawl=False,
+        navigation_timeout_ms=45000,
+        ready_timeout_ms=15000,
         steps=[
-            {"action": "goto", "url": "https://example.com/search", "ready_selector": "#q"},
-            {"action": "fill", "selector": "#q", "value": "anthotype"},
-            {"action": "click", "selector": "button[type=submit]"},
-            {"action": "wait_for_selector", "selector": "#results", "timeout_ms": 5000},
+            {"action": "goto", "url": "https://example.com"},
+            {"action": "sleep", "ms": 2500},
+            {"action": "force_dynamic", "options": {}},
             {"action": "extract_visible", "options": {}},
+            {"action": "extract_html", "options": {"include_html": True, "include_visible_html": True}},
+            {"action": "capture_screenshot", "format": "png", "strip_overlays": False, "full_page": True},
+            {"action": "capture_screenshot", "format": "png", "strip_overlays": True, "only_if_overlays": True, "full_page": True},
         ],
     )
-    print(flow.meta["step_results"][-1]["visible_page"]["stats"])
+    print(flow.meta["step_results"][3]["visible_page"]["stats"])
     await client.close()
 
 asyncio.run(main())
