@@ -478,10 +478,21 @@ fn is_non_hydration_beacon(url: &str) -> bool {
     lower.contains("google-analytics.com/collect")
         || lower.contains("google-analytics.com/g/collect")
         || lower.contains("stats.g.doubleclick.net")
+        || lower.contains("googletagmanager.com/gtag")
+        || lower.contains("connect.facebook.net")
         || lower.contains("facebook.com/tr")
+        || lower.contains("bat.bing.com")
         || lower.contains("analytics.tiktok.com")
-        || lower.contains("clarity.ms/collect")
+        || lower.contains("clarity.ms")
+        || lower.contains("sentry.io/api/")
+        || lower.contains("browser-intake-datadoghq")
+        || lower.contains("fullstory.com")
+        || lower.contains("pendo.io")
+        || lower.contains("widget.intercom.io")
+        || lower.contains("js-agent.newrelic.com")
         || lower.contains("bam.nr-data.net")
+        || lower.contains("/cdn-cgi/rum")
+        || lower.contains("hbopenbid")
 }
 
 /// Case-insensitive `*` wildcard matcher; falls back to substring matching if pattern has no `*`.

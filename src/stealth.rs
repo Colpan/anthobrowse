@@ -254,12 +254,18 @@ pub async fn apply_stealth_to_session(
 pub async fn install_runtime_observers(
     cdp: &CdpConnection,
     session_id: &str,
+    observe_dom: bool,
     accelerate_timers: bool,
 ) -> Result<()> {
+    if !observe_dom && !accelerate_timers {
+        return Ok(());
+    }
     let accel_flag = if accelerate_timers { "true" } else { "false" };
+    let observe_flag = if observe_dom { "true" } else { "false" };
     let shim = format!(
         r#"(() => {{
   const ACCELERATE = {accel_flag};
+  const OBSERVE = {observe_flag};
   const pageBootAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
   window.__abLastMutationAt = pageBootAt;
   const pendingTimers = new Set();
@@ -273,11 +279,13 @@ pub async fn install_runtime_observers(
       effective = Math.min(num, 35);
     }}
     const nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
-    const track = Number.isFinite(num)
+    // Only track short hydration/boot timers (<= 750ms) early in load; ignore 1-3s UI/chat/analytics timers
+    const track = OBSERVE
+      && Number.isFinite(num)
       && num > 0
-      && num <= 2500
-      && (document.readyState !== 'complete' || (nowMs - pageBootAt) < 3500)
-      && pendingTimers.size < 64
+      && num <= 750
+      && (document.readyState !== 'complete' || (nowMs - pageBootAt) < 1500)
+      && pendingTimers.size < 32
       && typeof fn === 'function';
     if (!track) {{
       return origSetTimeout.call(this, fn, effective, ...args);
@@ -303,12 +311,14 @@ pub async fn install_runtime_observers(
   window.setTimeout = wrappedSetTimeout;
   window.clearTimeout = wrappedClearTimeout;
 
-  try {{
-    const mo = new MutationObserver(() => {{
-      window.__abLastMutationAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
-    }});
-    mo.observe(document, {{ childList: true, subtree: true }});
-  }} catch (_) {{}}
+  if (OBSERVE) {{
+    try {{
+      const mo = new MutationObserver(() => {{
+        window.__abLastMutationAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
+      }});
+      mo.observe(document, {{ childList: true, subtree: true }});
+    }} catch (_) {{}}
+  }}
 
   window.__abSettleState = () => {{
     const nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
@@ -332,7 +342,7 @@ pub async fn install_runtime_observers(
 }
 
 pub async fn install_timer_accelerator(cdp: &CdpConnection, session_id: &str) -> Result<()> {
-    install_runtime_observers(cdp, session_id, true).await
+    install_runtime_observers(cdp, session_id, false, true).await
 }
 
 #[cfg(test)]
