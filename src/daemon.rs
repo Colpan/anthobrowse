@@ -112,6 +112,8 @@ pub struct DaemonCrawlRequest {
     pub accelerate_timers: bool,
     #[serde(default = "default_true")]
     pub block_media_during_crawl: bool,
+    #[serde(default = "default_true")]
+    pub block_video: bool,
     #[serde(default)]
     pub block_fonts: bool,
     #[serde(default)]
@@ -149,6 +151,7 @@ impl Default for DaemonCrawlRequest {
             force_dynamic: None,
             accelerate_timers: false,
             block_media_during_crawl: true,
+            block_video: true,
             block_fonts: false,
             block_trackers: false,
             navigation_timeout_ms: None,
@@ -312,6 +315,7 @@ async fn execute_crawl_request(
                 proxy,
                 stealth: None,
                 block_media_during_crawl: req.block_media_during_crawl,
+                block_video: req.block_video,
                 block_fonts: req.block_fonts,
                 block_trackers: req.block_trackers,
                 accelerate_timers: req.accelerate_timers,

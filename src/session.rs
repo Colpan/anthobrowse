@@ -15,8 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const BLOCKED_MEDIA_PATTERNS: &[&str] = &[
-    // Binary images & media streams (fonts & tag managers are intentionally NOT blocked by default)
+const BLOCKED_IMAGE_PATTERNS: &[&str] = &[
     "*.png",
     "*.png?*",
     "*.jpg",
@@ -29,6 +28,9 @@ const BLOCKED_MEDIA_PATTERNS: &[&str] = &[
     "*.gif",
     "*.bmp",
     "*/favicon.ico",
+];
+
+const BLOCKED_VIDEO_PATTERNS: &[&str] = &[
     "*.mp4",
     "*.mp4?*",
     "*.webm",
@@ -59,8 +61,11 @@ const BLOCKED_TRACKER_PATTERNS: &[&str] = &[
 pub struct SessionOptions {
     pub proxy: Option<UpstreamProxy>,
     pub stealth: Option<StealthProfile>,
-    /// Block images and audio/video media during crawl (default `true`; hydrated on demand for screenshots).
+    /// Block raster images during crawl (default `true`; hydrated on demand for screenshots).
+    /// Set to `false` to load all hero & CSS background images upfront while still blocking heavy videos via `block_video`.
     pub block_media_during_crawl: bool,
+    /// Block video/audio streams & heavy 3D/video embeds (`.mp4`, `.webm`, `.m3u8`, YouTube/Vimeo/Matterport). Default `true`.
+    pub block_video: bool,
     /// Block webfonts (`*.woff*`, `*.ttf`, `*.otf`). Default `false` so layout metrics stay intact.
     pub block_fonts: bool,
     /// Block common analytics/tag-manager scripts (`googletagmanager.com`, etc.). Default `false` so
@@ -84,6 +89,7 @@ impl Default for SessionOptions {
             proxy: None,
             stealth: None,
             block_media_during_crawl: true,
+            block_video: true,
             block_fonts: false,
             block_trackers: false,
             accelerate_timers: false,
@@ -340,6 +346,7 @@ pub struct CrawlSession {
     target_id: String,
     session_id: String,
     media_blocked: bool,
+    block_video: bool,
     block_fonts: bool,
     block_trackers: bool,
     extra_blocked_urls: Vec<String>,
@@ -445,6 +452,7 @@ impl CrawlSession {
 
         let initial_blocked = build_blocked_urls(
             opts.block_media_during_crawl,
+            opts.block_video,
             opts.block_fonts,
             opts.block_trackers,
             &opts.extra_blocked_urls,
@@ -466,6 +474,7 @@ impl CrawlSession {
             target_id,
             session_id,
             media_blocked: opts.block_media_during_crawl,
+            block_video: opts.block_video,
             block_fonts: opts.block_fonts,
             block_trackers: opts.block_trackers,
             extra_blocked_urls: opts.extra_blocked_urls,
@@ -853,6 +862,7 @@ impl CrawlSession {
         if self.media_blocked && opts.hydrate_blocked_images {
             let unblocked_media = build_blocked_urls(
                 false,
+                self.block_video,
                 self.block_fonts,
                 self.block_trackers,
                 &self.extra_blocked_urls,
@@ -941,6 +951,7 @@ impl CrawlSession {
         if self.media_blocked && opts.hydrate_blocked_images {
             let restored = build_blocked_urls(
                 true,
+                self.block_video,
                 self.block_fonts,
                 self.block_trackers,
                 &self.extra_blocked_urls,
@@ -1648,14 +1659,18 @@ fn step_action_name(step: &CrawlStep) -> &'static str {
 }
 
 fn build_blocked_urls(
-    block_media: bool,
+    block_images: bool,
+    block_video: bool,
     block_fonts: bool,
     block_trackers: bool,
     extra: &[String],
 ) -> Vec<String> {
     let mut urls = Vec::new();
-    if block_media {
-        urls.extend(BLOCKED_MEDIA_PATTERNS.iter().map(|s| (*s).to_string()));
+    if block_images {
+        urls.extend(BLOCKED_IMAGE_PATTERNS.iter().map(|s| (*s).to_string()));
+    }
+    if block_video {
+        urls.extend(BLOCKED_VIDEO_PATTERNS.iter().map(|s| (*s).to_string()));
     }
     if block_fonts {
         urls.extend(BLOCKED_FONT_PATTERNS.iter().map(|s| (*s).to_string()));

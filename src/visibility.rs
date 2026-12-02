@@ -1050,8 +1050,9 @@ pub const STRIP_TRANSIENT_OVERLAYS_JS: &str = r#"(() => {
       const ariaModal = el.getAttribute('aria-modal') === 'true';
       const r = el.getBoundingClientRect();
       const areaRatio = (Math.max(0, r.width) * Math.max(0, r.height)) / Math.max(1, vw * vh);
-      const spansEdge = r.width >= vw * 0.85 || r.height >= vh * 0.85;
       const z = parseInt(s.zIndex || '0', 10) || 0;
+      const isNavChrome = (el.tagName === 'HEADER' || el.tagName === 'NAV') && !ariaModal && role !== 'dialog' && role !== 'alertdialog';
+      if (isNavChrome) continue;
 
       if (ariaModal || role === 'dialog' || role === 'alertdialog') {
         let target = el;
@@ -1065,7 +1066,11 @@ pub const STRIP_TRANSIENT_OVERLAYS_JS: &str = r#"(() => {
           p = p.parentElement;
         }
         toHide.add(target);
-      } else if ((pos === 'fixed' || pos === 'sticky') && (areaRatio >= 0.12 || spansEdge) && z >= 100) {
+      } else if (
+        (pos === 'fixed' || pos === 'sticky')
+        && z >= 100
+        && (areaRatio >= 0.14 || r.height >= vh * 0.85 || (r.width >= vw * 0.7 && r.height >= 70 && r.height <= 360 && (r.bottom >= vh - 30 || r.top <= 30)))
+      ) {
         toHide.add(el);
       }
     }
