@@ -1126,20 +1126,20 @@ impl CrawlSession {
 
         let mut tiles: Vec<(Vec<u8>, u32)> = vec![(tile0, 0)];
 
-        // Hide fixed/sticky chrome & modals after tile 0 so they don't stamp across lower tiles
-        let _ = self
-            .evaluate(
-                r#"(() => {
-                    for (const el of document.querySelectorAll('*')) {
-                        const pos = getComputedStyle(el).position;
-                        if (pos === 'fixed' || pos === 'sticky') {
-                            el.setAttribute('data-ab-tile-hide', el.style.getPropertyValue('visibility') || '');
-                            el.style.setProperty('visibility', 'hidden', 'important');
-                        }
-                    }
-                })()"#,
-            )
-            .await;
+        let hide_fixed_js = format!(
+            r#"(() => {{
+                {DEEP_QUERY_HELPERS_JS}
+                for (const el of deepQuerySelectorAll('*', document, 0)) {{
+                    if (el.hasAttribute('data-ab-tile-hide')) continue;
+                    const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+                    const pos = win.getComputedStyle(el).position;
+                    if (pos === 'fixed' || pos === 'sticky') {{
+                        el.setAttribute('data-ab-tile-hide', el.style.getPropertyValue('visibility') || '__none__');
+                        el.style.setProperty('visibility', 'hidden', 'important');
+                    }}
+                }}
+            }})()"#
+        );
 
         let scroll_res: Result<()> = async {
             let mut covered = vh;
@@ -1153,6 +1153,8 @@ impl CrawlSession {
                     .as_u64()
                     .unwrap_or(target_y as u64) as u32;
                 let _ = self.tick_paintless(1).await;
+                let _ = self.evaluate(&hide_fixed_js).await;
+                let _ = self.tick_paintless(1).await;
 
                 let tile = self.capture_single_viewport_frame("png", None).await?;
                 let crop_top = covered.saturating_sub(actual_y).min(vh.saturating_sub(1));
@@ -1164,19 +1166,19 @@ impl CrawlSession {
         }
         .await;
 
-        let _ = self
-            .evaluate(
-                r#"(() => {
-                    for (const el of document.querySelectorAll('[data-ab-tile-hide]')) {
-                        const orig = el.getAttribute('data-ab-tile-hide');
-                        el.removeAttribute('data-ab-tile-hide');
-                        if (orig) el.style.setProperty('visibility', orig);
-                        else el.style.removeProperty('visibility');
-                    }
-                    window.scrollTo({ left: 0, top: 0, behavior: 'instant' });
-                })()"#,
-            )
-            .await;
+        let restore_fixed_js = format!(
+            r#"(() => {{
+                {DEEP_QUERY_HELPERS_JS}
+                for (const el of deepQuerySelectorAll('[data-ab-tile-hide]', document, 0)) {{
+                    const orig = el.getAttribute('data-ab-tile-hide');
+                    el.removeAttribute('data-ab-tile-hide');
+                    if (orig && orig !== '__none__') el.style.setProperty('visibility', orig);
+                    else el.style.removeProperty('visibility');
+                }}
+                window.scrollTo({{ left: 0, top: 0, behavior: 'instant' }});
+            }})()"#
+        );
+        let _ = self.evaluate(&restore_fixed_js).await;
         let _ = self.tick_paintless(1).await;
 
         scroll_res?;
