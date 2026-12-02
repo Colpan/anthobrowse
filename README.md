@@ -108,15 +108,15 @@ async def main():
         extract_visible={"include_under_overlay": True, "max_blocks": 500},
         force_dynamic={"scroll_sweep": True, "snap_css_transitions": True},
         proxy="http://user:pass@proxy.example.com:8080",
-        screenshot={"format": "png", "full_page": True, "strip_overlays": True},
+        screenshot={"format": "jpeg", "quality": 82, "full_page": True, "strip_overlays": True},
     )
     print(len(res.meta.get("html") or ""), len(res.meta.get("visible_html") or ""))
     print(res.meta["visible_page"]["stats"])
     print("Captured API payloads:", len(res.meta.get("captured_responses", [])))
-    with open("out.png", "wb") as f:
-        f.write(res.screenshot_bytes)  # Raw PNG bytes (zero Base64 decoding)
+    with open("out.jpg", "wb") as f:
+        f.write(res.screenshot_bytes)  # Raw JPEG bytes (zero Base64 decoding)
 
-    # Recommended pipeline profile (dual HTML + visible text + raw & conditional uncovered full-page PNG):
+    # Recommended pipeline profile (dual HTML + visible text + raw & conditional uncovered full-page JPEG):
     flow = await client.crawl(
         block_media_during_crawl=False,
         navigation_timeout_ms=45000,
@@ -127,8 +127,8 @@ async def main():
             {"action": "force_dynamic", "options": {}},
             {"action": "extract_visible", "options": {}},
             {"action": "extract_html", "options": {"include_html": True, "include_visible_html": True}},
-            {"action": "capture_screenshot", "format": "png", "strip_overlays": False, "full_page": True},
-            {"action": "capture_screenshot", "format": "png", "strip_overlays": True, "only_if_overlays": True, "full_page": True},
+            {"action": "capture_screenshot", "format": "jpeg", "strip_overlays": False, "full_page": True},
+            {"action": "capture_screenshot", "format": "jpeg", "strip_overlays": True, "only_if_overlays": True, "full_page": True},
         ],
     )
     print(flow.meta["step_results"][3]["visible_page"]["stats"])

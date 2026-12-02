@@ -1037,6 +1037,28 @@ pub const STRIP_TRANSIENT_OVERLAYS_JS: &str = r#"(() => {
   const vh = window.innerHeight || 1080;
   const toHide = new Set();
 
+  const isTransparentColor = (c) => {
+    if (!c || c === 'transparent') return true;
+    const m = c.match(/^rgba?\(([^)]+)\)$/i);
+    if (!m) return false;
+    const parts = m[1].split(',').map((p) => p.trim());
+    return parts.length === 4 && parseFloat(parts[3]) === 0;
+  };
+
+  const hasVisibleOrPaintedContent = (el, s) => {
+    if (!isTransparentColor(s.backgroundColor)) return true;
+    if (s.backgroundImage && s.backgroundImage !== 'none') return true;
+    if ((el.innerText || '').trim().length > 0) return true;
+    return el.querySelector('img, svg, iframe, button, input, video, canvas') !== null;
+  };
+
+  const parentVisual = (node) => {
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    const root = node.getRootNode && node.getRootNode();
+    return (root && root.host) ? root.host : null;
+  };
+
   const scanRoot = (root) => {
     if (!root) return;
     for (const el of root.querySelectorAll('*')) {
@@ -1044,32 +1066,50 @@ pub const STRIP_TRANSIENT_OVERLAYS_JS: &str = r#"(() => {
       if (el.tagName === 'HTML' || el.tagName === 'BODY') continue;
       const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
       const s = win.getComputedStyle(el);
-      if (s.display === 'none') continue;
+      if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') === 0) continue;
       const pos = s.position;
       const role = (el.getAttribute('role') || '').toLowerCase();
       const ariaModal = el.getAttribute('aria-modal') === 'true';
       const r = el.getBoundingClientRect();
+      if (r.width <= 1 || r.height <= 1) continue;
       const areaRatio = (Math.max(0, r.width) * Math.max(0, r.height)) / Math.max(1, vw * vh);
       const z = parseInt(s.zIndex || '0', 10) || 0;
-      const isNavChrome = (el.tagName === 'HEADER' || el.tagName === 'NAV') && !ariaModal && role !== 'dialog' && role !== 'alertdialog';
+      const isHeaderBar = (pos === 'fixed' || pos === 'sticky')
+        && r.top <= 12
+        && r.width >= vw * 0.7
+        && r.height <= 130
+        && el.querySelector('header, nav') !== null;
+      const isNavChrome = (el.tagName === 'HEADER' || el.tagName === 'NAV' || isHeaderBar)
+        && !ariaModal
+        && role !== 'dialog'
+        && role !== 'alertdialog';
       if (isNavChrome) continue;
 
       if (ariaModal || role === 'dialog' || role === 'alertdialog') {
         let target = el;
-        let p = el.parentElement;
+        let p = parentVisual(el);
         while (p && p.tagName !== 'BODY' && p.tagName !== 'HTML') {
-          const ps = win.getComputedStyle(p);
+          if (p.tagName === 'HEADER' || p.tagName === 'NAV') break;
+          const pWin = (p.ownerDocument && p.ownerDocument.defaultView) || window;
+          const ps = pWin.getComputedStyle(p);
           const pz = parseInt(ps.zIndex || '0', 10) || 0;
           if ((ps.position === 'fixed' || ps.position === 'sticky') && pz >= 100) {
             target = p;
           }
-          p = p.parentElement;
+          p = parentVisual(p);
         }
         toHide.add(target);
       } else if (
         (pos === 'fixed' || pos === 'sticky')
-        && z >= 100
-        && (areaRatio >= 0.14 || r.height >= vh * 0.85 || (r.width >= vw * 0.7 && r.height >= 70 && r.height <= 360 && (r.bottom >= vh - 30 || r.top <= 30)))
+        && hasVisibleOrPaintedContent(el, s)
+        && (
+          (z >= 100 && (
+            areaRatio >= 0.14
+            || r.height >= vh * 0.85
+            || (r.width >= vw * 0.7 && r.height >= 70 && r.height <= 360 && (r.bottom >= vh - 30 || r.top <= 30))
+          ))
+          || (pos === 'fixed' && z >= 500 && r.width >= 250 && r.height >= 110)
+        )
       ) {
         toHide.add(el);
       }
