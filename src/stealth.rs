@@ -248,26 +248,79 @@ pub async fn apply_stealth_to_session(
     Ok(())
 }
 
-/// Injects a lightweight `setTimeout` delay clamp (`100ms..=10000ms` -> `<=35ms`) before
-/// page scripts run so multi-second delayed promo modals and lazy JS hydrations trigger
-/// within tens of milliseconds without distorting `Date.now()` or `fetch()` behavior.
-pub async fn install_timer_accelerator(cdp: &CdpConnection, session_id: &str) -> Result<()> {
-    let shim = r#"(() => {
+/// Installs lightweight runtime DOM mutation & short-timer observers (plus optional timer
+/// delay clamping when `accelerate_timers` is true) so `goto_ready` can detect when SPA
+/// hydration and initial callbacks have genuinely settled without static JS text scanning.
+pub async fn install_runtime_observers(
+    cdp: &CdpConnection,
+    session_id: &str,
+    accelerate_timers: bool,
+) -> Result<()> {
+    let accel_flag = if accelerate_timers { "true" } else { "false" };
+    let shim = format!(
+        r#"(() => {{
+  const ACCELERATE = {accel_flag};
+  const pageBootAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
+  window.__abLastMutationAt = pageBootAt;
+  const pendingTimers = new Set();
+
   const origSetTimeout = window.setTimeout;
-  const wrapped = function(fn, delay, ...args) {
+  const origClearTimeout = window.clearTimeout;
+  const wrappedSetTimeout = function(fn, delay, ...args) {{
     const num = Number(delay);
     let effective = delay;
-    if (Number.isFinite(num) && num >= 100 && num <= 10000) {
+    if (ACCELERATE && Number.isFinite(num) && num >= 100 && num <= 10000) {{
       effective = Math.min(num, 35);
-    }
-    return origSetTimeout.call(this, fn, effective, ...args);
-  };
-  try {
-    Object.defineProperty(wrapped, 'name', { value: 'setTimeout' });
-    wrapped.toString = () => origSetTimeout.toString();
-  } catch (_) {}
-  window.setTimeout = wrapped;
-})();"#;
+    }}
+    const nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
+    const track = Number.isFinite(num)
+      && num > 0
+      && num <= 2500
+      && (document.readyState !== 'complete' || (nowMs - pageBootAt) < 3500)
+      && pendingTimers.size < 64
+      && typeof fn === 'function';
+    if (!track) {{
+      return origSetTimeout.call(this, fn, effective, ...args);
+    }}
+    const id = origSetTimeout.call(this, function(...cbArgs) {{
+      pendingTimers.delete(id);
+      window.__abLastMutationAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
+      return fn.apply(this, cbArgs);
+    }}, effective, ...args);
+    pendingTimers.add(id);
+    return id;
+  }};
+  const wrappedClearTimeout = function(id) {{
+    pendingTimers.delete(id);
+    return origClearTimeout.call(this, id);
+  }};
+  try {{
+    Object.defineProperty(wrappedSetTimeout, 'name', {{ value: 'setTimeout' }});
+    wrappedSetTimeout.toString = () => origSetTimeout.toString();
+    Object.defineProperty(wrappedClearTimeout, 'name', {{ value: 'clearTimeout' }});
+    wrappedClearTimeout.toString = () => origClearTimeout.toString();
+  }} catch (_) {{}}
+  window.setTimeout = wrappedSetTimeout;
+  window.clearTimeout = wrappedClearTimeout;
+
+  try {{
+    const mo = new MutationObserver(() => {{
+      window.__abLastMutationAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
+    }});
+    mo.observe(document, {{ childList: true, subtree: true }});
+  }} catch (_) {{}}
+
+  window.__abSettleState = () => {{
+    const nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
+    return {{
+      readyComplete: document.readyState === 'complete' && !!document.body && document.body.children.length > 0,
+      domNodes: document.getElementsByTagName('*').length,
+      domQuietMs: Math.round(nowMs - (window.__abLastMutationAt || 0)),
+      pendingTimers: pendingTimers.size
+    }};
+  }};
+}})()"#
+    );
 
     cdp.call(
         "Page.addScriptToEvaluateOnNewDocument",
@@ -276,6 +329,10 @@ pub async fn install_timer_accelerator(cdp: &CdpConnection, session_id: &str) ->
     )
     .await?;
     Ok(())
+}
+
+pub async fn install_timer_accelerator(cdp: &CdpConnection, session_id: &str) -> Result<()> {
+    install_runtime_observers(cdp, session_id, true).await
 }
 
 #[cfg(test)]

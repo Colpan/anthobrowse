@@ -123,6 +123,12 @@ pub struct DaemonCrawlRequest {
     #[serde(default)]
     pub ready_timeout_ms: Option<u64>,
     #[serde(default)]
+    pub dom_settle_ms: Option<u64>,
+    #[serde(default = "default_true")]
+    pub fail_fast_on_block: bool,
+    #[serde(default)]
+    pub fail_fast_on_not_found: bool,
+    #[serde(default)]
     pub proxy: Option<String>,
     #[serde(default)]
     pub proxy_bypass_list: Option<String>,
@@ -164,6 +170,9 @@ impl Default for DaemonCrawlRequest {
             block_trackers: false,
             navigation_timeout_ms: None,
             ready_timeout_ms: None,
+            dom_settle_ms: None,
+            fail_fast_on_block: true,
+            fail_fast_on_not_found: false,
             proxy: None,
             proxy_bypass_list: None,
             context_key: None,
@@ -318,33 +327,43 @@ async fn execute_crawl_request(
     engine: &Arc<AnthoEngine>,
     req: DaemonCrawlRequest,
 ) -> (DaemonCrawlMeta, Vec<u8>) {
-    let run = async {
-        let proxy = req.proxy.as_deref().map(UpstreamProxy::parse).transpose()?;
-        let has_captures = !req.capture_url_patterns.is_empty();
-        let defaults = SessionOptions::default();
-        let sess = engine
-            .new_session(SessionOptions {
-                proxy,
-                stealth: None,
-                block_media_during_crawl: req.block_media_during_crawl,
-                block_video: req.block_video,
-                block_fonts: req.block_fonts,
-                block_trackers: req.block_trackers,
-                accelerate_timers: req.accelerate_timers,
-                proxy_bypass_list: req.proxy_bypass_list.unwrap_or_default(),
-                navigation_timeout_ms: req
-                    .navigation_timeout_ms
-                    .unwrap_or(defaults.navigation_timeout_ms),
-                ready_timeout_ms: req.ready_timeout_ms.unwrap_or(defaults.ready_timeout_ms),
-                extra_blocked_urls: req.extra_blocked_urls,
-                capture_url_patterns: req.capture_url_patterns,
-                context_key: req.context_key,
-                context_ttl_secs: req.context_ttl_secs.unwrap_or(defaults.context_ttl_secs),
-                clear_cookies_on_reuse: req.clear_cookies_on_reuse,
-                reset_context: req.reset_context,
-            })
-            .await?;
+    let proxy = match req.proxy.as_deref().map(UpstreamProxy::parse).transpose() {
+        Ok(p) => p,
+        Err(e) => return (DaemonCrawlMeta::err(e.to_string()), Vec::new()),
+    };
+    let has_captures = !req.capture_url_patterns.is_empty();
+    let defaults = SessionOptions::default();
+    let sess = match engine
+        .new_session(SessionOptions {
+            proxy,
+            stealth: None,
+            block_media_during_crawl: req.block_media_during_crawl,
+            block_video: req.block_video,
+            block_fonts: req.block_fonts,
+            block_trackers: req.block_trackers,
+            accelerate_timers: req.accelerate_timers,
+            proxy_bypass_list: req.proxy_bypass_list.unwrap_or_default(),
+            navigation_timeout_ms: req
+                .navigation_timeout_ms
+                .unwrap_or(defaults.navigation_timeout_ms),
+            ready_timeout_ms: req.ready_timeout_ms.unwrap_or(defaults.ready_timeout_ms),
+            dom_settle_ms: req.dom_settle_ms.unwrap_or(defaults.dom_settle_ms),
+            fail_fast_on_block: req.fail_fast_on_block,
+            fail_fast_on_not_found: req.fail_fast_on_not_found,
+            extra_blocked_urls: req.extra_blocked_urls,
+            capture_url_patterns: req.capture_url_patterns,
+            context_key: req.context_key,
+            context_ttl_secs: req.context_ttl_secs.unwrap_or(defaults.context_ttl_secs),
+            clear_cookies_on_reuse: req.clear_cookies_on_reuse,
+            reset_context: req.reset_context,
+        })
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => return (DaemonCrawlMeta::err(e.to_string()), Vec::new()),
+    };
 
+    let run = async {
         let (
             html,
             visible_html,
@@ -451,31 +470,77 @@ async fn execute_crawl_request(
             Vec::new()
         };
 
-        let telemetry = sess.telemetry();
-        sess.close().await?;
-
         Ok::<_, anyhow::Error>((
-            DaemonCrawlMeta {
-                ok: true,
-                error: None,
-                title,
-                html,
-                visible_html,
-                extracted,
-                visible_page,
-                visibility,
-                captured_responses,
-                step_results,
-                step_screenshots,
-                telemetry: Some(telemetry),
-            },
+            title,
+            html,
+            visible_html,
+            extracted,
+            visible_page,
+            visibility,
+            captured_responses,
+            step_results,
+            step_screenshots,
             img_bytes,
         ))
     };
 
     match run.await {
-        Ok(pair) => pair,
-        Err(e) => (DaemonCrawlMeta::err(e.to_string()), Vec::new()),
+        Ok((
+            title,
+            html,
+            visible_html,
+            extracted,
+            visible_page,
+            visibility,
+            captured_responses,
+            step_results,
+            step_screenshots,
+            img_bytes,
+        )) => {
+            let telemetry = sess.telemetry();
+            if let Err(e) = sess.close().await {
+                return (
+                    DaemonCrawlMeta {
+                        telemetry: Some(telemetry),
+                        ..DaemonCrawlMeta::err(e.to_string())
+                    },
+                    Vec::new(),
+                );
+            }
+            (
+                DaemonCrawlMeta {
+                    ok: true,
+                    error: None,
+                    title,
+                    html,
+                    visible_html,
+                    extracted,
+                    visible_page,
+                    visibility,
+                    captured_responses,
+                    step_results,
+                    step_screenshots,
+                    telemetry: Some(telemetry),
+                },
+                img_bytes,
+            )
+        }
+        Err(e) => {
+            let telemetry = sess.telemetry();
+            let _ = sess.close().await;
+            if telemetry.blocked_by.is_some() {
+                if let Some(ref key) = telemetry.context_key {
+                    engine.evict_context(key).await;
+                }
+            }
+            (
+                DaemonCrawlMeta {
+                    telemetry: Some(telemetry),
+                    ..DaemonCrawlMeta::err(e.to_string())
+                },
+                Vec::new(),
+            )
+        }
     }
 }
 

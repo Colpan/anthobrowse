@@ -20,7 +20,9 @@ pub struct CapturedResponseMeta {
 
 struct TrackerState {
     in_flight: HashSet<String>,
+    critical_in_flight: HashSet<String>,
     last_activity: Instant,
+    last_critical_activity: Instant,
     capture_patterns: Vec<String>,
     pending_captures: HashMap<String, CapturedResponseMeta>,
     finished_captures: Vec<CapturedResponseMeta>,
@@ -37,10 +39,13 @@ pub struct SessionNetworkTracker {
 
 impl SessionNetworkTracker {
     pub fn new(capture_patterns: Vec<String>) -> Self {
+        let now = Instant::now();
         Self {
             state: Mutex::new(TrackerState {
                 in_flight: HashSet::new(),
-                last_activity: Instant::now(),
+                critical_in_flight: HashSet::new(),
+                last_activity: now,
+                last_critical_activity: now,
                 capture_patterns,
                 pending_captures: HashMap::new(),
                 finished_captures: Vec::new(),
@@ -60,25 +65,36 @@ impl SessionNetworkTracker {
     }
 
     pub fn reset_navigation_metrics(&self) {
+        let now = Instant::now();
         if let Ok(mut guard) = self.state.lock() {
             guard.main_status_code = None;
             guard.final_url = None;
             guard.request_count = 0;
             guard.encoded_bytes = 0;
             guard.in_flight.clear();
+            guard.critical_in_flight.clear();
+            guard.last_activity = now;
+            guard.last_critical_activity = now;
             guard.pending_captures.clear();
             guard.finished_captures.clear();
         }
     }
 
-    fn update(&self, req_id: &str, started: bool, encoded_delta: u64) {
+    fn update(&self, req_id: &str, started: bool, is_critical: bool, encoded_delta: u64) {
+        let now = Instant::now();
         if let Ok(mut guard) = self.state.lock() {
             if started {
                 if guard.in_flight.insert(req_id.to_string()) {
                     guard.request_count = guard.request_count.saturating_add(1);
                 }
+                if is_critical && guard.critical_in_flight.insert(req_id.to_string()) {
+                    guard.last_critical_activity = now;
+                }
             } else {
                 guard.in_flight.remove(req_id);
+                if guard.critical_in_flight.remove(req_id) {
+                    guard.last_critical_activity = now;
+                }
                 guard.encoded_bytes = guard.encoded_bytes.saturating_add(encoded_delta);
                 if let Some(meta) = guard.pending_captures.remove(req_id) {
                     if guard.finished_captures.len() < 100 {
@@ -86,8 +102,24 @@ impl SessionNetworkTracker {
                     }
                 }
             }
-            guard.last_activity = Instant::now();
+            guard.last_activity = now;
         }
+    }
+
+    pub fn main_status_code(&self) -> Option<u16> {
+        self.state.lock().ok().and_then(|g| g.main_status_code)
+    }
+
+    pub fn critical_inflight_and_quiet(&self) -> (usize, Duration) {
+        self.state
+            .lock()
+            .map(|g| {
+                (
+                    g.critical_in_flight.len(),
+                    g.last_critical_activity.elapsed(),
+                )
+            })
+            .unwrap_or((0, Duration::ZERO))
     }
 
     fn on_response_received(
@@ -400,7 +432,9 @@ fn dispatch_network_event(
             if matches!(rtype, "WebSocket" | "EventSource" | "Ping") || url.starts_with("data:") {
                 return;
             }
-            tracker.update(req_id, true, 0);
+            let is_critical = matches!(rtype, "Document" | "Script" | "XHR" | "Fetch")
+                && !is_non_hydration_beacon(url);
+            tracker.update(req_id, true, is_critical, 0);
         }
         "Network.responseReceived" => {
             let rtype = val
@@ -430,13 +464,24 @@ fn dispatch_network_event(
                 .pointer("/params/encodedDataLength")
                 .and_then(|n| n.as_u64())
                 .unwrap_or(0);
-            tracker.update(req_id, false, encoded);
+            tracker.update(req_id, false, false, encoded);
         }
         "Network.loadingFailed" | "Network.requestServedFromCache" => {
-            tracker.update(req_id, false, 0);
+            tracker.update(req_id, false, false, 0);
         }
         _ => {}
     }
+}
+
+fn is_non_hydration_beacon(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("google-analytics.com/collect")
+        || lower.contains("google-analytics.com/g/collect")
+        || lower.contains("stats.g.doubleclick.net")
+        || lower.contains("facebook.com/tr")
+        || lower.contains("analytics.tiktok.com")
+        || lower.contains("clarity.ms/collect")
+        || lower.contains("bam.nr-data.net")
 }
 
 /// Case-insensitive `*` wildcard matcher; falls back to substring matching if pattern has no `*`.
@@ -470,7 +515,10 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::wildcard_match;
+    use super::{dispatch_network_event, wildcard_match, SessionNetworkTracker};
+    use serde_json::json;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn wildcard_matches_api_urls() {
@@ -487,5 +535,115 @@ mod tests {
             "https://site.com/*.json",
             "https://site.com/data.html"
         ));
+    }
+
+    #[test]
+    fn critical_inflight_tracks_hydration_assets_and_ignores_beacons() {
+        let tracker = Arc::new(SessionNetworkTracker::new(Vec::new()));
+        tracker.set_main_frame_id("main-frame-1");
+        let trackers = Arc::new(Mutex::new(HashMap::from([(
+            "sess-1".to_string(),
+            tracker.clone(),
+        )])));
+
+        // Document main response captures 200 status
+        dispatch_network_event(
+            &trackers,
+            "sess-1",
+            "Network.requestWillBeSent",
+            &json!({
+                "params": {
+                    "requestId": "req-doc",
+                    "type": "Document",
+                    "request": { "url": "https://example.com/" }
+                }
+            }),
+        );
+        dispatch_network_event(
+            &trackers,
+            "sess-1",
+            "Network.responseReceived",
+            &json!({
+                "params": {
+                    "requestId": "req-doc",
+                    "type": "Document",
+                    "frameId": "main-frame-1",
+                    "response": { "url": "https://example.com/", "status": 200 }
+                }
+            }),
+        );
+        dispatch_network_event(
+            &trackers,
+            "sess-1",
+            "Network.loadingFinished",
+            &json!({ "params": { "requestId": "req-doc", "encodedDataLength": 1024 } }),
+        );
+        assert_eq!(tracker.main_status_code(), Some(200));
+
+        // Critical Script + Fetch requests count toward critical_inflight
+        dispatch_network_event(
+            &trackers,
+            "sess-1",
+            "Network.requestWillBeSent",
+            &json!({
+                "params": {
+                    "requestId": "req-js",
+                    "type": "Script",
+                    "request": { "url": "https://example.com/app.js" }
+                }
+            }),
+        );
+        dispatch_network_event(
+            &trackers,
+            "sess-1",
+            "Network.requestWillBeSent",
+            &json!({
+                "params": {
+                    "requestId": "req-api",
+                    "type": "Fetch",
+                    "request": { "url": "https://example.com/api/units" }
+                }
+            }),
+        );
+        // Image & analytics beacon XHR do not count toward critical_inflight
+        dispatch_network_event(
+            &trackers,
+            "sess-1",
+            "Network.requestWillBeSent",
+            &json!({
+                "params": {
+                    "requestId": "req-img",
+                    "type": "Image",
+                    "request": { "url": "https://example.com/hero.jpg" }
+                }
+            }),
+        );
+        dispatch_network_event(
+            &trackers,
+            "sess-1",
+            "Network.requestWillBeSent",
+            &json!({
+                "params": {
+                    "requestId": "req-ga",
+                    "type": "XHR",
+                    "request": { "url": "https://www.google-analytics.com/g/collect?v=2" }
+                }
+            }),
+        );
+        assert_eq!(tracker.critical_inflight_and_quiet().0, 2);
+
+        dispatch_network_event(
+            &trackers,
+            "sess-1",
+            "Network.loadingFinished",
+            &json!({ "params": { "requestId": "req-js", "encodedDataLength": 2048 } }),
+        );
+        dispatch_network_event(
+            &trackers,
+            "sess-1",
+            "Network.loadingFinished",
+            &json!({ "params": { "requestId": "req-api", "encodedDataLength": 512 } }),
+        );
+        assert_eq!(tracker.critical_inflight_and_quiet().0, 0);
     }
 }

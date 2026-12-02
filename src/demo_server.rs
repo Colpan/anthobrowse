@@ -409,6 +409,74 @@ async fn serve_conn(
             )
             .await?;
         }
+        "/cf-block" => {
+            let body = br#"<!DOCTYPE html><html><head><title>Just a moment...</title></head><body><div id="challenge-running">Checking if the site connection is secure</div><script>setInterval(() => {}, 500);</script></body></html>"#;
+            write_resp(
+                &mut stream,
+                "403 Forbidden",
+                "text/html; charset=utf-8",
+                Some("cf-ray: 8899abcd1234-DFW\r\n"),
+                body,
+            )
+            .await?;
+        }
+        "/akamai-block" => {
+            let body = br#"<!DOCTYPE html><html><head><title>Access Denied</title></head><body><h1>Access Denied</h1><p>You don't have permission to access this server. Reference #18.2a3b4c5d.1700000000.abcdef</p></body></html>"#;
+            write_resp(
+                &mut stream,
+                "403 Forbidden",
+                "text/html; charset=utf-8",
+                None,
+                body,
+            )
+            .await?;
+        }
+        "/slow-hydrate" => {
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                None,
+                SLOW_HYDRATE_HTML.as_bytes(),
+            )
+            .await?;
+        }
+        "/slow-data.js" => {
+            tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+            let js = br#"
+window.__SLOW_JS_LOADED__ = true;
+fetch('/api/slow-hydrate')
+  .then(r => r.json())
+  .then(d => {
+    setTimeout(() => {
+      const box = document.getElementById('hydrated-root');
+      if (box) {
+        box.innerHTML = '<article id="late-floorplans"><h2>' + d.headline + '</h2><p>' + d.units + ' Units Available</p></article>';
+      }
+    }, 240);
+  });
+"#;
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                None,
+                js,
+            )
+            .await?;
+        }
+        "/api/slow-hydrate" => {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let body = br#"{"headline":"Late Hydrated Floorplans","units":18}"#;
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                None,
+                body,
+            )
+            .await?;
+        }
         _ => {
             write_resp(
                 &mut stream,
@@ -771,6 +839,28 @@ const MULTI_STEP_SHADOW_HTML: &str = r#"<!DOCTYPE html>
       const data = await resp.json();
       document.getElementById('search-result').innerHTML =
         '<div id="result-banner">Result: ' + data.query + ' [' + data.tier + '] $' + data.price + '</div>';
+    });
+  </script>
+</body>
+</html>"#;
+
+const SLOW_HYDRATE_HTML: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Async Slow Hydration Fixture</title>
+</head>
+<body>
+  <header><h1>SSR Shell Header</h1></header>
+  <main id="hydrated-root"><p id="loading-placeholder">Loading inventory...</p></main>
+  <script>
+    // Kicks off chained async script -> fetch -> setTimeout DOM mutation after readyState === 'complete'
+    window.addEventListener('load', () => {
+      setTimeout(() => {
+        const s = document.createElement('script');
+        s.src = '/slow-data.js';
+        document.body.appendChild(s);
+      }, 60);
     });
   </script>
 </body>

@@ -1,7 +1,7 @@
 use crate::cdp::SessionNetworkTracker;
-use crate::engine::ShellWorker;
+use crate::engine::{CachedContextGuard, ShellWorker};
 use crate::proxy::{LocalProxyBridge, UpstreamProxy};
-use crate::stealth::{apply_stealth_to_session, install_timer_accelerator, StealthProfile};
+use crate::stealth::{apply_stealth_to_session, install_runtime_observers, StealthProfile};
 use crate::visibility::{
     build_html_extract_js, build_visibility_query_js, build_visible_extract_js, ElementVisibility,
     HtmlExtractOptions, HtmlExtractionResult, VisibleExtractOptions, VisiblePageExtraction,
@@ -12,7 +12,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, OwnedSemaphorePermit};
 
@@ -92,6 +92,13 @@ pub struct SessionOptions {
     pub clear_cookies_on_reuse: bool,
     /// Forces disposal and fresh creation of any cached context for `context_key` (e.g. after IP block).
     pub reset_context: bool,
+    /// Quiet window in milliseconds for DOM `MutationObserver` + critical `Document|Script|XHR|Fetch`
+    /// network quiescence before `goto_ready` considers default page load complete (default `250`, `0` = legacy instant check).
+    pub dom_settle_ms: u64,
+    /// Fail immediately in `goto_ready` when an anti-bot challenge or HTTP `401`/`403`/`429` block is detected (default `true`).
+    pub fail_fast_on_block: bool,
+    /// Fail immediately in `goto_ready` on HTTP `404`/`410` responses instead of running extraction/screenshots (default `false`).
+    pub fail_fast_on_not_found: bool,
 }
 
 impl Default for SessionOptions {
@@ -113,6 +120,9 @@ impl Default for SessionOptions {
             context_ttl_secs: 600,
             clear_cookies_on_reuse: false,
             reset_context: false,
+            dom_settle_ms: 250,
+            fail_fast_on_block: true,
+            fail_fast_on_not_found: false,
         }
     }
 }
@@ -369,6 +379,8 @@ pub struct SessionTelemetry {
     pub context_reused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<String>,
 }
 
 /// An isolated `BrowserContext` + tab running at **0 FPS (zero pixel painting)**
@@ -386,13 +398,18 @@ pub struct CrawlSession {
     accelerate_timers: bool,
     navigation_timeout_ms: u64,
     ready_timeout_ms: u64,
+    dom_settle_ms: u64,
+    fail_fast_on_block: bool,
+    fail_fast_on_not_found: bool,
     net_tracker: Arc<SessionNetworkTracker>,
     _proxy_bridge: Option<Arc<LocalProxyBridge>>,
+    _context_guard: Option<Arc<CachedContextGuard>>,
     _worker_permit: Option<OwnedSemaphorePermit>,
     slot_available: Option<Arc<Notify>>,
     context_key: Option<String>,
     context_reused: bool,
     dispose_context_on_close: bool,
+    blocked_by: Mutex<Option<String>>,
     paintless_ticks: AtomicU64,
     painted_frames: AtomicU64,
     closed: bool,
@@ -522,9 +539,7 @@ impl CrawlSession {
         }
 
         apply_stealth_to_session(&worker.cdp, &session_id, &profile).await?;
-        if opts.accelerate_timers {
-            install_timer_accelerator(&worker.cdp, &session_id).await?;
-        }
+        install_runtime_observers(&worker.cdp, &session_id, opts.accelerate_timers).await?;
 
         let initial_blocked = build_blocked_urls(
             opts.block_media_during_crawl,
@@ -557,23 +572,33 @@ impl CrawlSession {
             accelerate_timers: opts.accelerate_timers,
             navigation_timeout_ms: opts.navigation_timeout_ms.max(1000),
             ready_timeout_ms: opts.ready_timeout_ms.max(500),
+            dom_settle_ms: opts.dom_settle_ms,
+            fail_fast_on_block: opts.fail_fast_on_block,
+            fail_fast_on_not_found: opts.fail_fast_on_not_found,
             net_tracker,
             _proxy_bridge: proxy_bridge,
+            _context_guard: None,
             _worker_permit: worker_permit,
             slot_available,
             context_key: opts.context_key,
             context_reused,
             dispose_context_on_close,
+            blocked_by: Mutex::new(None),
             paintless_ticks: AtomicU64::new(0),
             painted_frames: AtomicU64::new(0),
             closed: false,
         })
     }
 
+    pub(crate) fn attach_context_guard(&mut self, guard: Arc<CachedContextGuard>) {
+        self._context_guard = Some(guard);
+    }
+
     pub fn telemetry(&self) -> SessionTelemetry {
         let (network_requests, network_encoded_bytes, main_status_code, final_url) =
             self.net_tracker.summary();
         let proxy_stats = self._proxy_bridge.as_ref().map(|b| b.stats());
+        let blocked_by = self.blocked_by.lock().ok().and_then(|g| g.clone());
         SessionTelemetry {
             worker_seq: self.worker.worker_seq,
             worker_pid: self.worker.pid(),
@@ -588,6 +613,7 @@ impl CrawlSession {
             proxy_last_error: proxy_stats.and_then(|s| s.last_error),
             context_reused: self.context_reused,
             context_key: self.context_key.clone(),
+            blocked_by,
         }
     }
 
@@ -712,66 +738,142 @@ impl CrawlSession {
             }
         }
 
-        let check_expr = if let Some(sel) = ready_selector {
+        self.check_fast_fail_block(url, true).await?;
+
+        let custom_check_expr = if let Some(sel) = ready_selector {
             let custom_clause = ready_js_expr
                 .map(|c| format!("&& !!({c})"))
                 .unwrap_or_default();
-            format!(
+            Some(format!(
                 r#"(() => {{
                     {DEEP_QUERY_HELPERS_JS}
                     const el = deepQuerySelector({sel:?});
                     return !!el {custom_clause};
                 }})()"#
-            )
-        } else if let Some(custom) = ready_js_expr {
-            format!("document.readyState === 'complete' && !!({custom})")
+            ))
         } else {
-            "document.readyState === 'complete' && !!document.body && (document.body.children.length > 0)".to_string()
+            ready_js_expr
+                .map(|custom| format!("document.readyState === 'complete' && !!({custom})"))
         };
 
         let start = Instant::now();
         let deadline = start + Duration::from_millis(self.ready_timeout_ms);
-        let fallback_after = Duration::from_millis((self.ready_timeout_ms / 2).max(4000));
-        let mut prev_dom_count = 0u64;
+        let fallback_after = Duration::from_millis((self.ready_timeout_ms / 2).clamp(2500, 6000));
+        let quiet_target_ms = self.dom_settle_ms;
+        let quiet_net_target = Duration::from_millis(quiet_target_ms);
+        let mut ready_complete_since: Option<Instant> = None;
+        let mut prev_dom_nodes = 0u64;
         let mut stable_checks = 0u32;
         let mut step = 0usize;
+
         while Instant::now() < deadline {
             if step % 3 == 1 {
                 let _ = self.tick_paintless(1).await;
             }
-            if let Ok(val) = self.evaluate(&check_expr).await {
-                if val == Value::Bool(true) {
-                    break;
-                }
+            if step > 0 && step.is_multiple_of(5) {
+                self.check_fast_fail_block(url, true).await?;
+            } else {
+                self.check_fast_fail_block(url, false).await?;
             }
-            if ready_js_expr.is_none()
-                && ready_selector.is_none()
-                && start.elapsed() >= fallback_after
-                && step.is_multiple_of(5)
-            {
-                if let Ok(cnt_val) = self.evaluate("document.querySelectorAll('*').length").await {
-                    let cnt = cnt_val.as_u64().unwrap_or(0);
-                    if cnt >= 150 && cnt == prev_dom_count {
-                        stable_checks += 1;
-                        if stable_checks >= 3 {
+
+            if let Some(ref expr) = custom_check_expr {
+                if let Ok(val) = self.evaluate(expr).await {
+                    if val == Value::Bool(true) {
+                        break;
+                    }
+                }
+            } else {
+                let state = self
+                    .evaluate("typeof window.__abSettleState === 'function' ? window.__abSettleState() : { readyComplete: document.readyState === 'complete' && !!document.body && document.body.children.length > 0, domNodes: document.getElementsByTagName('*').length, domQuietMs: 9999, pendingTimers: 0 }")
+                    .await
+                    .ok();
+                if let Some(st) = state {
+                    let ready_complete = st
+                        .get("readyComplete")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let dom_nodes = st.get("domNodes").and_then(Value::as_u64).unwrap_or(0);
+                    let dom_quiet_ms = st.get("domQuietMs").and_then(Value::as_u64).unwrap_or(0);
+                    let pending_timers =
+                        st.get("pendingTimers").and_then(Value::as_u64).unwrap_or(0);
+
+                    if ready_complete {
+                        let since = *ready_complete_since.get_or_insert_with(Instant::now);
+                        if quiet_target_ms == 0 {
                             break;
                         }
-                    } else {
-                        stable_checks = 0;
+                        let (crit_inflight, crit_quiet) =
+                            self.net_tracker.critical_inflight_and_quiet();
+                        let timers_settled =
+                            pending_timers == 0 || since.elapsed() >= Duration::from_millis(2000);
+                        if crit_inflight == 0
+                            && crit_quiet >= quiet_net_target
+                            && dom_quiet_ms >= quiet_target_ms
+                            && timers_settled
+                        {
+                            break;
+                        }
+                        if since.elapsed() >= fallback_after && step.is_multiple_of(5) {
+                            if dom_nodes >= 100 && dom_nodes == prev_dom_nodes && crit_inflight == 0
+                            {
+                                stable_checks += 1;
+                                if stable_checks >= 3 {
+                                    break;
+                                }
+                            } else {
+                                stable_checks = 0;
+                            }
+                            prev_dom_nodes = dom_nodes;
+                        }
                     }
-                    prev_dom_count = cnt;
                 }
             }
             step += 1;
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
 
-        if ready_js_expr.is_none() && ready_selector.is_none() {
+        if custom_check_expr.is_some() && self.dom_settle_ms > 0 {
             self.net_tracker
-                .wait_quiescent(1, Duration::from_millis(250), Duration::from_millis(1200))
+                .wait_quiescent(1, Duration::from_millis(200), Duration::from_millis(800))
                 .await;
         }
+        self.check_fast_fail_block(url, true).await?;
         let _ = self.tick_paintless(1).await;
+        Ok(())
+    }
+
+    async fn check_fast_fail_block(&self, url: &str, check_dom: bool) -> Result<()> {
+        let status = self.net_tracker.main_status_code();
+        if self.fail_fast_on_not_found && matches!(status, Some(404 | 410)) {
+            return Err(anyhow!(
+                "HTTP {} Not Found for {url}",
+                status.unwrap_or(404)
+            ));
+        }
+        let need_dom = check_dom || matches!(status, Some(401 | 403 | 429 | 503));
+        let dom_vendor = if need_dom {
+            self.evaluate(DETECT_BLOCK_JS)
+                .await
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+        } else {
+            None
+        };
+        let detected = match (status, dom_vendor) {
+            (_, Some(v)) => Some(v),
+            (Some(403), None) => Some("http_403".to_string()),
+            (Some(429), None) => Some("http_429".to_string()),
+            (Some(401), None) => Some("http_401".to_string()),
+            _ => None,
+        };
+        if let Some(reason) = detected {
+            if let Ok(mut g) = self.blocked_by.lock() {
+                *g = Some(reason.clone());
+            }
+            if self.fail_fast_on_block {
+                return Err(anyhow!("Blocked by {reason} (status={status:?}) on {url}"));
+            }
+        }
         Ok(())
     }
 
@@ -1665,6 +1767,7 @@ impl CrawlSession {
             self.slot_available.as_deref(),
         )
         .await;
+        drop(self._context_guard.take());
         Ok(())
     }
 }
@@ -1680,6 +1783,7 @@ impl Drop for CrawlSession {
             let dispose_ctx = self.dispose_context_on_close;
             let permit = self._worker_permit.take();
             let slot_avail = self.slot_available.take();
+            let ctx_guard = self._context_guard.take();
             tokio::spawn(async move {
                 dispose_cdp_session(
                     &worker,
@@ -1691,6 +1795,7 @@ impl Drop for CrawlSession {
                     slot_avail.as_deref(),
                 )
                 .await;
+                drop(ctx_guard);
             });
         }
     }
@@ -1975,6 +2080,43 @@ fn step_action_name(step: &CrawlStep) -> &'static str {
         CrawlStep::CaptureScreenshot { .. } => "capture_screenshot",
     }
 }
+
+const DETECT_BLOCK_JS: &str = r#"(() => {
+  const title = (document.title || '').trim();
+  const body = document.body ? (document.body.innerText || '') : '';
+  const bodyHead = body.slice(0, 1500);
+  if (
+    title === 'Just a moment...'
+    || title === 'Attention Required! | Cloudflare'
+    || !!document.querySelector('#challenge-running, #cf-challenge-running, #challenge-stage, .cf-turnstile, iframe[src*="challenges.cloudflare.com"], form#challenge-form')
+    || (title.includes('Cloudflare') && !!document.querySelector('script[src*="/cdn-cgi/challenge-platform"]'))
+  ) return 'cloudflare';
+  if (
+    !!document.querySelector('iframe[src*="captcha-delivery.com"], iframe[src*="geo.captcha-delivery.com"], #dd_captcha')
+    || (typeof window.ddjskey !== 'undefined' && bodyHead.length < 1500 && !!document.querySelector('iframe[src*="datadome"]'))
+  ) return 'datadome';
+  if (
+    !!document.querySelector('#px-captcha, iframe[src*="perimeterx"], script[src*="px-cloud.net"]')
+    && (title.includes('Access to this page has been denied') || bodyHead.includes('before we continue') || bodyHead.length < 1500)
+  ) return 'perimeterx';
+  if (
+    !!document.querySelector('iframe[src*="_Incapsula_Resource"]')
+    || bodyHead.includes('Incapsula incident ID')
+  ) return 'imperva';
+  if (
+    title.includes('Access Denied')
+    && (bodyHead.includes("don't have permission to access") || bodyHead.includes('errors.edgesuite.net') || bodyHead.includes('Reference #'))
+  ) return 'akamai';
+  if (
+    !!document.querySelector('#challenge-container, script[src*="awswaf.com"]')
+    && (title.includes('Human Verification') || bodyHead.includes('verify that you are human') || bodyHead.length < 1200)
+  ) return 'aws_waf';
+  if (
+    (title.includes('Access Denied') || title.includes('Verify you are human') || bodyHead.includes('Verify you are human'))
+    && bodyHead.length < 1200
+  ) return 'waf_block';
+  return null;
+})()"#;
 
 fn build_blocked_urls(
     block_images: bool,
