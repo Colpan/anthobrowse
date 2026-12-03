@@ -58,7 +58,7 @@ Download the standalone Chrome for Testing `chrome-headless-shell` binary (ignor
 ### 2. Build & Verify Locally
 Runs a self-contained local loopback test server and local mock proxies (zero external network calls):
 ```bash
-cargo run --release -- verify
+cargo run --release --example verify
 ```
 
 ### 3. CLI Usage
