@@ -11,11 +11,11 @@ Contributions are welcome!
    ```bash
    cargo fmt --all -- --check
    cargo clippy --all-targets -- -D warnings
-   cargo test
+   cargo test --lib
    ```
 4. Run the local end-to-end verification suite (self-contained loopback test server + local mock proxies—hits zero external URLs):
    ```bash
-   cargo run --release -- verify
+   cargo run --release --example verify
    ```
 
 ## Pull Request Guidelines

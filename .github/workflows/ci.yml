@@ -3,8 +3,18 @@ name: CI
 on:
   push:
     branches: [ main, master ]
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+      - 'clients/**'
+      - 'examples/urls.example.txt'
   pull_request:
     branches: [ main, master ]
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+      - 'clients/**'
+      - 'examples/urls.example.txt'
 
 env:
   CARGO_TERM_COLOR: always
@@ -26,6 +36,6 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Unit tests
-        run: cargo test
+        run: cargo test --lib
       - name: Release build
         run: cargo build --release

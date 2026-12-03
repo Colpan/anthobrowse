@@ -10,9 +10,9 @@ keywords = ["headless-browser", "cdp", "scraping", "crawler", "automation"]
 categories = ["web-programming::http-client", "command-line-utilities"]
 
 [dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect"] }
-futures-util = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
@@ -20,3 +20,25 @@ png = "0.17"
 jpeg-encoder = "0.6"
 anyhow = "1"
 zune-jpeg = "0.5.15"
+
+[profile.release]
+opt-level = 2
+incremental = true
+
+[profile.release.package.zune-jpeg]
+opt-level = 3
+
+[profile.release.package.jpeg-encoder]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package."*"]
+opt-level = 2
