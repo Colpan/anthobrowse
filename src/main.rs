@@ -1315,10 +1315,11 @@ async fn verify_block_fast_fail_and_adaptive_settle(base_url: &str) -> Result<()
         );
     }
 
-    // d) Slow SPA hydration (~720ms after load) settles completely without ready_selector or sleep
+    // d) Opt-in dom_settle_ms settles slow SPA hydration (~720ms after load) without ready_selector or sleep
     let slow = client
         .crawl(&DaemonCrawlRequest {
             url: format!("{base_url}/slow-hydrate"),
+            dom_settle_ms: Some(250),
             extract_html: Some(HtmlExtractOptions {
                 include_html: true,
                 include_visible_html: false,
