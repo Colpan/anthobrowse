@@ -431,7 +431,7 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
     return false;
   }
 
-  function buildScene(skipTags) {
+  function buildScene(skipTags, includeDisclosures) {
     const allElements = collectDeepElements();
     const domIndexMap = new Map();
     allElements.forEach((node, idx) => domIndexMap.set(node, idx));
@@ -480,7 +480,224 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
       });
     }
 
-    return { allElements, domIndexMap, opaqueBoxes, overlayMap };
+    const partialScene = { allElements, domIndexMap, opaqueBoxes, overlayMap, disclosureMap: null };
+    if (includeDisclosures) {
+      partialScene.disclosureMap = collectDisclosurePanels(partialScene);
+    }
+    return partialScene;
+  }
+
+  function inDisallowedDisclosureScope(el, allowTabNav) {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (cur === document.body || cur === document.documentElement) break;
+      const tag = cur.tagName;
+      const role = (cur.getAttribute('role') || '').toLowerCase();
+      if (tag === 'HEADER' || role === 'navigation' || role === 'menu' || role === 'menubar' || role === 'dialog' || role === 'alertdialog') {
+        return true;
+      }
+      if (cur.getAttribute('aria-modal') === 'true') return true;
+      if (hasClassToken(cur, /^(?:modal|offcanvas|drawer|flyout|megamenu|mega-menu|nav-dropdown|mobile-nav|mobile-menu)$/i)) {
+        return true;
+      }
+      if (tag === 'NAV') {
+        if (!allowTabNav) return true;
+        const navLabel = (cur.getAttribute('aria-label') || '').toLowerCase();
+        if (/(?:main|primary|site|global|breadcrumb|footer)/i.test(navLabel)) return true;
+        const hasTabs = role === 'tablist'
+          || cur.querySelector('[role="tablist"], [role="tab"], [data-bs-toggle="tab"], [data-bs-toggle="pill"]') !== null;
+        if (!hasTabs) return true;
+      }
+      cur = parentVisual(cur);
+    }
+    return false;
+  }
+
+  function resolveTargetInRoot(anchorEl, id) {
+    if (!id) return null;
+    const rn = anchorEl.getRootNode && anchorEl.getRootNode();
+    if (rn && typeof rn.getElementById === 'function') {
+      const hit = rn.getElementById(id);
+      if (hit) return hit;
+    }
+    const doc = anchorEl.ownerDocument || document;
+    return typeof doc.getElementById === 'function' ? doc.getElementById(id) : null;
+  }
+
+  function checkTriggerVisible(sceneLike, trig) {
+    if (!trig || trig.nodeType !== 1) return null;
+    let cur = trig;
+    let clip = null;
+    while (cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement) {
+      const s = getStyle(cur);
+      if (isElementSelfHidden(cur, s, false, null, false)) return null;
+      const ox = s.overflowX || s.overflow;
+      const oy = s.overflowY || s.overflow;
+      if (cur.tagName === 'IFRAME' || ['hidden', 'clip', 'scroll', 'auto'].includes(ox) || ['hidden', 'clip', 'scroll', 'auto'].includes(oy)) {
+        const cr = rectInViewport(cur);
+        clip = clip ? intersectRect(clip, cr) : cr;
+        if (clip.width <= 1 || clip.height <= 1) return null;
+      }
+      cur = parentVisual(cur);
+    }
+    const r = rectInViewport(trig);
+    if (r.width <= 1 || r.height <= 1 || r.right <= 0 || r.bottom <= 0) return null;
+    const clipped = clip ? intersectRect(r, clip) : r;
+    if (clipped.width <= 1 || clipped.height <= 1 || clipped.right <= 0 || clipped.bottom <= 0) return null;
+    const occ = testPointOcclusion(sceneLike, trig, clipped.left + clipped.width * 0.5, clipped.top + clipped.height * 0.5, null);
+    if (occ.permBlocked) return null;
+    return { permBlocked: false, overlayBlocked: occ.overlayBlocked };
+  }
+
+  function isCollapsedEl(el) {
+    const s = getStyle(el);
+    if (s.display === 'none' || el.hasAttribute('hidden')) return true;
+    if (s.visibility === 'hidden' || s.visibility === 'collapse') return true;
+    if (parseFloat(s.opacity || '1') <= 0.01) return true;
+    const oy = s.overflowY || s.overflow;
+    return ['hidden', 'clip'].includes(oy) && rectInViewport(el).height <= 1.5;
+  }
+
+  function collectDisclosurePanels(scene) {
+    const map = new Map();
+    const READ_MORE_RE = /^(?:read\s+more|show\s+more|view\s+more|see\s+more|more\s+details|view\s+all)(?:\s*[»›>+.\u2026]+)?$/i;
+
+    const addPanel = (panel, state, allowTabNav, trigEl) => {
+      if (!panel || panel.nodeType !== 1 || !state) return;
+      if (panel.tagName === 'BODY' || panel.tagName === 'HTML' || panel.tagName === 'HEADER') return;
+      if (trigEl && panel.contains(trigEl)) return;
+      if (isCarouselContainer(panel)) return;
+      if (inDisallowedDisclosureScope(panel, allowTabNav)) return;
+      const prev = map.get(panel);
+      if (!prev) {
+        map.set(panel, { permBlocked: false, overlayBlocked: !!state.overlayBlocked });
+      } else if (!state.overlayBlocked) {
+        prev.overlayBlocked = false;
+      }
+    };
+
+    for (const el of scene.allElements) {
+      const tag = el.tagName;
+      if (tag === 'DETAILS' && !el.open) {
+        let sum = null;
+        for (let ch = el.firstElementChild; ch; ch = ch.nextElementSibling) {
+          if (ch.tagName === 'SUMMARY') { sum = ch; break; }
+        }
+        if (sum && !inDisallowedDisclosureScope(sum, false)) {
+          const st = checkTriggerVisible(scene, sum);
+          if (st) addPanel(el, st, false, null);
+        }
+        continue;
+      }
+
+      const role = (el.getAttribute('role') || '').toLowerCase();
+      const bsToggle = (el.getAttribute('data-bs-toggle') || el.getAttribute('data-toggle') || '').toLowerCase();
+      const ariaExpanded = el.getAttribute('aria-expanded');
+      const ariaPopup = (el.getAttribute('aria-haspopup') || '').toLowerCase();
+      const isTab = role === 'tab' || bsToggle === 'tab' || bsToggle === 'pill';
+      const isCollapseTrig = ariaExpanded !== null || bsToggle === 'collapse';
+
+      if (isTab || isCollapseTrig) {
+        if (['modal', 'dropdown', 'tooltip', 'popover', 'offcanvas'].includes(bsToggle)) continue;
+        if (ariaPopup === 'dialog' || ariaPopup === 'menu') continue;
+        if (hasClassToken(el, /^(?:open-modal|popup-cta)$/i)) continue;
+        if (inDisallowedDisclosureScope(el, isTab)) continue;
+        const st = checkTriggerVisible(scene, el);
+        if (!st) continue;
+
+        let resolvedAny = false;
+        const targetIds = [];
+        const ac = el.getAttribute('aria-controls');
+        if (ac) {
+          for (const tok of ac.trim().split(/\s+/)) {
+            if (tok) targetIds.push(tok);
+          }
+        }
+        for (const attr of ['data-bs-target', 'data-target', 'href']) {
+          const v = el.getAttribute(attr);
+          if (v && v.startsWith('#') && v.length > 1) targetIds.push(v.slice(1));
+        }
+        for (const tid of targetIds) {
+          const tgt = resolveTargetInRoot(el, tid);
+          if (tgt && tgt !== el) {
+            addPanel(tgt, st, isTab, el);
+            resolvedAny = true;
+          }
+        }
+
+        if (!resolvedAny && isCollapseTrig) {
+          let sib = el.nextElementSibling;
+          if (!sib && el.parentElement && (/^H[1-6]$|^DT$/.test(el.parentElement.tagName) || el.parentElement.childElementCount === 1)) {
+            sib = el.parentElement.nextElementSibling;
+          }
+          if (sib && !['BUTTON', 'A', 'INPUT', 'SELECT'].includes(sib.tagName)
+            && !sib.hasAttribute('aria-expanded') && sib.getAttribute('role') !== 'tab'
+            && isCollapsedEl(sib)) {
+            addPanel(sib, st, false, el);
+          }
+        }
+        continue;
+      }
+
+      if (tag === 'BUTTON' || tag === 'A' || role === 'button') {
+        const href = tag === 'A' ? (el.getAttribute('href') || '').trim() : '';
+        if (tag === 'A' && href && href !== '#' && !href.toLowerCase().startsWith('javascript:')) continue;
+        const label = (el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+        if (!label || !READ_MORE_RE.test(label)) continue;
+        if (inDisallowedDisclosureScope(el, false)) continue;
+        const st = checkTriggerVisible(scene, el);
+        if (!st) continue;
+        const sib = el.nextElementSibling || (el.parentElement ? el.parentElement.nextElementSibling : null);
+        if (sib && !['BUTTON', 'A', 'INPUT', 'SELECT'].includes(sib.tagName)
+          && !sib.hasAttribute('aria-expanded') && sib.getAttribute('role') !== 'tab'
+          && isCollapsedEl(sib)) {
+          addPanel(sib, st, false, el);
+        }
+      }
+    }
+
+    // Also include [role="tabpanel"] / .tab-pane linked via aria-labelledby or inside a visible tablist widget
+    for (const panel of scene.allElements) {
+      if (map.has(panel)) continue;
+      const role = (panel.getAttribute('role') || '').toLowerCase();
+      const isPane = role === 'tabpanel' || hasClassToken(panel, /^tab-pane$/i);
+      if (!isPane || inDisallowedDisclosureScope(panel, true) || isCarouselContainer(panel)) continue;
+      const labelledBy = panel.getAttribute('aria-labelledby');
+      if (labelledBy) {
+        let matched = null;
+        for (const lid of labelledBy.trim().split(/\s+/)) {
+          const lbl = resolveTargetInRoot(panel, lid);
+          if (lbl && !inDisallowedDisclosureScope(lbl, true)) {
+            matched = checkTriggerVisible(scene, lbl);
+            if (matched) break;
+          }
+        }
+        if (matched) {
+          addPanel(panel, matched, true, null);
+          continue;
+        }
+      }
+      let cur = panel.parentElement;
+      for (let d = 0; cur && d < 4 && cur !== document.body && cur !== document.documentElement; d++, cur = cur.parentElement) {
+        if (inDisallowedDisclosureScope(cur, true)) break;
+        const tabs = cur.querySelectorAll('[role="tab"], [data-bs-toggle="tab"], [data-toggle="tab"], [data-bs-toggle="pill"], [data-toggle="pill"]');
+        if (tabs.length > 0 && tabs.length <= 20) {
+          let visTabState = null;
+          for (const t of tabs) {
+            if (!inDisallowedDisclosureScope(t, true)) {
+              visTabState = checkTriggerVisible(scene, t);
+              if (visTabState) break;
+            }
+          }
+          if (visTabState) {
+            addPanel(panel, visTabState, true, null);
+            break;
+          }
+        }
+      }
+    }
+
+    return map;
   }
 
   function testPointOcclusion(scene, targetEl, px, py, activeOverlayRoot) {
@@ -553,31 +770,33 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
     );
   }
 
-  function isElementSelfHidden(el, s, allowVisibilityOverride, carouselCtx) {
+  function isElementSelfHidden(el, s, allowVisibilityOverride, carouselCtx, isDisclosureRoot) {
     const isSlideWrapper = !!(carouselCtx && carouselCtx.carouselEl && isCarouselSlideEl(el));
+    const allowSelfHidden = isSlideWrapper || !!isDisclosureRoot;
     const inCollapsedSlide = !!(carouselCtx && carouselCtx.collapsedSlide);
 
     if (s.display === 'none') {
-      return !isSlideWrapper;
+      return !allowSelfHidden;
     }
     if (!allowVisibilityOverride && (s.visibility === 'hidden' || s.visibility === 'collapse')) {
       const inheritedFromSlide = !!(carouselCtx && carouselCtx.slideVisHidden && (!el.style || el.style.visibility !== 'hidden'));
-      if (!(isSlideWrapper || inheritedFromSlide)) return true;
+      if (!(allowSelfHidden || inheritedFromSlide)) return true;
     }
     if (parseFloat(s.opacity || '1') <= 0.01) {
-      if (!isSlideWrapper) return true;
+      if (!allowSelfHidden) return true;
     }
     if (s.clip === 'rect(0px, 0px, 0px, 0px)' || (s.clipPath && s.clipPath.includes('inset(50%)'))) return true;
     const ox = s.overflowX || s.overflow;
     const oy = s.overflowY || s.overflow;
     const clipsSelf = ['hidden', 'clip'].includes(ox) || ['hidden', 'clip'].includes(oy);
     if (inCollapsedSlide) {
+      if (isDisclosureRoot) return false;
       const pxW = (s.width && s.width.endsWith('px')) ? parseFloat(s.width) : NaN;
       const pxH = (s.height && s.height.endsWith('px')) ? parseFloat(s.height) : NaN;
       if (clipsSelf && ((!Number.isNaN(pxW) && pxW <= 1.5) || (!Number.isNaN(pxH) && pxH <= 1.5))) return true;
       return false;
     }
-    if (isSlideWrapper) return false;
+    if (allowSelfHidden) return false;
     const r = rectInViewport(el);
     if (clipsSelf && (r.width <= 1.5 || r.height <= 1.5)) return true;
     const inHorizTrack = !!(carouselCtx && carouselCtx.horizTrack);
@@ -589,6 +808,21 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
     const tag = node.tagName;
     let nextClip = clipBox;
     let nextCtx = carouselCtx;
+    const discEntry = scene.disclosureMap && scene.disclosureMap.get(node);
+    if (discEntry) {
+      const visHiddenPanel = s.visibility === 'hidden' || s.visibility === 'collapse';
+      nextCtx = {
+        carouselEl: carouselCtx ? carouselCtx.carouselEl : null,
+        horizTrack: !!(carouselCtx && carouselCtx.horizTrack),
+        trackRect: carouselCtx ? carouselCtx.trackRect : null,
+        collapsedSlide: true,
+        inactiveSlide: true,
+        slideVisHidden: !!(carouselCtx && carouselCtx.slideVisHidden) || visHiddenPanel,
+        permBlocked: !!(carouselCtx && carouselCtx.permBlocked) || !!discEntry.permBlocked,
+        overlayBlocked: !!(carouselCtx && carouselCtx.overlayBlocked) || !!discEntry.overlayBlocked
+      };
+      return { nextClip, nextCtx };
+    }
     const ox = s.overflowX || s.overflow;
     const oy = s.overflowY || s.overflow;
     const nr = rectInViewport(node);
@@ -710,7 +944,7 @@ pub fn build_visibility_query_js(selectors: &[&str]) -> String {
   {DEEP_QUERY_HELPERS_JS}
   {SHARED_VISIBILITY_HELPERS_JS}
 
-  const scene = buildScene(null);
+  const scene = buildScene(null, false);
 
   function scoreState(st) {{
     if (st === 'visible') return 4;
@@ -822,7 +1056,7 @@ pub fn build_visible_extract_js(opts: &VisibleExtractOptions) -> String {
     'BLOCKQUOTE', 'FIGCAPTION', 'CAPTION', 'LABEL', 'BUTTON', 'SUMMARY', 'A'
   ]);
 
-  const scene = buildScene(SKIP_TAGS);
+  const scene = buildScene(SKIP_TAGS, true);
   const {{ allElements, overlayMap }} = scene;
 
   let hiddenSkipped = 0;
@@ -857,7 +1091,7 @@ pub fn build_visible_extract_js(opts: &VisibleExtractOptions) -> String {
     if (node.nodeType === 1) {{
       if (SKIP_TAGS.has(node.tagName)) return;
       const s = getStyle(node);
-      if (isElementSelfHidden(node, s, false, carouselCtx)) {{
+      if (isElementSelfHidden(node, s, false, carouselCtx, !!(scene.disclosureMap && scene.disclosureMap.has(node)))) {{
         hiddenSkipped++;
         return;
       }}
@@ -1108,7 +1342,7 @@ pub fn build_html_extract_js(opts: &HtmlExtractOptions) -> String {
     {SHARED_VISIBILITY_HELPERS_JS}
     const VIS_SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'CANVAS', 'HEAD']);
     const LEAF_KEEP_TAGS = new Set(['IMG', 'BR', 'HR', 'INPUT', 'SELECT', 'TEXTAREA', 'VIDEO', 'AUDIO']);
-    const scene = buildScene(VIS_SKIP_TAGS);
+    const scene = buildScene(VIS_SKIP_TAGS, true);
 
     function isNodePointVisible(el, clipBox, activeOverlayRoot, carouselCtx) {{
       const r = rectInViewport(el);
@@ -1147,7 +1381,7 @@ pub fn build_html_extract_js(opts: &HtmlExtractOptions) -> String {
       if (VIS_SKIP_TAGS.has(tag)) return '';
       if (tag === 'INPUT' && (node.type || '').toLowerCase() === 'hidden') return '';
       const s = getStyle(node);
-      if (isElementSelfHidden(node, s, true, carouselCtx)) return '';
+      if (isElementSelfHidden(node, s, true, carouselCtx, !!(scene.disclosureMap && scene.disclosureMap.has(node)))) return '';
       if (STRIP_OVERLAYS && scene.overlayMap.has(node)) return '';
 
       const adv = advanceClipAndCarousel(scene, node, s, clipBox, carouselCtx, activeOverlayRoot);
