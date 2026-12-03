@@ -94,8 +94,9 @@ pub struct SessionOptions {
     pub clear_cookies_on_reuse: bool,
     /// Forces disposal and fresh creation of any cached context for `context_key` (e.g. after IP block).
     pub reset_context: bool,
-    /// Quiet window in milliseconds for DOM `MutationObserver` + critical `Document|Script|XHR|Fetch`
-    /// network quiescence before `goto_ready` considers default page load complete (default `250`, `0` = legacy instant check).
+    /// Opt-in deep runtime settle window in milliseconds using `MutationObserver`, short hydration
+    /// timer tracking, and critical-asset quiescence (default `0` = fast `fa336cb` `readyState` +
+    /// bounded `1.2s` `wait_quiescent` with zero JS observer overhead).
     pub dom_settle_ms: u64,
     /// Fail immediately in `goto_ready` when an anti-bot challenge or HTTP `401`/`403`/`429` block is detected (default `true`).
     pub fail_fast_on_block: bool,
@@ -123,7 +124,7 @@ impl Default for SessionOptions {
             context_ttl_secs: 600,
             clear_cookies_on_reuse: false,
             reset_context: false,
-            dom_settle_ms: 250,
+            dom_settle_ms: 0,
             fail_fast_on_block: true,
             fail_fast_on_not_found: false,
         }
@@ -798,13 +799,18 @@ impl CrawlSession {
 
         let start = Instant::now();
         let deadline = start + Duration::from_millis(self.ready_timeout_ms);
-        let fallback_after = Duration::from_millis((self.ready_timeout_ms / 2).clamp(2500, 6000));
+        let fallback_after = if self.dom_settle_ms == 0 {
+            Duration::from_millis((self.ready_timeout_ms / 2).max(4000))
+        } else {
+            Duration::from_millis((self.ready_timeout_ms / 2).clamp(2500, 6000))
+        };
         let quiet_target_ms = self.dom_settle_ms;
         let quiet_net_target = Duration::from_millis(quiet_target_ms);
         let max_timer_wait = Duration::from_millis(quiet_target_ms.clamp(450, 900));
         let mut ready_complete_since: Option<Instant> = None;
         let mut prev_dom_nodes = 0u64;
         let mut last_dom_nodes = 0u64;
+        let mut dom_confirmed_safe = false;
         let mut stable_checks = 0u32;
         let mut step = 0usize;
 
@@ -822,12 +828,54 @@ impl CrawlSession {
                     }
                 }
             } else if quiet_target_ms == 0 {
-                if let Ok(val) = self
-                    .evaluate("document.readyState === 'complete' && !!document.body && (document.body.children.length > 0)")
+                let code = self
+                    .evaluate(
+                        r#"(() => {
+                            if (document.readyState !== 'complete' || !document.body || document.body.children.length === 0) return 0;
+                            const t = (document.title || '').trim();
+                            if (
+                                document.body.children.length <= 6
+                                || t === 'Just a moment...'
+                                || t === 'Attention Required! | Cloudflare'
+                                || t.includes('Access Denied')
+                                || t.includes('Access to this page has been denied')
+                                || t.includes('Human Verification')
+                                || t.includes('Verify you are human')
+                                || !!document.getElementById('challenge-running')
+                                || !!document.getElementById('cf-challenge-running')
+                                || !!document.getElementById('challenge-stage')
+                                || !!document.getElementById('px-captcha')
+                                || !!document.getElementById('dd_captcha')
+                                || !!document.getElementById('challenge-container')
+                            ) return 2;
+                            return 1;
+                        })()"#,
+                    )
                     .await
-                {
-                    if val == Value::Bool(true) {
-                        break;
+                    .ok()
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                if code == 1 {
+                    dom_confirmed_safe = true;
+                    break;
+                } else if code == 2 {
+                    break;
+                }
+                if start.elapsed() >= fallback_after && step.is_multiple_of(5) {
+                    if let Ok(cnt_val) =
+                        self.evaluate("document.querySelectorAll('*').length").await
+                    {
+                        let cnt = cnt_val.as_u64().unwrap_or(0);
+                        last_dom_nodes = cnt;
+                        if cnt >= 150 && cnt == prev_dom_nodes {
+                            stable_checks += 1;
+                            if stable_checks >= 3 {
+                                break;
+                            }
+                        } else {
+                            stable_checks = 0;
+                        }
+                        prev_dom_nodes = cnt;
                     }
                 }
             } else {
@@ -878,7 +926,11 @@ impl CrawlSession {
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
 
-        if custom_check_expr.is_some() && quiet_target_ms > 0 {
+        if custom_check_expr.is_none() && quiet_target_ms == 0 {
+            self.net_tracker
+                .wait_quiescent(1, Duration::from_millis(250), Duration::from_millis(1200))
+                .await;
+        } else if custom_check_expr.is_some() && quiet_target_ms > 0 {
             self.net_tracker
                 .wait_quiescent(
                     1,
@@ -887,7 +939,13 @@ impl CrawlSession {
                 )
                 .await;
         }
-        let check_end_dom = last_dom_nodes < 200;
+        let check_end_dom = if custom_check_expr.is_none() && quiet_target_ms == 0 {
+            !dom_confirmed_safe
+        } else if quiet_target_ms > 0 {
+            last_dom_nodes < 200
+        } else {
+            true
+        };
         self.check_fast_fail_block(url, check_end_dom).await?;
         let _ = self.tick_paintless(1).await;
         Ok(())
