@@ -15,6 +15,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, OwnedSemaphorePermit};
+use zune_jpeg::zune_core::bytestream::ZCursor;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
+use zune_jpeg::JpegDecoder;
 
 const BLOCKED_IMAGE_PATTERNS: &[&str] = &[
     "*.png",
@@ -1196,23 +1200,21 @@ impl CrawlSession {
             ImageFormat::Png => ("png", None),
             ImageFormat::Jpeg(q) => ("jpeg", Some(q.clamp(1, 100))),
         };
-        let needs_lossless_intermediate = opts.selector_clip.is_some()
+        let needs_intermediate = opts.selector_clip.is_some()
             || (opts.full_page && self.worker.is_begin_frame_controlled);
-        let capture_fmt = if needs_lossless_intermediate {
-            "png"
+        let (capture_fmt, capture_quality) = if needs_intermediate {
+            intermediate_tile_params(opts.format)
         } else {
-            fmt_str
-        };
-        let capture_quality = if needs_lossless_intermediate {
-            None
-        } else {
-            quality_val
+            (fmt_str, quality_val)
         };
 
         let capture_result: Result<Vec<u8>> = if self.worker.is_begin_frame_controlled {
             if opts.full_page {
                 let target_format = if opts.selector_clip.is_some() {
-                    ImageFormat::Png
+                    match opts.format {
+                        ImageFormat::Png => ImageFormat::Png,
+                        ImageFormat::Jpeg(q) => ImageFormat::Jpeg(q.max(92).clamp(1, 100)),
+                    }
                 } else {
                     opts.format
                 };
@@ -1454,17 +1456,19 @@ impl CrawlSession {
         let vh = geom.get("vh").and_then(|v| v.as_u64()).unwrap_or(1080) as u32;
         let total_h = (geom.get("sh").and_then(|v| v.as_u64()).unwrap_or(1080) as u32).max(vh);
 
-        let tile0 = self.capture_single_viewport_frame("png", None).await?;
-        if total_h <= vh && matches!(format, ImageFormat::Png) {
-            return Ok(tile0);
+        if total_h <= vh {
+            let (direct_fmt, direct_q) = match format {
+                ImageFormat::Png => ("png", None),
+                ImageFormat::Jpeg(q) => ("jpeg", Some(q.clamp(1, 100))),
+            };
+            return self
+                .capture_single_viewport_frame(direct_fmt, direct_q)
+                .await;
         }
 
+        let (tile_fmt, tile_q) = intermediate_tile_params(format);
+        let tile0 = self.capture_single_viewport_frame(tile_fmt, tile_q).await?;
         let mut tiles: Vec<(Vec<u8>, u32)> = vec![(tile0, 0)];
-        if total_h <= vh {
-            return tokio::task::spawn_blocking(move || stitch_image_tiles(&tiles, format))
-                .await
-                .map_err(|e| anyhow!("stitch join error: {e}"))?;
-        }
 
         let hide_fixed_js = format!(
             r#"(() => {{
@@ -1551,7 +1555,9 @@ impl CrawlSession {
                     }
                 }
 
-                let tile = self.capture_single_viewport_frame("png", None).await?;
+                let tile = self
+                    .capture_single_viewport_frame(tile_fmt, tile_q)
+                    .await?;
                 let crop_top = covered.saturating_sub(actual_y);
                 let added = vh.saturating_sub(crop_top);
                 if added == 0 {
@@ -2105,32 +2111,97 @@ fn encode_image_bytes(
     Ok(out)
 }
 
+#[inline]
+fn intermediate_tile_params(target: ImageFormat) -> (&'static str, Option<u8>) {
+    match target {
+        ImageFormat::Png => ("png", None),
+        // Capture high-quality JPEG tiles from Chrome so stitched JPEGs avoid PNG deflate CPU & large WS frames
+        ImageFormat::Jpeg(q) => ("jpeg", Some(q.max(92).clamp(1, 100))),
+    }
+}
+
+fn append_decoded_tile_band(
+    out_rows: &mut Vec<u8>,
+    tile_bytes: &[u8],
+    target_w: u32,
+    channels: usize,
+    rect_fn: impl FnOnce(u32, u32, u32) -> (u32, u32, u32, u32, u32),
+) -> Result<(u32, u32, u32)> {
+    if tile_bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        let out_cs = if channels == 4 {
+            ColorSpace::RGBA
+        } else {
+            ColorSpace::RGB
+        };
+        let opts = DecoderOptions::default().jpeg_set_out_colorspace(out_cs);
+        let mut decoder = JpegDecoder::new_with_options(ZCursor::new(tile_bytes), opts);
+        let buf = decoder
+            .decode()
+            .map_err(|e| anyhow!("Failed decoding intermediate JPEG tile: {e:?}"))?;
+        let (src_w_u, src_h_u) = decoder
+            .dimensions()
+            .ok_or_else(|| anyhow!("Decoded JPEG tile missing dimensions"))?;
+        let src_w = src_w_u as u32;
+        let src_h = src_h_u as u32;
+        let (x, y, w, h, next_target_w) = rect_fn(src_w, src_h, target_w);
+        let out_info = png::OutputInfo {
+            width: src_w,
+            height: src_h,
+            color_type: if channels == 4 {
+                png::ColorType::Rgba
+            } else {
+                png::ColorType::Rgb
+            },
+            bit_depth: png::BitDepth::Eight,
+            line_size: (src_w as usize) * channels,
+        };
+        append_pixel_band(
+            out_rows,
+            &buf,
+            &out_info,
+            (x, y, w, h),
+            next_target_w,
+            channels,
+        )?;
+        Ok((w, h, next_target_w))
+    } else {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(tile_bytes));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+        let mut reader = decoder.read_info()?;
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf)?;
+        let (x, y, w, h, next_target_w) = rect_fn(info.width, info.height, target_w);
+        append_pixel_band(out_rows, &buf, &info, (x, y, w, h), next_target_w, channels)?;
+        Ok((w, h, next_target_w))
+    }
+}
+
 fn crop_image_buffer(
-    png_bytes: &[u8],
+    image_bytes: &[u8],
     x: u32,
     y: u32,
     w: u32,
     h: u32,
     format: ImageFormat,
 ) -> Result<Vec<u8>> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
-    let mut reader = decoder.read_info()?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf)?;
-    let src_w = info.width;
-    let src_h = info.height;
-    let cx = x.min(src_w.saturating_sub(1));
-    let cy = y.min(src_h.saturating_sub(1));
-    let cw = w.min(src_w - cx).max(1);
-    let ch = h.min(src_h - cy).max(1);
     let channels = match format {
         ImageFormat::Png => 4,
         ImageFormat::Jpeg(_) => 3,
     };
-
-    let mut out_rows = Vec::with_capacity((cw * ch) as usize * channels);
-    append_pixel_band(&mut out_rows, &buf, &info, (cx, cy, cw, ch), cw, channels)?;
+    let mut out_rows = Vec::new();
+    let (cw, ch, _) = append_decoded_tile_band(
+        &mut out_rows,
+        image_bytes,
+        0,
+        channels,
+        |src_w, src_h, _| {
+            let cx = x.min(src_w.saturating_sub(1));
+            let cy = y.min(src_h.saturating_sub(1));
+            let cw = w.min(src_w - cx).max(1);
+            let ch = h.min(src_h - cy).max(1);
+            (cx, cy, cw, ch, cw)
+        },
+    )?;
     encode_image_bytes(&out_rows, cw, ch, format)
 }
 
@@ -2144,29 +2215,21 @@ fn stitch_image_tiles(tiles: &[(Vec<u8>, u32)], format: ImageFormat) -> Result<V
     let mut out_rows = Vec::new();
 
     for (tile_bytes, crop_top) in tiles {
-        let mut decoder = png::Decoder::new(std::io::Cursor::new(tile_bytes));
-        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
-        let mut reader = decoder.read_info()?;
-        let mut buf = vec![0u8; reader.output_buffer_size()];
-        let info = reader.next_frame(&mut buf)?;
-
-        if width == 0 {
-            width = info.width;
-            out_rows.reserve((width as usize) * (info.height as usize) * tiles.len() * channels);
-        }
-        let tile_w = info.width.min(width);
-        let start_row = (*crop_top).min(info.height);
-        let keep_rows = info.height.saturating_sub(start_row);
-        total_height = total_height.saturating_add(keep_rows);
-
-        append_pixel_band(
+        let (_tile_w, keep_rows, next_w) = append_decoded_tile_band(
             &mut out_rows,
-            &buf,
-            &info,
-            (0, start_row, tile_w, keep_rows),
+            tile_bytes,
             width,
             channels,
+            |src_w, src_h, cur_w| {
+                let tw = if cur_w == 0 { src_w } else { cur_w };
+                let tile_w = src_w.min(tw);
+                let start_row = (*crop_top).min(src_h);
+                let keep_rows = src_h.saturating_sub(start_row);
+                (0, start_row, tile_w, keep_rows, tw)
+            },
         )?;
+        width = next_w;
+        total_height = total_height.saturating_add(keep_rows);
     }
 
     encode_image_bytes(&out_rows, width, total_height, format)
@@ -2297,10 +2360,29 @@ mod tests {
         assert_eq!(&cropped_jpeg[0..3], &[0xFF, 0xD8, 0xFF]);
 
         let stitched_jpeg = stitch_image_tiles(
-            &[(tile_png.clone(), 0), (tile_png, 2)],
+            &[(tile_png.clone(), 0), (tile_png.clone(), 2)],
             ImageFormat::Jpeg(82),
         )
         .unwrap();
         assert_eq!(&stitched_jpeg[0..3], &[0xFF, 0xD8, 0xFF]);
+
+        // Also test stitching & cropping from JPEG intermediate tiles (no PNG step)
+        let mut rgb = Vec::with_capacity(8 * 6 * 3);
+        for y in 0..6u8 {
+            for x in 0..8u8 {
+                rgb.extend_from_slice(&[x * 30, y * 40, 128]);
+            }
+        }
+        let tile_jpg = encode_image_bytes(&rgb, 8, 6, ImageFormat::Jpeg(92)).unwrap();
+        let cropped_from_jpg =
+            crop_image_buffer(&tile_jpg, 2, 1, 4, 3, ImageFormat::Jpeg(82)).unwrap();
+        assert_eq!(&cropped_from_jpg[0..3], &[0xFF, 0xD8, 0xFF]);
+
+        let stitched_from_jpg = stitch_image_tiles(
+            &[(tile_jpg.clone(), 0), (tile_jpg, 2)],
+            ImageFormat::Jpeg(82),
+        )
+        .unwrap();
+        assert_eq!(&stitched_from_jpg[0..3], &[0xFF, 0xD8, 0xFF]);
     }
 }
