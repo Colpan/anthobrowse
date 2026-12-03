@@ -1394,8 +1394,87 @@ async fn verify_block_fast_fail_and_adaptive_settle(base_url: &str) -> Result<()
         }
     }
 
+    // f) Collapsed DOM disclosures (ARIA tabs, Bootstrap tab-panes, <details>, max-height:0 accordions, Read More pairs)
+    // remain extractable via visible triggers while nav dropdowns, modals, and inner traps stay excluded
+    let disc = client
+        .crawl(&DaemonCrawlRequest {
+            url: format!("{base_url}/disclosures"),
+            extract_visible: Some(VisibleExtractOptions::default()),
+            extract_html: Some(HtmlExtractOptions {
+                include_html: false,
+                include_visible_html: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await?;
+    if !disc.meta.ok {
+        bail!("Disclosures crawl failed: {:?}", disc.meta.error);
+    }
+    let disc_vis_text: String = disc
+        .meta
+        .visible_page
+        .as_ref()
+        .context("Missing visible_page on /disclosures")?
+        .main_blocks
+        .iter()
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let disc_vis_html = disc
+        .meta
+        .visible_html
+        .as_deref()
+        .context("Missing visible_html on /disclosures")?;
+    for (expected_text, expected_html) in [
+        ("Monthly Base Rent: $1800", "Monthly Base Rent: $1800"),
+        (
+            "Pet Fee $350 and Pet Rent $35/mo",
+            "Pet Fee $350 and Pet Rent $35/mo",
+        ),
+        ("Amenity Fee $50 Package", "Amenity Fee $50 Package"),
+        ("Garage Parking $125/mo", "Garage Parking $125/mo"),
+        (
+            "Application & Admin Fee $250",
+            "Application &amp; Admin Fee $250",
+        ),
+        (
+            "Full amenity list includes rooftop pool and co-working lounge.",
+            "Full amenity list includes rooftop pool and co-working lounge.",
+        ),
+        ("Rooftop Pool & Sky Lounge", "Rooftop Pool &amp; Sky Lounge"),
+        ("24-Hour Fitness Center", "24-Hour Fitness Center"),
+        (
+            "Infrared sauna & meditation deck",
+            "Infrared sauna &amp; meditation deck",
+        ),
+        (
+            "Stainless Steel Appliances & Quartz Counters",
+            "Stainless Steel Appliances &amp; Quartz Counters",
+        ),
+        ("EV Charging Stations", "EV Charging Stations"),
+    ] {
+        if !disc_vis_text.contains(expected_text) {
+            bail!("Disclosures visible_page missed `{expected_text}`:\n{disc_vis_text}");
+        }
+        if !disc_vis_html.contains(expected_html) {
+            bail!("Disclosures visible_html missed `{expected_html}`:\n{disc_vis_html}");
+        }
+    }
+    for forbidden in [
+        "NAV_MEGA_MENU_TRAP",
+        "INNER_PANEL_TRAP",
+        "SR_PANEL_TRAP",
+        "MODAL_FORM_TRAP",
+        "HIDDEN_MOBILE_ACCORDION_TRAP",
+    ] {
+        if disc_vis_text.contains(forbidden) || disc_vis_html.contains(forbidden) {
+            bail!("Disclosures extractor leaked forbidden trap `{forbidden}`");
+        }
+    }
+
     println!(
-        "      Fast-fail ok (cf={cf_ms}ms/evicted, akamai={ak_ms}ms, 404 opt-in ok) | slow-hydrate ({} chars) | carousel slides ok",
+        "      Fast-fail ok (cf={cf_ms}ms/evicted, akamai={ak_ms}ms, 404 opt-in ok) | slow-hydrate ({} chars) | carousel + disclosures ok",
         slow_html.len()
     );
     Ok(())

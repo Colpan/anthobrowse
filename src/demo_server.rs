@@ -487,6 +487,16 @@ fetch('/api/slow-hydrate')
             )
             .await?;
         }
+        "/disclosures" => {
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                None,
+                DISCLOSURES_HTML.as_bytes(),
+            )
+            .await?;
+        }
         _ => {
             write_resp(
                 &mut stream,
@@ -917,3 +927,89 @@ const CAROUSEL_HTML: &str = r#"<!DOCTYPE html>
   </script>
 </body>
 </html>"#;
+
+const DISCLOSURES_HTML: &str = r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Disclosure Visibility Fixture</title>
+</head>
+<body>
+  <header>
+    <nav>
+      <button aria-expanded="false" aria-controls="nav-menu">Menu</button>
+      <div id="nav-menu" style="display:none">NAV_MEGA_MENU_TRAP</div>
+    </nav>
+  </header>
+
+  <main>
+    <section class="fees-tabs">
+      <div role="tablist">
+        <button role="tab" aria-selected="true" aria-controls="tab-overview">Overview</button>
+        <button role="tab" aria-selected="false" aria-controls="tab-fees">Pet Fees</button>
+        <button role="tab" aria-selected="false">Amenities Tab</button>
+      </div>
+      <div id="tab-overview" role="tabpanel"><p>Monthly Base Rent: $1800</p></div>
+      <div id="tab-fees" role="tabpanel" hidden style="display:none">
+        <p>Pet Fee $350 and Pet Rent $35/mo</p>
+        <span style="display:none">INNER_PANEL_TRAP</span>
+        <span style="clip:rect(0px,0px,0px,0px);position:absolute">SR_PANEL_TRAP</span>
+      </div>
+      <div class="tab-pane" style="display:none">
+        <p>Amenity Fee $50 Package</p>
+      </div>
+    </section>
+
+    <details>
+      <summary>Parking & Storage</summary>
+      <p>Garage Parking $125/mo</p>
+    </details>
+
+    <section class="accordion">
+      <h3><button aria-expanded="false">Application & Admin</button></h3>
+      <div style="max-height:0;overflow:hidden">
+        <p>Application & Admin Fee $250</p>
+      </div>
+    </section>
+
+    <section class="about">
+      <p>Short intro... <a href="#" aria-label="Read More">Read More »</a></p>
+      <p style="display:none">Full amenity list includes rooftop pool and co-working lounge.</p>
+    </section>
+
+    <section class="scroll-reveals">
+      <div class="wow fadeIn" style="visibility:hidden;animation-name:none">
+        <p>Rooftop Pool &amp; Sky Lounge</p>
+      </div>
+      <div class="aos-init" data-aos="fade-up" style="opacity:0">
+        <p>24-Hour Fitness Center</p>
+      </div>
+      <div class="jch-amenities__amenity">
+        <div>Yoga Studio</div>
+        <button type="button" class="jch-amenities__more-icon" onclick="this.parentElement.classList.toggle('active')">+</button>
+        <div class="jch-amenities__description" style="opacity:0">Infrared sauna &amp; meditation deck</div>
+      </div>
+      <ul>
+        <li>Resort Pool</li>
+        <li style="display:none">EV Charging Stations</li>
+      </ul>
+      <button type="button">Show more</button>
+    </section>
+
+    <a href="#amenitiesModal" data-toggle="modal">+ More Amenities</a>
+    <div id="amenitiesModal" class="modal fade" role="dialog" style="display:none">
+      <p>Stainless Steel Appliances &amp; Quartz Counters</p>
+    </div>
+
+    <a href="#inquiryModal" class="open-modal" data-toggle="modal">Inquire</a>
+    <div id="inquiryModal" class="modal" role="dialog" style="display:none">
+      <form><input type="email" placeholder="Email" /><span>MODAL_FORM_TRAP</span></form>
+    </div>
+
+    <div style="display:none">
+      <button aria-expanded="false" aria-controls="hidden-mob">Mob</button>
+      <div id="hidden-mob" style="display:none">HIDDEN_MOBILE_ACCORDION_TRAP</div>
+    </div>
+  </main>
+</body>
+</html>"##;
