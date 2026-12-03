@@ -524,18 +524,181 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
     return { permBlocked, overlayBlocked, overlayHints };
   }
 
-  function isElementSelfHidden(el, s, allowVisibilityOverride) {
-    if (s.display === 'none') return true;
-    if (!allowVisibilityOverride && (s.visibility === 'hidden' || s.visibility === 'collapse')) return true;
-    if (parseFloat(s.opacity || '1') <= 0.01) return true;
+  function hasClassToken(el, pattern) {
+    const cls = typeof el.className === 'string'
+      ? el.className
+      : (el.getAttribute && el.getAttribute('class')) || '';
+    return !!cls && pattern.test(cls);
+  }
+
+  function isCarouselContainer(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName;
+    if (tag === 'AMP-CAROUSEL' || tag === 'AMP-BASE-CAROUSEL') return true;
+    const roleDesc = (el.getAttribute('aria-roledescription') || '').toLowerCase();
+    if (roleDesc === 'carousel') return true;
+    return hasClassToken(
+      el,
+      /(?:^|[\s_-])(?:carousel|swiper|slick-slider|slick-list|splide|glide|flickity|owl-carousel|i-amphtml-slides-container)(?:$|[\s_-])/i
+    );
+  }
+
+  function isCarouselSlideEl(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const roleDesc = (el.getAttribute('aria-roledescription') || '').toLowerCase();
+    if (roleDesc === 'slide') return true;
+    return hasClassToken(
+      el,
+      /(?:^|[\s_-])(?:i-amphtml-slide-item|amp-carousel-slide|swiper-slide|slick-slide|splide__slide|glide__slide|carousel-item|owl-item)(?:$|[\s_-])/i
+    );
+  }
+
+  function isElementSelfHidden(el, s, allowVisibilityOverride, carouselCtx) {
+    const isSlideWrapper = !!(carouselCtx && carouselCtx.carouselEl && isCarouselSlideEl(el));
+    const inCollapsedSlide = !!(carouselCtx && carouselCtx.collapsedSlide);
+
+    if (s.display === 'none') {
+      return !isSlideWrapper;
+    }
+    if (!allowVisibilityOverride && (s.visibility === 'hidden' || s.visibility === 'collapse')) {
+      const inheritedFromSlide = !!(carouselCtx && carouselCtx.slideVisHidden && (!el.style || el.style.visibility !== 'hidden'));
+      if (!(isSlideWrapper || inheritedFromSlide)) return true;
+    }
+    if (parseFloat(s.opacity || '1') <= 0.01) {
+      if (!isSlideWrapper) return true;
+    }
     if (s.clip === 'rect(0px, 0px, 0px, 0px)' || (s.clipPath && s.clipPath.includes('inset(50%)'))) return true;
     const ox = s.overflowX || s.overflow;
     const oy = s.overflowY || s.overflow;
     const clipsSelf = ['hidden', 'clip'].includes(ox) || ['hidden', 'clip'].includes(oy);
+    if (inCollapsedSlide) {
+      const pxW = (s.width && s.width.endsWith('px')) ? parseFloat(s.width) : NaN;
+      const pxH = (s.height && s.height.endsWith('px')) ? parseFloat(s.height) : NaN;
+      if (clipsSelf && ((!Number.isNaN(pxW) && pxW <= 1.5) || (!Number.isNaN(pxH) && pxH <= 1.5))) return true;
+      return false;
+    }
+    if (isSlideWrapper) return false;
     const r = rectInViewport(el);
     if (clipsSelf && (r.width <= 1.5 || r.height <= 1.5)) return true;
-    if (r.right <= -50 || r.bottom <= -50) return true;
+    const inHorizTrack = !!(carouselCtx && carouselCtx.horizTrack);
+    if (inHorizTrack ? (r.bottom <= -50) : (r.right <= -50 || r.bottom <= -50)) return true;
     return false;
+  }
+
+  function advanceClipAndCarousel(scene, node, s, clipBox, carouselCtx, activeOverlayRoot) {
+    const tag = node.tagName;
+    let nextClip = clipBox;
+    let nextCtx = carouselCtx;
+    const ox = s.overflowX || s.overflow;
+    const oy = s.overflowY || s.overflow;
+    const nr = rectInViewport(node);
+    const isHorizTrackNode = tag !== 'BODY' && tag !== 'HTML' && tag !== 'IFRAME'
+      && !(carouselCtx && carouselCtx.collapsedSlide)
+      && nr.width >= 80 && nr.height >= 24
+      && (
+        isCarouselContainer(node)
+        || (['auto', 'scroll', 'hidden', 'clip'].includes(ox) && (node.scrollWidth || 0) > (node.clientWidth || 0) + 4 && node.childElementCount >= 2)
+      );
+
+    if (isHorizTrackNode) {
+      const top = nextClip ? Math.max(nextClip.top, nr.top) : nr.top;
+      const bottom = nextClip ? Math.min(nextClip.bottom, nr.bottom) : nr.bottom;
+      const height = Math.max(0, bottom - top);
+      if (height <= 1) return null;
+      nextClip = { left: -1e9, right: 1e9, top, bottom, width: 2e9, height };
+      let permBlocked = !!(carouselCtx && carouselCtx.permBlocked);
+      let overlayBlocked = !!(carouselCtx && carouselCtx.overlayBlocked);
+      if (!permBlocked && !overlayBlocked) {
+        const cx = nr.left + nr.width * 0.5;
+        const cy = nr.top + nr.height * 0.5;
+        const occ = testPointOcclusion(scene, node, cx, cy, activeOverlayRoot);
+        permBlocked = occ.permBlocked;
+        overlayBlocked = occ.overlayBlocked;
+      }
+      const prevCarouselEl = carouselCtx && carouselCtx.carouselEl;
+      nextCtx = {
+        carouselEl: prevCarouselEl || (isCarouselContainer(node) ? node : null),
+        horizTrack: true,
+        trackRect: nr,
+        collapsedSlide: !!(carouselCtx && carouselCtx.collapsedSlide),
+        inactiveSlide: !!(carouselCtx && carouselCtx.inactiveSlide),
+        slideVisHidden: !!(carouselCtx && carouselCtx.slideVisHidden),
+        permBlocked,
+        overlayBlocked
+      };
+      return { nextClip, nextCtx };
+    }
+
+    if (carouselCtx && carouselCtx.carouselEl && isCarouselSlideEl(node)) {
+      const slideCollapsed = s.display === 'none' || nr.width <= 0.5 || nr.height <= 0.5;
+      const slideVisHidden = s.visibility === 'hidden' || s.visibility === 'collapse';
+      const slideInactive = slideCollapsed || slideVisHidden || parseFloat(s.opacity || '1') <= 0.01;
+      nextCtx = {
+        ...carouselCtx,
+        collapsedSlide: carouselCtx.collapsedSlide || slideCollapsed,
+        inactiveSlide: carouselCtx.inactiveSlide || slideInactive,
+        slideVisHidden: carouselCtx.slideVisHidden || slideVisHidden
+      };
+      if (nextCtx.collapsedSlide) {
+        return { nextClip, nextCtx };
+      }
+    }
+
+    if (nextCtx && nextCtx.collapsedSlide) {
+      return { nextClip, nextCtx };
+    }
+
+    if (tag !== 'BODY' && (tag === 'IFRAME' || ['hidden', 'clip', 'scroll', 'auto'].includes(ox) || ['hidden', 'clip', 'scroll', 'auto'].includes(oy))) {
+      if (nextCtx && nextCtx.horizTrack && nextClip && nextClip.left <= -1e8) {
+        const top = Math.max(nextClip.top, nr.top);
+        const bottom = Math.min(nextClip.bottom, nr.bottom);
+        const height = Math.max(0, bottom - top);
+        if (height <= 1) return null;
+        nextClip = { left: -1e9, right: 1e9, top, bottom, width: 2e9, height };
+      } else {
+        nextClip = nextClip ? intersectRect(nextClip, nr) : nr;
+        if (nextClip.width <= 1 || nextClip.height <= 1) return null;
+      }
+    }
+    return { nextClip, nextCtx };
+  }
+
+  function checkElementOrTextVisibility(scene, targetEl, rawRect, clipBox, activeOverlayRoot, carouselCtx) {
+    const inCollapsed = !!(carouselCtx && carouselCtx.collapsedSlide);
+    const inInactiveSlide = !!(carouselCtx && carouselCtx.inactiveSlide);
+    const inHoriz = !!(carouselCtx && carouselCtx.horizTrack);
+
+    if (inCollapsed) {
+      if (carouselCtx.permBlocked) return { visible: false, overlayBlocked: false, reason: 'occluded' };
+      return { visible: true, overlayBlocked: !activeOverlayRoot && !!carouselCtx.overlayBlocked, reason: null };
+    }
+
+    if (rawRect.width <= 0.5 || rawRect.height <= 0.5 || rawRect.bottom <= 0) {
+      return { visible: false, overlayBlocked: false, reason: 'hidden' };
+    }
+    if (!inHoriz && rawRect.right <= 0) {
+      return { visible: false, overlayBlocked: false, reason: 'hidden' };
+    }
+
+    const clipped = clipBox ? intersectRect(rawRect, clipBox) : rawRect;
+    if (clipped.width <= 1 || clipped.height <= 1) {
+      return { visible: false, overlayBlocked: false, reason: 'hidden' };
+    }
+
+    const cx = clipped.left + clipped.width * 0.5;
+    const cy = clipped.top + clipped.height * 0.5;
+    const trk = carouselCtx && carouselCtx.trackRect;
+    const offHorizTrack = inHoriz && trk && (cx < Math.max(0, trk.left) || cx > Math.min(vw, trk.right));
+    if (inInactiveSlide || offHorizTrack) {
+      if (carouselCtx.permBlocked) return { visible: false, overlayBlocked: false, reason: 'occluded' };
+      return { visible: true, overlayBlocked: !activeOverlayRoot && !!carouselCtx.overlayBlocked, reason: null };
+    }
+
+    const occ = testPointOcclusion(scene, targetEl, cx, cy, activeOverlayRoot);
+    if (occ.permBlocked) {
+      return { visible: false, overlayBlocked: false, reason: 'occluded' };
+    }
+    return { visible: true, overlayBlocked: occ.overlayBlocked, reason: null };
   }
 "#;
 
@@ -689,53 +852,49 @@ pub fn build_visible_extract_js(opts: &VisibleExtractOptions) -> String {
     return null;
   }}
 
-  function walk(node, clipBox, activeOverlayRoot) {{
+  function walk(node, clipBox, activeOverlayRoot, carouselCtx) {{
     if (!node) return;
     if (node.nodeType === 1) {{
       if (SKIP_TAGS.has(node.tagName)) return;
       const s = getStyle(node);
-      if (isElementSelfHidden(node, s, false)) {{
+      if (isElementSelfHidden(node, s, false, carouselCtx)) {{
         hiddenSkipped++;
         return;
       }}
-      let nextClip = clipBox;
-      const ox = s.overflowX || s.overflow;
-      const oy = s.overflowY || s.overflow;
-      if (node.tagName !== 'BODY' && (node.tagName === 'IFRAME' || ['hidden', 'clip', 'scroll', 'auto'].includes(ox) || ['hidden', 'clip', 'scroll', 'auto'].includes(oy))) {{
-        const nr = rectInViewport(node);
-        nextClip = nextClip ? intersectRect(nextClip, nr) : nr;
-        if (nextClip.width <= 1 || nextClip.height <= 1) {{
-          hiddenSkipped++;
-          return;
-        }}
+      const adv = advanceClipAndCarousel(scene, node, s, clipBox, carouselCtx, activeOverlayRoot);
+      if (!adv) {{
+        hiddenSkipped++;
+        return;
       }}
+      const nextClip = adv.nextClip;
+      const nextCarouselCtx = adv.nextCtx;
       const nextOverlay = activeOverlayRoot || (overlayMap.has(node) ? node : null);
 
       if (node.tagName === 'SLOT' && typeof node.assignedNodes === 'function') {{
         const assigned = node.assignedNodes({{ flatten: true }});
         if (assigned.length > 0) {{
-          for (const an of assigned) walk(an, nextClip, nextOverlay);
+          for (const an of assigned) walk(an, nextClip, nextOverlay, nextCarouselCtx);
           return;
         }}
       }}
 
       if (node.shadowRoot) {{
         for (let sc = node.shadowRoot.firstChild; sc; sc = sc.nextSibling) {{
-          walk(sc, nextClip, nextOverlay);
+          walk(sc, nextClip, nextOverlay, nextCarouselCtx);
         }}
       }}
 
       if (node.tagName === 'IFRAME') {{
         try {{
           if (node.contentDocument && node.contentDocument.body) {{
-            walk(node.contentDocument.body, nextClip, nextOverlay);
+            walk(node.contentDocument.body, nextClip, nextOverlay, nextCarouselCtx);
           }}
         }} catch (_) {{}}
       }}
 
       for (let child = node.firstChild; child; child = child.nextSibling) {{
         if (node.shadowRoot && child.assignedSlot) continue;
-        walk(child, nextClip, nextOverlay);
+        walk(child, nextClip, nextOverlay, nextCarouselCtx);
       }}
       return;
     }}
@@ -765,25 +924,13 @@ pub fn build_visible_extract_js(opts: &VisibleExtractOptions) -> String {
       width: rawRangeRect.width,
       height: rawRangeRect.height
     }};
-    if (tr.width <= 0.5 || tr.height <= 0.5 || tr.right <= 0 || tr.bottom <= 0) {{
-      hiddenSkipped++;
+    const vis = checkElementOrTextVisibility(scene, parent, tr, clipBox, activeOverlayRoot, carouselCtx);
+    if (!vis.visible) {{
+      if (vis.reason === 'occluded') occludedSkipped++;
+      else hiddenSkipped++;
       return;
     }}
-
-    const clipped = clipBox ? intersectRect(tr, clipBox) : tr;
-    if (clipped.width <= 1 || clipped.height <= 1) {{
-      hiddenSkipped++;
-      return;
-    }}
-
-    const cx = clipped.left + clipped.width * 0.5;
-    const cy = clipped.top + clipped.height * 0.5;
-    const occ = testPointOcclusion(scene, parent, cx, cy, activeOverlayRoot);
-
-    if (occ.permBlocked) {{
-      occludedSkipped++;
-      return;
-    }}
+    const occ = {{ permBlocked: false, overlayBlocked: vis.overlayBlocked }};
 
     if (activeOverlayRoot) {{
       const ovEntry = overlayMap.get(activeOverlayRoot);
@@ -822,7 +969,7 @@ pub fn build_visible_extract_js(opts: &VisibleExtractOptions) -> String {
   }}
 
   if (document.body) {{
-    walk(document.body, null, null);
+    walk(document.body, null, null, null);
   }}
 
   const mainBlocks = [];
@@ -963,18 +1110,15 @@ pub fn build_html_extract_js(opts: &HtmlExtractOptions) -> String {
     const LEAF_KEEP_TAGS = new Set(['IMG', 'BR', 'HR', 'INPUT', 'SELECT', 'TEXTAREA', 'VIDEO', 'AUDIO']);
     const scene = buildScene(VIS_SKIP_TAGS);
 
-    function isNodePointVisible(el, clipBox, activeOverlayRoot) {{
+    function isNodePointVisible(el, clipBox, activeOverlayRoot, carouselCtx) {{
       const r = rectInViewport(el);
-      if (r.width <= 0.5 || r.height <= 0.5 || r.right <= 0 || r.bottom <= 0) return false;
-      const clipped = clipBox ? intersectRect(r, clipBox) : r;
-      if (clipped.width <= 1 || clipped.height <= 1) return false;
-      const occ = testPointOcclusion(scene, el, clipped.left + clipped.width * 0.5, clipped.top + clipped.height * 0.5, activeOverlayRoot);
-      if (occ.permBlocked) return false;
-      if (occ.overlayBlocked && !INCLUDE_UNDER_OVERLAY) return false;
+      const vis = checkElementOrTextVisibility(scene, el, r, clipBox, activeOverlayRoot, carouselCtx);
+      if (!vis.visible) return false;
+      if (vis.overlayBlocked && !INCLUDE_UNDER_OVERLAY) return false;
       return true;
     }}
 
-    function serializeVisibleNode(node, clipBox, activeOverlayRoot) {{
+    function serializeVisibleNode(node, clipBox, activeOverlayRoot, carouselCtx) {{
       if (!node) return '';
       if (node.nodeType === 3) {{
         const rawText = (node.nodeValue || '').replace(/\s+/g, ' ');
@@ -982,7 +1126,10 @@ pub fn build_html_extract_js(opts: &HtmlExtractOptions) -> String {
         const parent = node.parentElement;
         if (!parent) return '';
         const ps = getStyle(parent);
-        if (ps.visibility === 'hidden' || ps.visibility === 'collapse') return '';
+        if (ps.visibility === 'hidden' || ps.visibility === 'collapse') {{
+          const inheritedFromSlide = !!(carouselCtx && carouselCtx.slideVisHidden && (!parent.style || parent.style.visibility !== 'hidden'));
+          if (!inheritedFromSlide) return '';
+        }}
         if (parseFloat(ps.fontSize || '14') <= 0.5) return '';
         const doc = node.ownerDocument || document;
         const range = doc.createRange();
@@ -990,12 +1137,9 @@ pub fn build_html_extract_js(opts: &HtmlExtractOptions) -> String {
         const rr = range.getBoundingClientRect();
         const {{ ox, oy }} = getDocOffset(doc);
         const tr = {{ left: rr.left + ox, top: rr.top + oy, right: rr.right + ox, bottom: rr.bottom + oy, width: rr.width, height: rr.height }};
-        if (tr.width <= 0.5 || tr.height <= 0.5 || tr.right <= 0 || tr.bottom <= 0) return '';
-        const clipped = clipBox ? intersectRect(tr, clipBox) : tr;
-        if (clipped.width <= 1 || clipped.height <= 1) return '';
-        const occ = testPointOcclusion(scene, parent, clipped.left + clipped.width * 0.5, clipped.top + clipped.height * 0.5, activeOverlayRoot);
-        if (occ.permBlocked) return '';
-        if (occ.overlayBlocked && !INCLUDE_UNDER_OVERLAY) return '';
+        const vis = checkElementOrTextVisibility(scene, parent, tr, clipBox, activeOverlayRoot, carouselCtx);
+        if (!vis.visible) return '';
+        if (vis.overlayBlocked && !INCLUDE_UNDER_OVERLAY) return '';
         return escText(rawText);
       }}
       if (node.nodeType !== 1) return '';
@@ -1003,37 +1147,33 @@ pub fn build_html_extract_js(opts: &HtmlExtractOptions) -> String {
       if (VIS_SKIP_TAGS.has(tag)) return '';
       if (tag === 'INPUT' && (node.type || '').toLowerCase() === 'hidden') return '';
       const s = getStyle(node);
-      if (isElementSelfHidden(node, s, true)) return '';
+      if (isElementSelfHidden(node, s, true, carouselCtx)) return '';
       if (STRIP_OVERLAYS && scene.overlayMap.has(node)) return '';
 
-      let nextClip = clipBox;
-      const ox = s.overflowX || s.overflow;
-      const oy = s.overflowY || s.overflow;
-      if (tag !== 'BODY' && (tag === 'IFRAME' || ['hidden', 'clip', 'scroll', 'auto'].includes(ox) || ['hidden', 'clip', 'scroll', 'auto'].includes(oy))) {{
-        const nr = rectInViewport(node);
-        nextClip = nextClip ? intersectRect(nextClip, nr) : nr;
-        if (nextClip.width <= 1 || nextClip.height <= 1) return '';
-      }}
+      const adv = advanceClipAndCarousel(scene, node, s, clipBox, carouselCtx, activeOverlayRoot);
+      if (!adv) return '';
+      const nextClip = adv.nextClip;
+      const nextCarouselCtx = adv.nextCtx;
       const nextOverlay = activeOverlayRoot || (scene.overlayMap.has(node) ? node : null);
 
       const tagLower = tag.toLowerCase();
       const open = '<' + tagLower + serializeAttrs(node, COMPACT_ATTRS) + '>';
       if (VOID_TAGS.has(tag)) {{
-        return (tag === 'BR' || tag === 'HR' || isNodePointVisible(node, nextClip, nextOverlay)) ? open : '';
+        return (tag === 'BR' || tag === 'HR' || isNodePointVisible(node, nextClip, nextOverlay, nextCarouselCtx)) ? open : '';
       }}
 
       let inner = '';
       if (tag === 'SLOT' && typeof node.assignedNodes === 'function') {{
         const assigned = node.assignedNodes({{ flatten: true }});
         if (assigned.length > 0) {{
-          for (const an of assigned) inner += serializeVisibleNode(an, nextClip, nextOverlay);
+          for (const an of assigned) inner += serializeVisibleNode(an, nextClip, nextOverlay, nextCarouselCtx);
           return inner ? (open + inner + '</' + tagLower + '>') : '';
         }}
       }}
       if (INCLUDE_SHADOW && node.shadowRoot) {{
         let shadowInner = '';
         for (let sc = node.shadowRoot.firstChild; sc; sc = sc.nextSibling) {{
-          shadowInner += serializeVisibleNode(sc, nextClip, nextOverlay);
+          shadowInner += serializeVisibleNode(sc, nextClip, nextOverlay, nextCarouselCtx);
         }}
         if (shadowInner) inner += '<template shadowrootmode="open">' + shadowInner + '</template>';
       }}
@@ -1041,18 +1181,18 @@ pub fn build_html_extract_js(opts: &HtmlExtractOptions) -> String {
         try {{
           const idoc = node.contentDocument;
           if (idoc && idoc.body) {{
-            const fBody = serializeVisibleNode(idoc.body, nextClip, nextOverlay);
+            const fBody = serializeVisibleNode(idoc.body, nextClip, nextOverlay, nextCarouselCtx);
             if (fBody) inner += '<template data-anthobrowse-frame="same-origin">' + fBody + '</template>';
           }}
         }} catch (_) {{}}
       }}
       for (let ch = node.firstChild; ch; ch = ch.nextSibling) {{
         if (node.shadowRoot && ch.assignedSlot) continue;
-        inner += serializeVisibleNode(ch, nextClip, nextOverlay);
+        inner += serializeVisibleNode(ch, nextClip, nextOverlay, nextCarouselCtx);
       }}
 
       if (!inner) {{
-        if (LEAF_KEEP_TAGS.has(tag) && isNodePointVisible(node, nextClip, nextOverlay)) {{
+        if (LEAF_KEEP_TAGS.has(tag) && isNodePointVisible(node, nextClip, nextOverlay, nextCarouselCtx)) {{
           return open + '</' + tagLower + '>';
         }}
         return '';
@@ -1060,7 +1200,7 @@ pub fn build_html_extract_js(opts: &HtmlExtractOptions) -> String {
       return open + inner + '</' + tagLower + '>';
     }}
 
-    const visBody = serializeVisibleNode(document.body, null, null) || '<body></body>';
+    const visBody = serializeVisibleNode(document.body, null, null, null) || '<body></body>';
     const titleHtml = document.title ? ('<title>' + escText(document.title) + '</title>') : '';
     visibleHtml = '<!DOCTYPE html><html><head><meta charset="utf-8">' + titleHtml + '</head>' + visBody + '</html>';
   }}

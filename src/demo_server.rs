@@ -477,6 +477,16 @@ fetch('/api/slow-hydrate')
             )
             .await?;
         }
+        "/carousel" => {
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                None,
+                CAROUSEL_HTML.as_bytes(),
+            )
+            .await?;
+        }
         _ => {
             write_resp(
                 &mut stream,
@@ -862,6 +872,48 @@ const SLOW_HYDRATE_HTML: &str = r#"<!DOCTYPE html>
         document.body.appendChild(s);
       }, 60);
     });
+  </script>
+</body>
+</html>"#;
+
+const CAROUSEL_HTML: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Carousel Visibility Fixture</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    .hero-carousel { width: 1000px; height: 320px; overflow: hidden; }
+    .i-amphtml-slides-container { display: flex; width: 1000px; height: 320px; overflow-x: auto; overflow-y: hidden; }
+    .i-amphtml-slide-item { flex: 0 0 1000px; width: 1000px; height: 320px; padding: 24px; }
+  </style>
+</head>
+<body>
+  <amp-carousel id="hero-banner" class="hero-carousel">
+    <div id="slides-track" class="i-amphtml-slides-container">
+      <div class="i-amphtml-slide-item">
+        <h2>Military Concession $1000 Off</h2>
+      </div>
+      <div class="i-amphtml-slide-item">
+        <h2>Welcome Home Tour</h2>
+      </div>
+      <div class="i-amphtml-slide-item">
+        <h2>1 Month Free Lease Special</h2>
+        <img src="/logo.png" alt="Special Banner" style="width:200px;height:80px" />
+      </div>
+      <div class="i-amphtml-slide-item" style="display:none">
+        <div style="overflow:hidden"><h2>Nurse Appreciation Bonus $500</h2></div>
+        <span style="display:none">SLIDE_INNER_TRAP</span>
+      </div>
+    </div>
+  </amp-carousel>
+  <div class="carousel" style="display:none">
+    <div class="carousel-item"><h2>HIDDEN_MOBILE_CAROUSEL</h2></div>
+  </div>
+  <div style="position:absolute;left:-2000px;top:40px">OUTSIDE_OFFSCREEN_TRAP</div>
+  <script>
+    const track = document.getElementById('slides-track');
+    if (track) track.scrollLeft = 1000;
   </script>
 </body>
 </html>"#;
