@@ -977,8 +977,34 @@ const DISCLOSURES_HTML: &str = r##"<!DOCTYPE html>
       <p style="display:none">Full amenity list includes rooftop pool and co-working lounge.</p>
     </section>
 
+    <section class="scroll-reveals">
+      <div class="wow fadeIn" style="visibility:hidden;animation-name:none">
+        <p>Rooftop Pool &amp; Sky Lounge</p>
+      </div>
+      <div class="aos-init" data-aos="fade-up" style="opacity:0">
+        <p>24-Hour Fitness Center</p>
+      </div>
+      <div class="jch-amenities__amenity">
+        <div>Yoga Studio</div>
+        <button type="button" class="jch-amenities__more-icon" onclick="this.parentElement.classList.toggle('active')">+</button>
+        <div class="jch-amenities__description" style="opacity:0">Infrared sauna &amp; meditation deck</div>
+      </div>
+      <ul>
+        <li>Resort Pool</li>
+        <li style="display:none">EV Charging Stations</li>
+      </ul>
+      <button type="button">Show more</button>
+    </section>
+
+    <a href="#amenitiesModal" data-toggle="modal">+ More Amenities</a>
+    <div id="amenitiesModal" class="modal fade" role="dialog" style="display:none">
+      <p>Stainless Steel Appliances &amp; Quartz Counters</p>
+    </div>
+
     <a href="#inquiryModal" class="open-modal" data-toggle="modal">Inquire</a>
-    <div id="inquiryModal" class="modal" role="dialog" style="display:none">MODAL_FORM_TRAP</div>
+    <div id="inquiryModal" class="modal" role="dialog" style="display:none">
+      <form><input type="email" placeholder="Email" /><span>MODAL_FORM_TRAP</span></form>
+    </div>
 
     <div style="display:none">
       <button aria-expanded="false" aria-controls="hidden-mob">Mob</button>

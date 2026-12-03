@@ -1442,6 +1442,17 @@ async fn verify_block_fast_fail_and_adaptive_settle(base_url: &str) -> Result<()
             "Full amenity list includes rooftop pool and co-working lounge.",
             "Full amenity list includes rooftop pool and co-working lounge.",
         ),
+        ("Rooftop Pool & Sky Lounge", "Rooftop Pool &amp; Sky Lounge"),
+        ("24-Hour Fitness Center", "24-Hour Fitness Center"),
+        (
+            "Infrared sauna & meditation deck",
+            "Infrared sauna &amp; meditation deck",
+        ),
+        (
+            "Stainless Steel Appliances & Quartz Counters",
+            "Stainless Steel Appliances &amp; Quartz Counters",
+        ),
+        ("EV Charging Stations", "EV Charging Stations"),
     ] {
         if !disc_vis_text.contains(expected_text) {
             bail!("Disclosures visible_page missed `{expected_text}`:\n{disc_vis_text}");
