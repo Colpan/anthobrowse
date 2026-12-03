@@ -1337,8 +1337,65 @@ async fn verify_block_fast_fail_and_adaptive_settle(base_url: &str) -> Result<()
         bail!("Adaptive DOM settle returned incomplete HTML: {slow_html}");
     }
 
+    // e) Horizontal carousel slides (left-scrolled, right-queued, and display:none cycled slides) remain visible without leaking traps
+    let car = client
+        .crawl(&DaemonCrawlRequest {
+            url: format!("{base_url}/carousel"),
+            extract_visible: Some(VisibleExtractOptions::default()),
+            extract_html: Some(HtmlExtractOptions {
+                include_html: false,
+                include_visible_html: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await?;
+    if !car.meta.ok {
+        bail!("Carousel crawl failed: {:?}", car.meta.error);
+    }
+    let car_vis_text: String = car
+        .meta
+        .visible_page
+        .as_ref()
+        .context("Missing visible_page on /carousel")?
+        .main_blocks
+        .iter()
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let car_vis_html = car
+        .meta
+        .visible_html
+        .as_deref()
+        .context("Missing visible_html on /carousel")?;
+    for expected in [
+        "Military Concession $1000 Off",
+        "Welcome Home Tour",
+        "1 Month Free Lease Special",
+        "Nurse Appreciation Bonus $500",
+    ] {
+        if !car_vis_text.contains(expected) {
+            bail!("Carousel visible_page missed slide text `{expected}`:\n{car_vis_text}");
+        }
+        if !car_vis_html.contains(expected) {
+            bail!("Carousel visible_html missed slide text `{expected}`:\n{car_vis_html}");
+        }
+    }
+    if !car_vis_html.contains("Special Banner") {
+        bail!("Carousel visible_html dropped image inside offscreen slide:\n{car_vis_html}");
+    }
+    for forbidden in [
+        "SLIDE_INNER_TRAP",
+        "HIDDEN_MOBILE_CAROUSEL",
+        "OUTSIDE_OFFSCREEN_TRAP",
+    ] {
+        if car_vis_text.contains(forbidden) || car_vis_html.contains(forbidden) {
+            bail!("Carousel extractor leaked hidden trap `{forbidden}`");
+        }
+    }
+
     println!(
-        "      Fast-fail ok (cf={cf_ms}ms/evicted, akamai={ak_ms}ms, 404 opt-in ok) | slow-hydrate HTML settled ({} chars)",
+        "      Fast-fail ok (cf={cf_ms}ms/evicted, akamai={ak_ms}ms, 404 opt-in ok) | slow-hydrate ({} chars) | carousel slides ok",
         slow_html.len()
     );
     Ok(())
