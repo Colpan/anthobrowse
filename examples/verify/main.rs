@@ -159,6 +159,51 @@ async fn verify_visible_extract_and_spot_shot(
     if fjw != fw || fjh != fh {
         bail!("Expected full_page JPEG ({fjw}x{fjh}) to match PNG ({fw}x{fh})");
     }
+
+    let reflow_shot = sess
+        .capture_screenshot(ScreenshotOptions {
+            strip_overlays: true,
+            hydrate_blocked_images: false,
+            viewport_width: Some(1280),
+            ..Default::default()
+        })
+        .await?;
+    let (rw, rh) = verify_jpeg_signature(&reflow_shot)?;
+    if rw != 1280 || rh != 1080 {
+        bail!("Expected viewport_width=1280 screenshot to be 1280x1080, got {rw}x{rh}");
+    }
+    if sess.evaluate("window.innerWidth").await? != 1920 {
+        bail!("Expected capture_screenshot to restore viewport width back to 1920");
+    }
+
+    let downscaled_vp = sess
+        .capture_screenshot(ScreenshotOptions {
+            strip_overlays: true,
+            hydrate_blocked_images: false,
+            viewport_width: Some(1280),
+            output_width: Some(640),
+            ..Default::default()
+        })
+        .await?;
+    let (dvw, dvh) = verify_jpeg_signature(&downscaled_vp)?;
+    if dvw != 640 || dvh != 540 {
+        bail!("Expected viewport_width=1280 + output_width=640 to be 640x540, got {dvw}x{dvh}");
+    }
+
+    let downscaled_full = sess
+        .capture_screenshot(ScreenshotOptions {
+            strip_overlays: true,
+            hydrate_blocked_images: false,
+            full_page: true,
+            output_width: Some(960),
+            ..Default::default()
+        })
+        .await?;
+    let (dfw, dfh) = verify_jpeg_signature(&downscaled_full)?;
+    let expected_dfh = (fh as u64 * 960 + fw as u64 / 2) / fw as u64;
+    if dfw != 960 || dfh as u64 != expected_dfh {
+        bail!("Expected full_page + output_width=960 to be 960x{expected_dfh}, got {dfw}x{dfh}");
+    }
     let deep_after = sess.evaluate("!!window.__DEEP_INTERSECTED__").await?;
     let top_imgs = server.top_image_hits.load(Ordering::Relaxed);
     let deep_imgs = server.deep_image_hits.load(Ordering::Relaxed);
@@ -434,6 +479,8 @@ async fn verify_shadow_iframe_capture_and_steps(
                 full_page: true,
                 scroll_to: None,
                 selector_clip: None,
+                viewport_width: None,
+                output_width: None,
             },
             CrawlStep::CaptureScreenshot {
                 format: "jpeg".to_string(),
@@ -444,6 +491,8 @@ async fn verify_shadow_iframe_capture_and_steps(
                 full_page: true,
                 scroll_to: None,
                 selector_clip: None,
+                viewport_width: None,
+                output_width: None,
             },
             CrawlStep::CaptureScreenshot {
                 format: "jpeg".to_string(),
@@ -454,6 +503,8 @@ async fn verify_shadow_iframe_capture_and_steps(
                 full_page: true,
                 scroll_to: None,
                 selector_clip: None,
+                viewport_width: None,
+                output_width: None,
             },
             CrawlStep::Evaluate {
                 expression: "({ dialog: document.getElementById('concession-dialog')?.hasAttribute('data-anthobrowse-stripped'), cookie: document.getElementById('floating-cookie-box')?.hasAttribute('data-anthobrowse-stripped'), nav: document.getElementById('sticky-site-nav')?.hasAttribute('data-anthobrowse-stripped'), empty: document.getElementById('empty-tracker-anchor')?.hasAttribute('data-anthobrowse-stripped'), offscreen: document.getElementById('offscreen-drawer')?.hasAttribute('data-anthobrowse-stripped') })".to_string(),

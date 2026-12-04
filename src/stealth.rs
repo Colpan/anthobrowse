@@ -85,6 +85,31 @@ impl StealthProfile {
     }
 }
 
+/// Aligns viewport and screen dimensions via `Emulation.setDeviceMetricsOverride` (`width x height`).
+pub async fn set_device_viewport(
+    cdp: &CdpConnection,
+    session_id: &str,
+    width: u32,
+    height: u32,
+) -> Result<()> {
+    cdp.call(
+        "Emulation.setDeviceMetricsOverride",
+        json!({
+            "width": width,
+            "height": height,
+            "deviceScaleFactor": 1,
+            "mobile": false,
+            "screenWidth": width,
+            "screenHeight": height,
+            "positionX": 0,
+            "positionY": 0
+        }),
+        Some(session_id),
+    )
+    .await?;
+    Ok(())
+}
+
 pub async fn apply_stealth_to_session(
     cdp: &CdpConnection,
     session_id: &str,
@@ -131,19 +156,11 @@ pub async fn apply_stealth_to_session(
     .await?;
 
     // 2. Align viewport AND screen dimensions (fixes headless 800x600 screen leak)
-    cdp.call(
-        "Emulation.setDeviceMetricsOverride",
-        json!({
-            "width": profile.viewport_width,
-            "height": profile.viewport_height,
-            "deviceScaleFactor": 1,
-            "mobile": false,
-            "screenWidth": profile.viewport_width,
-            "screenHeight": profile.viewport_height,
-            "positionX": 0,
-            "positionY": 0
-        }),
-        Some(session_id),
+    set_device_viewport(
+        cdp,
+        session_id,
+        profile.viewport_width,
+        profile.viewport_height,
     )
     .await?;
 

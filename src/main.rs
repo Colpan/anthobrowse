@@ -25,7 +25,7 @@ async fn main() -> Result<()> {
         _ => {
             println!("Usage:");
             println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--workers 2] [--recycle-every 500] [--max-contexts-per-worker 4] [--js-max-heap-mb 256] [--headed] [--display :99] [--chrome-bin <path>]");
-            println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--force-dynamic] [--accelerate-timers] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--force-dynamic] [--accelerate-timers] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--viewport-width <px>] [--output-width <px>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
             println!("  anthobrowse batch [urls.txt] [--workers 2] [--concurrency 16] [--recycle-every 40] [--screenshots 4]");
             println!("  cargo run --release --example verify");
             Ok(())
@@ -177,6 +177,8 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     let mut strip_overlays = false;
     let mut full_page = false;
     let mut clip_selector: Option<String> = None;
+    let mut viewport_width: Option<u32> = None;
+    let mut output_width: Option<u32> = None;
     let mut proxy_raw: Option<String> = None;
     let mut visible_only = false;
     let mut include_html = false;
@@ -245,6 +247,14 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
                 clip_selector = Some(args[i + 1].clone());
                 i += 1;
             }
+            "--viewport-width" if i + 1 < args.len() => {
+                viewport_width = args[i + 1].parse().ok();
+                i += 1;
+            }
+            "--output-width" if i + 1 < args.len() => {
+                output_width = args[i + 1].parse().ok();
+                i += 1;
+            }
             "--proxy" if i + 1 < args.len() => {
                 proxy_raw = Some(args[i + 1].clone());
                 i += 1;
@@ -291,6 +301,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
             ready_timeout_ms: ready_timeout_ms.unwrap_or(defaults.ready_timeout_ms),
             extra_blocked_urls,
             capture_url_patterns,
+            viewport_width,
             ..defaults
         })
         .await?;
@@ -356,6 +367,8 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
                     full_page,
                     scroll_to: scroll_selector.map(ScrollTarget::Selector),
                     selector_clip: clip_selector,
+                    viewport_width,
+                    output_width,
                     ..Default::default()
                 })
                 .await?;
