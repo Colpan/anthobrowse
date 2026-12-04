@@ -91,6 +91,7 @@ class AnthobrowseClient:
         steps: Optional[List[Dict[str, Any]]] = None,
         strict_steps: bool = False,
         screenshot: Optional[Dict[str, Any]] = None,
+        viewport_width: Optional[int] = None,
     ) -> CrawlResponse:
         self._next_id = (self._next_id + 1) & 0xFFFFFFFF
         req_id = self._next_id
@@ -125,6 +126,7 @@ class AnthobrowseClient:
                 "capture_url_patterns": capture_url_patterns or [],
                 "steps": steps or [],
                 "strict_steps": strict_steps,
+                "viewport_width": viewport_width,
                 "screenshot": screenshot,
             }
         ).encode("utf-8")

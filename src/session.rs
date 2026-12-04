@@ -1,7 +1,9 @@
 use crate::cdp::SessionNetworkTracker;
 use crate::engine::{CachedContextGuard, ShellWorker};
 use crate::proxy::{LocalProxyBridge, ProxyStatsSnapshot, UpstreamProxy};
-use crate::stealth::{apply_stealth_to_session, install_runtime_observers, StealthProfile};
+use crate::stealth::{
+    apply_stealth_to_session, install_runtime_observers, set_device_viewport, StealthProfile,
+};
 use crate::visibility::{
     build_html_extract_js, build_visibility_query_js, build_visible_extract_js, ElementVisibility,
     HtmlExtractOptions, HtmlExtractionResult, VisibleExtractOptions, VisiblePageExtraction,
@@ -106,6 +108,8 @@ pub struct SessionOptions {
     pub fail_fast_on_block: bool,
     /// Fail immediately in `goto_ready` on HTTP `404`/`410` responses instead of running extraction/screenshots (default `false`).
     pub fail_fast_on_not_found: bool,
+    /// Optional initial viewport width in CSS pixels (`None` uses `StealthProfile::viewport_width`, default `1920`).
+    pub viewport_width: Option<u32>,
 }
 
 impl Default for SessionOptions {
@@ -131,6 +135,7 @@ impl Default for SessionOptions {
             dom_settle_ms: 0,
             fail_fast_on_block: true,
             fail_fast_on_not_found: false,
+            viewport_width: None,
         }
     }
 }
@@ -215,6 +220,10 @@ pub enum CrawlStep {
         scroll_to: Option<ScrollTarget>,
         #[serde(default)]
         selector_clip: Option<String>,
+        #[serde(default)]
+        viewport_width: Option<u32>,
+        #[serde(default)]
+        output_width: Option<u32>,
     },
 }
 
@@ -347,6 +356,10 @@ pub struct ScreenshotOptions {
     pub scroll_to: Option<ScrollTarget>,
     /// Optional CSS selector to crop the screenshot around a specific element on the page.
     pub selector_clip: Option<String>,
+    /// Optional viewport width in CSS pixels for layout reflow during capture (`None` keeps the session viewport, default `1920`).
+    pub viewport_width: Option<u32>,
+    /// Optional output image width in pixels (`None` uses the captured viewport/crop width; when smaller than captured width, downscales proportionally).
+    pub output_width: Option<u32>,
 }
 
 impl Default for ScreenshotOptions {
@@ -359,6 +372,8 @@ impl Default for ScreenshotOptions {
             full_page: false,
             scroll_to: None,
             selector_clip: None,
+            viewport_width: None,
+            output_width: None,
         }
     }
 }
@@ -409,6 +424,8 @@ pub struct CrawlSession {
     dom_settle_ms: u64,
     fail_fast_on_block: bool,
     fail_fast_on_not_found: bool,
+    viewport_width: u32,
+    viewport_height: u32,
     net_tracker: Arc<SessionNetworkTracker>,
     _proxy_bridge: Option<Arc<LocalProxyBridge>>,
     proxy_stats_baseline: Option<ProxyStatsSnapshot>,
@@ -487,9 +504,12 @@ impl CrawlSession {
         worker_permit: Option<OwnedSemaphorePermit>,
         slot_available: Option<Arc<Notify>>,
     ) -> Result<Self> {
-        let profile = opts
+        let mut profile = opts
             .stealth
             .unwrap_or_else(|| StealthProfile::default_for_version(&worker.chrome_version));
+        if let Some(vw) = opts.viewport_width.filter(|&w| w > 0) {
+            profile.viewport_width = vw;
+        }
 
         let mut create_params = json!({
             "url": "about:blank",
@@ -598,6 +618,8 @@ impl CrawlSession {
             dom_settle_ms: opts.dom_settle_ms,
             fail_fast_on_block: opts.fail_fast_on_block,
             fail_fast_on_not_found: opts.fail_fast_on_not_found,
+            viewport_width: profile.viewport_width,
+            viewport_height: profile.viewport_height,
             net_tracker,
             _proxy_bridge: proxy_bridge,
             proxy_stats_baseline,
@@ -1142,126 +1164,174 @@ impl CrawlSession {
     ///    Under `HeadedChrome`: captures via `Page.captureScreenshot` with `captureBeyondViewport`.
     /// 5. Restores scroll/fixed elements/URL blocks and returns to **0 FPS**.
     pub async fn capture_screenshot(&self, opts: ScreenshotOptions) -> Result<Vec<u8>> {
-        if opts.strip_overlays {
-            let stripped = self.strip_transient_overlays().await?;
-            if opts.only_if_overlays && stripped == 0 {
-                return Ok(Vec::new());
-            }
-        }
-
-        if let Some(ref target) = opts.scroll_to {
-            self.scroll_to_spot(target).await?;
-        } else if opts.full_page {
-            let _ = self
-                .evaluate("window.scrollTo({ left: 0, top: 0, behavior: 'instant' })")
-                .await;
+        let req_vw = opts.viewport_width.filter(|&w| w > 0);
+        let active_vw = req_vw.unwrap_or(self.viewport_width);
+        let viewport_overridden = req_vw.is_some_and(|w| w != self.viewport_width);
+        if viewport_overridden {
+            set_device_viewport(
+                &self.worker.cdp,
+                &self.session_id,
+                active_vw,
+                self.viewport_height,
+            )
+            .await?;
             let _ = self.tick_paintless(1).await;
-        } else if let Some(ref sel) = opts.selector_clip {
-            let needs_scroll = self
-                .evaluate(&format!(
-                    r#"(() => {{
-                        {DEEP_QUERY_HELPERS_JS}
-                        const el = deepQuerySelector({sel:?});
-                        if (!el) return false;
-                        const r = getViewportRect(el);
-                        const vh = window.innerHeight || 1080;
-                        const vw = window.innerWidth || 1920;
-                        return (r.top < 0 || r.bottom > vh || r.left < 0 || r.right > vw);
-                    }})()"#
-                ))
-                .await?;
-            if needs_scroll == Value::Bool(true) {
-                self.scroll_to_spot(&ScrollTarget::Selector(sel.clone()))
-                    .await?;
-            }
         }
 
-        if self.media_blocked && opts.hydrate_blocked_images {
-            let unblocked_media = build_blocked_urls(
-                false,
-                self.block_video,
-                self.block_fonts,
-                self.block_trackers,
-                &self.extra_blocked_urls,
-            );
-            self.worker
-                .cdp
-                .call(
-                    "Network.setBlockedURLs",
-                    json!({ "urls": unblocked_media }),
-                    Some(&self.session_id),
-                )
-                .await?;
-
-            self.hydrate_images_and_css_bg(opts.full_page).await;
-        }
-
-        let (fmt_str, quality_val) = match opts.format {
-            ImageFormat::Png => ("png", None),
-            ImageFormat::Jpeg(q) => ("jpeg", Some(q.clamp(1, 100))),
-        };
-        let needs_intermediate = opts.selector_clip.is_some()
-            || (opts.full_page && self.worker.is_begin_frame_controlled);
-        let (capture_fmt, capture_quality) = if needs_intermediate {
-            intermediate_tile_params(opts.format)
-        } else {
-            (fmt_str, quality_val)
-        };
-
-        let capture_result: Result<Vec<u8>> = if self.worker.is_begin_frame_controlled {
-            if opts.full_page {
-                let target_format = if opts.selector_clip.is_some() {
-                    match opts.format {
-                        ImageFormat::Png => ImageFormat::Png,
-                        ImageFormat::Jpeg(q) => ImageFormat::Jpeg(q.max(92).clamp(1, 100)),
-                    }
-                } else {
-                    opts.format
-                };
-                self.capture_stitched_full_page(target_format).await
-            } else {
-                self.capture_single_viewport_frame(capture_fmt, capture_quality)
-                    .await
-            }
-        } else {
-            self.capture_chrome_page_screenshot(capture_fmt, capture_quality, opts.full_page)
-                .await
-        };
-
-        let final_bytes = match capture_result {
-            Ok(full_bytes) => {
-                if let Some(ref sel) = opts.selector_clip {
-                    let rect_val = self
-                        .evaluate(&format!(
-                            r#"(() => {{
-                                {DEEP_QUERY_HELPERS_JS}
-                                const el = deepQuerySelector({sel:?});
-                                if (!el) return null;
-                                const r = getViewportRect(el);
-                                return {{ x: Math.max(0, Math.floor(r.left)), y: Math.max(0, Math.floor(r.top)), w: Math.max(1, Math.ceil(r.width)), h: Math.max(1, Math.ceil(r.height)) }};
-                            }})()"#
-                        ))
-                        .await?;
-                    if rect_val.is_null() {
-                        Err(anyhow!("selector_clip element not found: {sel}"))
-                    } else {
-                        let cx = rect_val.get("x").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                        let cy = rect_val.get("y").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                        let cw = rect_val.get("w").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-                        let ch = rect_val.get("h").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-                        let target_fmt = opts.format;
-                        tokio::task::spawn_blocking(move || {
-                            crop_image_buffer(&full_bytes, cx, cy, cw, ch, target_fmt)
-                        })
-                        .await
-                        .map_err(|e| anyhow!("crop join error: {e}"))?
-                    }
-                } else {
-                    Ok(full_bytes)
+        let target_ow = opts.output_width.filter(|&w| w > 0);
+        let final_bytes: Result<Vec<u8>> = async {
+            if opts.strip_overlays {
+                let stripped = self.strip_transient_overlays().await?;
+                if opts.only_if_overlays && stripped == 0 {
+                    return Ok(Vec::new());
                 }
             }
-            Err(e) => Err(e),
-        };
+
+            if let Some(ref target) = opts.scroll_to {
+                self.scroll_to_spot(target).await?;
+            } else if opts.full_page {
+                let _ = self
+                    .evaluate("window.scrollTo({ left: 0, top: 0, behavior: 'instant' })")
+                    .await;
+                let _ = self.tick_paintless(1).await;
+            } else if let Some(ref sel) = opts.selector_clip {
+                let needs_scroll = self
+                    .evaluate(&format!(
+                        r#"(() => {{
+                            {DEEP_QUERY_HELPERS_JS}
+                            const el = deepQuerySelector({sel:?});
+                            if (!el) return false;
+                            const r = getViewportRect(el);
+                            const vh = window.innerHeight || 1080;
+                            const vw = window.innerWidth || 1920;
+                            return (r.top < 0 || r.bottom > vh || r.left < 0 || r.right > vw);
+                        }})()"#
+                    ))
+                    .await?;
+                if needs_scroll == Value::Bool(true) {
+                    self.scroll_to_spot(&ScrollTarget::Selector(sel.clone()))
+                        .await?;
+                }
+            }
+
+            if self.media_blocked && opts.hydrate_blocked_images {
+                let unblocked_media = build_blocked_urls(
+                    false,
+                    self.block_video,
+                    self.block_fonts,
+                    self.block_trackers,
+                    &self.extra_blocked_urls,
+                );
+                self.worker
+                    .cdp
+                    .call(
+                        "Network.setBlockedURLs",
+                        json!({ "urls": unblocked_media }),
+                        Some(&self.session_id),
+                    )
+                    .await?;
+
+                self.hydrate_images_and_css_bg(opts.full_page).await;
+            }
+
+            let (fmt_str, quality_val) = match opts.format {
+                ImageFormat::Png => ("png", None),
+                ImageFormat::Jpeg(q) => ("jpeg", Some(q.clamp(1, 100))),
+            };
+            let needs_downscale = target_ow.is_some_and(|ow| {
+                ow < active_vw || opts.full_page || opts.selector_clip.is_some()
+            });
+            let needs_intermediate = opts.selector_clip.is_some()
+                || needs_downscale
+                || (opts.full_page && self.worker.is_begin_frame_controlled);
+            let (capture_fmt, capture_quality) = if needs_intermediate {
+                intermediate_tile_params(opts.format)
+            } else {
+                (fmt_str, quality_val)
+            };
+
+            let capture_result: Result<Vec<u8>> = if self.worker.is_begin_frame_controlled {
+                if opts.full_page {
+                    let target_format = if opts.selector_clip.is_some() {
+                        match opts.format {
+                            ImageFormat::Png => ImageFormat::Png,
+                            ImageFormat::Jpeg(q) => ImageFormat::Jpeg(q.max(92).clamp(1, 100)),
+                        }
+                    } else {
+                        opts.format
+                    };
+                    let stitch_ow = if opts.selector_clip.is_none() {
+                        target_ow
+                    } else {
+                        None
+                    };
+                    self.capture_stitched_full_page(target_format, stitch_ow)
+                        .await
+                } else {
+                    self.capture_single_viewport_frame(capture_fmt, capture_quality)
+                        .await
+                }
+            } else {
+                self.capture_chrome_page_screenshot(capture_fmt, capture_quality, opts.full_page)
+                    .await
+            };
+
+            let full_bytes = capture_result?;
+            if let Some(ref sel) = opts.selector_clip {
+                let rect_val = self
+                    .evaluate(&format!(
+                        r#"(() => {{
+                            {DEEP_QUERY_HELPERS_JS}
+                            const el = deepQuerySelector({sel:?});
+                            if (!el) return null;
+                            const r = getViewportRect(el);
+                            return {{ x: Math.max(0, Math.floor(r.left)), y: Math.max(0, Math.floor(r.top)), w: Math.max(1, Math.ceil(r.width)), h: Math.max(1, Math.ceil(r.height)) }};
+                        }})()"#
+                    ))
+                    .await?;
+                if rect_val.is_null() {
+                    Err(anyhow!("selector_clip element not found: {sel}"))
+                } else {
+                    let cx = rect_val.get("x").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    let cy = rect_val.get("y").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    let cw = rect_val.get("w").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                    let ch = rect_val.get("h").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                    let target_fmt = opts.format;
+                    tokio::task::spawn_blocking(move || {
+                        crop_image_buffer(&full_bytes, cx, cy, cw, ch, target_fmt, target_ow)
+                    })
+                    .await
+                    .map_err(|e| anyhow!("crop join error: {e}"))?
+                }
+            } else if let Some(ow) = target_ow.filter(|&w| {
+                w < active_vw || (opts.full_page && !self.worker.is_begin_frame_controlled)
+            }) {
+                if opts.full_page && self.worker.is_begin_frame_controlled {
+                    Ok(full_bytes)
+                } else {
+                    let target_fmt = opts.format;
+                    tokio::task::spawn_blocking(move || {
+                        downscale_image_buffer(&full_bytes, ow, target_fmt)
+                    })
+                    .await
+                    .map_err(|e| anyhow!("downscale join error: {e}"))?
+                }
+            } else {
+                Ok(full_bytes)
+            }
+        }
+        .await;
+
+        if viewport_overridden {
+            let _ = set_device_viewport(
+                &self.worker.cdp,
+                &self.session_id,
+                self.viewport_width,
+                self.viewport_height,
+            )
+            .await;
+            let _ = self.tick_paintless(1).await;
+        }
 
         if self.media_blocked && opts.hydrate_blocked_images {
             let restored = build_blocked_urls(
@@ -1438,9 +1508,13 @@ impl CrawlSession {
         Ok(B64.decode(b64)?)
     }
 
-    /// Captures a full-page image by stitching `1920x1080` viewport frames instead of resizing
-    /// device metrics height—keeping `100vh` heroes and `position: fixed` overlays undistorted.
-    async fn capture_stitched_full_page(&self, format: ImageFormat) -> Result<Vec<u8>> {
+    /// Captures a full-page image by stitching viewport frames instead of resizing device metrics
+    /// height—keeping `100vh` heroes and `position: fixed` overlays undistorted.
+    async fn capture_stitched_full_page(
+        &self,
+        format: ImageFormat,
+        output_width: Option<u32>,
+    ) -> Result<Vec<u8>> {
         let geom = self
             .evaluate(
                 r#"(() => ({
@@ -1457,13 +1531,23 @@ impl CrawlSession {
         let total_h = (geom.get("sh").and_then(|v| v.as_u64()).unwrap_or(1080) as u32).max(vh);
 
         if total_h <= vh {
-            let (direct_fmt, direct_q) = match format {
-                ImageFormat::Png => ("png", None),
-                ImageFormat::Jpeg(q) => ("jpeg", Some(q.clamp(1, 100))),
+            let (fmt, q) = if output_width.is_some() {
+                intermediate_tile_params(format)
+            } else {
+                match format {
+                    ImageFormat::Png => ("png", None),
+                    ImageFormat::Jpeg(q) => ("jpeg", Some(q.clamp(1, 100))),
+                }
             };
-            return self
-                .capture_single_viewport_frame(direct_fmt, direct_q)
-                .await;
+            let raw = self.capture_single_viewport_frame(fmt, q).await?;
+            return match output_width.filter(|&w| w > 0) {
+                Some(ow) => {
+                    tokio::task::spawn_blocking(move || downscale_image_buffer(&raw, ow, format))
+                        .await
+                        .map_err(|e| anyhow!("downscale join error: {e}"))?
+                }
+                None => Ok(raw),
+            };
         }
 
         let (tile_fmt, tile_q) = intermediate_tile_params(format);
@@ -1606,7 +1690,7 @@ impl CrawlSession {
         let _ = self.tick_paintless(1).await;
 
         scroll_res?;
-        tokio::task::spawn_blocking(move || stitch_image_tiles(&tiles, format))
+        tokio::task::spawn_blocking(move || stitch_image_tiles(&tiles, format, output_width))
             .await
             .map_err(|e| anyhow!("stitch join error: {e}"))?
     }
@@ -1837,6 +1921,8 @@ impl CrawlSession {
                 full_page,
                 scroll_to,
                 selector_clip,
+                viewport_width,
+                output_width,
             } => {
                 let fmt =
                     if format.eq_ignore_ascii_case("jpeg") || format.eq_ignore_ascii_case("jpg") {
@@ -1853,6 +1939,8 @@ impl CrawlSession {
                         full_page: *full_page,
                         scroll_to: scroll_to.clone(),
                         selector_clip: selector_clip.clone(),
+                        viewport_width: *viewport_width,
+                        output_width: *output_width,
                     })
                     .await?;
                 if bytes.is_empty() && *only_if_overlays {
@@ -2176,6 +2264,129 @@ fn append_decoded_tile_band(
     }
 }
 
+fn downscale_pixel_buffer(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    channels: usize,
+) -> (Vec<u8>, u32, u32) {
+    if dst_w == 0 || dst_w >= src_w || src_w == 0 || src_h == 0 {
+        return (src.to_vec(), src_w, src_h);
+    }
+    let dst_h =
+        (((src_h as u64) * (dst_w as u64) + (src_w as u64 / 2)) / (src_w as u64)).max(1) as u32;
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+
+    let scale_x = sw as f32 / dw as f32;
+    let scale_y = sh as f32 / dh as f32;
+    let mut x_spans = Vec::with_capacity(dw);
+    for dx in 0..dw {
+        let fx0 = dx as f32 * scale_x;
+        let fx1 = (dx + 1) as f32 * scale_x;
+        x_spans.push((
+            fx0.floor() as usize,
+            (fx1.ceil() as usize).min(sw),
+            fx0,
+            fx1,
+        ));
+    }
+
+    let mut horiz = vec![0.0f32; sh * dw * channels];
+    for sy in 0..sh {
+        let row_src = &src[sy * sw * channels..];
+        let row_dst = &mut horiz[sy * dw * channels..];
+        for (dx, &(ix0, ix1, fx0, fx1)) in x_spans.iter().enumerate() {
+            let mut acc = [0.0f32; 4];
+            let mut wsum = 0.0f32;
+            for sx in ix0..ix1 {
+                let w = ((sx + 1) as f32).min(fx1) - (sx as f32).max(fx0);
+                if w <= 0.0 {
+                    continue;
+                }
+                let base = sx * channels;
+                for (c, av) in acc.iter_mut().take(channels).enumerate() {
+                    *av += row_src[base + c] as f32 * w;
+                }
+                wsum += w;
+            }
+            let inv = if wsum > 0.0 { 1.0 / wsum } else { 1.0 };
+            let out_base = dx * channels;
+            for (c, &av) in acc.iter().take(channels).enumerate() {
+                row_dst[out_base + c] = av * inv;
+            }
+        }
+    }
+
+    let mut out = vec![0u8; dw * dh * channels];
+    let mut row_acc = vec![0.0f32; dw * channels];
+    for dy in 0..dh {
+        let fy0 = dy as f32 * scale_y;
+        let fy1 = (dy + 1) as f32 * scale_y;
+        let iy0 = fy0.floor() as usize;
+        let iy1 = (fy1.ceil() as usize).min(sh);
+        row_acc.fill(0.0);
+        let mut wsum = 0.0f32;
+        for sy in iy0..iy1 {
+            let w = ((sy + 1) as f32).min(fy1) - (sy as f32).max(fy0);
+            if w <= 0.0 {
+                continue;
+            }
+            let hrow = &horiz[sy * dw * channels..(sy + 1) * dw * channels];
+            for (av, &hv) in row_acc.iter_mut().zip(hrow.iter()) {
+                *av += hv * w;
+            }
+            wsum += w;
+        }
+        let inv = if wsum > 0.0 { 1.0 / wsum } else { 1.0 };
+        let out_row = &mut out[dy * dw * channels..(dy + 1) * dw * channels];
+        for (dst_b, &av) in out_row.iter_mut().zip(row_acc.iter()) {
+            *dst_b = (av * inv + 0.5).clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    (out, dst_w, dst_h)
+}
+
+fn encode_resized_image_bytes(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    format: ImageFormat,
+    output_width: Option<u32>,
+) -> Result<Vec<u8>> {
+    if let Some(ow) = output_width.filter(|&w| w > 0 && w < width) {
+        let channels = match format {
+            ImageFormat::Png => 4,
+            ImageFormat::Jpeg(_) => 3,
+        };
+        let (scaled, dw, dh) = downscale_pixel_buffer(pixels, width, height, ow, channels);
+        encode_image_bytes(&scaled, dw, dh, format)
+    } else {
+        encode_image_bytes(pixels, width, height, format)
+    }
+}
+
+fn downscale_image_buffer(
+    image_bytes: &[u8],
+    output_width: u32,
+    format: ImageFormat,
+) -> Result<Vec<u8>> {
+    let channels = match format {
+        ImageFormat::Png => 4,
+        ImageFormat::Jpeg(_) => 3,
+    };
+    let mut out_rows = Vec::new();
+    let (src_w, src_h, _) =
+        append_decoded_tile_band(&mut out_rows, image_bytes, 0, channels, |w, h, _| {
+            (0, 0, w, h, w)
+        })?;
+    encode_resized_image_bytes(&out_rows, src_w, src_h, format, Some(output_width))
+}
+
 fn crop_image_buffer(
     image_bytes: &[u8],
     x: u32,
@@ -2183,6 +2394,7 @@ fn crop_image_buffer(
     w: u32,
     h: u32,
     format: ImageFormat,
+    output_width: Option<u32>,
 ) -> Result<Vec<u8>> {
     let channels = match format {
         ImageFormat::Png => 4,
@@ -2202,10 +2414,14 @@ fn crop_image_buffer(
             (cx, cy, cw, ch, cw)
         },
     )?;
-    encode_image_bytes(&out_rows, cw, ch, format)
+    encode_resized_image_bytes(&out_rows, cw, ch, format, output_width)
 }
 
-fn stitch_image_tiles(tiles: &[(Vec<u8>, u32)], format: ImageFormat) -> Result<Vec<u8>> {
+fn stitch_image_tiles(
+    tiles: &[(Vec<u8>, u32)],
+    format: ImageFormat,
+    output_width: Option<u32>,
+) -> Result<Vec<u8>> {
     let mut width = 0u32;
     let mut total_height = 0u32;
     let channels = match format {
@@ -2232,7 +2448,7 @@ fn stitch_image_tiles(tiles: &[(Vec<u8>, u32)], format: ImageFormat) -> Result<V
         total_height = total_height.saturating_add(keep_rows);
     }
 
-    encode_image_bytes(&out_rows, width, total_height, format)
+    encode_resized_image_bytes(&out_rows, width, total_height, format, output_width)
 }
 
 fn step_action_name(step: &CrawlStep) -> &'static str {
@@ -2356,12 +2572,14 @@ mod tests {
         let tile_png = encode_image_bytes(&rgba, 8, 6, ImageFormat::Png).unwrap();
         assert_eq!(&tile_png[0..8], b"\x89PNG\r\n\x1a\n");
 
-        let cropped_jpeg = crop_image_buffer(&tile_png, 2, 1, 4, 3, ImageFormat::Jpeg(85)).unwrap();
+        let cropped_jpeg =
+            crop_image_buffer(&tile_png, 2, 1, 4, 3, ImageFormat::Jpeg(85), None).unwrap();
         assert_eq!(&cropped_jpeg[0..3], &[0xFF, 0xD8, 0xFF]);
 
         let stitched_jpeg = stitch_image_tiles(
             &[(tile_png.clone(), 0), (tile_png.clone(), 2)],
             ImageFormat::Jpeg(82),
+            None,
         )
         .unwrap();
         assert_eq!(&stitched_jpeg[0..3], &[0xFF, 0xD8, 0xFF]);
@@ -2375,14 +2593,26 @@ mod tests {
         }
         let tile_jpg = encode_image_bytes(&rgb, 8, 6, ImageFormat::Jpeg(92)).unwrap();
         let cropped_from_jpg =
-            crop_image_buffer(&tile_jpg, 2, 1, 4, 3, ImageFormat::Jpeg(82)).unwrap();
+            crop_image_buffer(&tile_jpg, 2, 1, 4, 3, ImageFormat::Jpeg(82), None).unwrap();
         assert_eq!(&cropped_from_jpg[0..3], &[0xFF, 0xD8, 0xFF]);
 
         let stitched_from_jpg = stitch_image_tiles(
             &[(tile_jpg.clone(), 0), (tile_jpg, 2)],
             ImageFormat::Jpeg(82),
+            Some(4),
         )
         .unwrap();
         assert_eq!(&stitched_from_jpg[0..3], &[0xFF, 0xD8, 0xFF]);
+
+        let scaled_png = downscale_image_buffer(&tile_png, 4, ImageFormat::Png).unwrap();
+        let dec = png::Decoder::new(std::io::Cursor::new(&scaled_png));
+        let reader = dec.read_info().unwrap();
+        assert_eq!((reader.info().width, reader.info().height), (4, 3));
+
+        // Non-smaller output_width keeps native width (does not upscale)
+        let unscaled_png = downscale_image_buffer(&tile_png, 16, ImageFormat::Png).unwrap();
+        let dec2 = png::Decoder::new(std::io::Cursor::new(&unscaled_png));
+        let reader2 = dec2.read_info().unwrap();
+        assert_eq!((reader2.info().width, reader2.info().height), (8, 6));
     }
 }

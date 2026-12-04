@@ -35,6 +35,10 @@ pub struct DaemonScreenshotSpec {
     pub scroll_to: Option<ScrollTarget>,
     #[serde(default)]
     pub selector_clip: Option<String>,
+    #[serde(default)]
+    pub viewport_width: Option<u32>,
+    #[serde(default)]
+    pub output_width: Option<u32>,
 }
 
 impl Default for DaemonScreenshotSpec {
@@ -48,6 +52,8 @@ impl Default for DaemonScreenshotSpec {
             full_page: false,
             scroll_to: None,
             selector_clip: None,
+            viewport_width: None,
+            output_width: None,
         }
     }
 }
@@ -69,6 +75,8 @@ impl DaemonScreenshotSpec {
             full_page: self.full_page,
             scroll_to: self.scroll_to.clone(),
             selector_clip: self.selector_clip.clone(),
+            viewport_width: self.viewport_width,
+            output_width: self.output_width,
         }
     }
 }
@@ -151,6 +159,8 @@ pub struct DaemonCrawlRequest {
     #[serde(default)]
     pub strict_steps: bool,
     #[serde(default)]
+    pub viewport_width: Option<u32>,
+    #[serde(default)]
     pub screenshot: Option<DaemonScreenshotSpec>,
 }
 
@@ -186,6 +196,7 @@ impl Default for DaemonCrawlRequest {
             capture_url_patterns: Vec::new(),
             steps: Vec::new(),
             strict_steps: false,
+            viewport_width: None,
             screenshot: None,
         }
     }
@@ -356,6 +367,7 @@ async fn execute_crawl_request(
             dom_settle_ms: req.dom_settle_ms.unwrap_or(defaults.dom_settle_ms),
             fail_fast_on_block: req.fail_fast_on_block,
             fail_fast_on_not_found: req.fail_fast_on_not_found,
+            viewport_width: req.viewport_width,
             extra_blocked_urls: req.extra_blocked_urls,
             capture_url_patterns: req.capture_url_patterns,
             context_key: req.context_key,
@@ -656,15 +668,20 @@ mod tests {
 
     #[test]
     fn daemon_screenshot_defaults_to_jpeg() {
-        let spec: DaemonScreenshotSpec = serde_json::from_str("{}").unwrap();
+        let spec: DaemonScreenshotSpec =
+            serde_json::from_str(r#"{"viewport_width":1280,"output_width":800}"#).unwrap();
         assert_eq!(spec.format, "jpeg");
         assert_eq!(spec.quality, 82);
-        assert!(matches!(spec.to_options().format, ImageFormat::Jpeg(82)));
+        let shot_opts = spec.to_options();
+        assert!(matches!(shot_opts.format, ImageFormat::Jpeg(82)));
+        assert_eq!(shot_opts.viewport_width, Some(1280));
+        assert_eq!(shot_opts.output_width, Some(800));
 
         let req: DaemonCrawlRequest = serde_json::from_str(
-            r#"{"url":"https://example.com","context_key":"ip-1","clear_cookies_on_reuse":true,"context_ttl_secs":120}"#,
+            r#"{"url":"https://example.com","viewport_width":1280,"context_key":"ip-1","clear_cookies_on_reuse":true,"context_ttl_secs":120}"#,
         )
         .unwrap();
+        assert_eq!(req.viewport_width, Some(1280));
         assert_eq!(req.context_key.as_deref(), Some("ip-1"));
         assert!(req.clear_cookies_on_reuse);
         assert_eq!(req.context_ttl_secs, Some(120));
