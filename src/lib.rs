@@ -1,6 +1,8 @@
 pub mod cdp;
 pub mod daemon;
 pub mod engine;
+#[cfg(feature = "perception")]
+pub mod perception;
 pub mod proxy;
 pub mod session;
 pub mod stealth;
@@ -13,6 +15,13 @@ pub use daemon::{
     DaemonScreenshotSlice, DaemonScreenshotSpec,
 };
 pub use engine::{AnthoEngine, BrowserMode, EngineConfig};
+#[cfg(feature = "perception")]
+pub use perception::{
+    ActionKind, FovealCropMode, FullPageObserveOptions, FullPagePerception, NodeTarget,
+    ObserveOptions, PageBandSummary, PagePerception, PerceivedNode, PerceptionBackend,
+    PerceptionConfig, PerceptionEngine, TemporalMemory, WorkflowRunResult, WorkflowSpec,
+    WorkflowStep, WorkflowStepResult,
+};
 pub use proxy::UpstreamProxy;
 pub use session::{
     CapturedNetworkResponse, CrawlSession, CrawlStep, DynamicLoadOptions, ImageFormat,

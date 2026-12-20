@@ -140,6 +140,37 @@ asyncio.run(main())
 
 ---
 
+## Optional Local Perception (`--features perception`)
+
+Anthobrowse supports two complementary modes:
+* **Mode 1 — Fast scraping (default build, zero ONNX):** Lean binary, strict 0-FPS idle `chrome-headless-shell`, `extract_html` / `extract_visible`, proxy tunneling, stealth, and warm contexts.
+* **Mode 2 — Agent driving & hard pages (`--features perception`):** Opt-in native Rust perception layer (zero Node.js/Python runtime) powered by ONNX Runtime (`ort`) and external Apache-2.0 web-perception model weights (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+
+### Mode 2 Capabilities
+* **Smart 0-FPS foveal crops (`auto` default):** Captures a single painted frame only when icon-only or visually-disabled controls are present; plain DOM/form pages remain at true **0 FPS**.
+* **Multi-band full-page scanning & inner scrollers:** Sweeps overlapping viewport bands with paintless ticks, automatically detects dominant inner scroll containers (SPAs, embeds, dashboards), snaps CSS scroll-reveal animations (`INSTANT_CSS_TRANSITIONS_JS`), and deduplicates sticky/parallax elements across bands (guarded by `in_shadow_open`).
+* **Shared disclosure discovery:** Reuses `visibility.rs` disclosure rules (`details`, ARIA tabs, `aria-controls`, accordions, non-form info modals) to annotate visible triggers with `[hidden tab: ...]` cues; pass `--include-disclosures` (or `include_disclosures: true`) to attach sanitized collapsed panel text.
+* **Non-DOM surface & truncation cues:** Surfaces `<iframe>`, `<embed>`, `<object>`, and large `<canvas>` nodes (normalizing `//` URLs) and emits `# ... truncated (N more nodes in nodes JSON)` whenever `view_1d` hits its line cap (`80` viewport / `260` full-page).
+* **Layer 1A + 1B anti-prompt-injection:** Strips invisible Unicode/bidi/Tag characters, redacts micro-font/zero-opacity/opaque-flat-contrast text in Layer 1A, and audits rendered RGB pixel contrast in Layer 1B whenever a frame is captured. *(Note: `--perceive-no-crops` / `foveal_crops: "never"` stays at strict 0 FPS and skips Layer 1B, so transparent-background white-on-white injections are only caught in `auto`/`always` modes.)*
+* **Node-grounded actions & commit guard:** `ClickNode`, `FillNode`, and `SelectNode` accept `@n<idx>` handles, uniqueness-verified CSS selectors, or self-healing `anchor128` embeddings (`min_score` + `min_margin`), blocking irreversible clicks unless `allow_commit: true`.
+* **0-token workflow replay (`anthobrowse-workflow-v1`):** Parameterized JSON workflows (`{{key}}` templates) replayed via `anchor128` matching with optional CSS fallback.
+
+### CLI Usage
+Point `ANTHOBROWSE_MODEL_DIR` (or `--model-dir`) at a directory containing `cyclade-1-int8.onnx` and `potion101_32k/potion101_vocab.json` (also auto-checks `~/.anthobrowse/models` and `~/.cyclade/models`):
+
+```bash
+# Single-viewport semantic perception (smart Auto 0-FPS crops)
+cargo run --release --features perception -- crawl "https://example.com" --perceive
+
+# Multi-band full-page semantic perception + collapsed disclosure text
+cargo run --release --features perception -- crawl "https://example.com" --perceive-full-page --max-bands 6 --include-disclosures
+
+# Replay a recorded anchor128 workflow at 0 LLM tokens
+cargo run --release --features perception -- replay workflow.json --input '{"query":"rust"}'
+```
+
+---
+
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE). Optional `perception` components include code and external model compatibility governed by the Apache License, Version 2.0; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

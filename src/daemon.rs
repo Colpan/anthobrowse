@@ -114,6 +114,12 @@ pub struct DaemonCrawlRequest {
     pub extract_visible: Option<VisibleExtractOptions>,
     #[serde(default)]
     pub extract_html: Option<HtmlExtractOptions>,
+    #[cfg(feature = "perception")]
+    #[serde(default)]
+    pub observe_page: Option<crate::perception::ObserveOptions>,
+    #[cfg(feature = "perception")]
+    #[serde(default)]
+    pub observe_full_page: Option<crate::perception::FullPageObserveOptions>,
     #[serde(default)]
     pub force_dynamic: Option<DynamicLoadOptions>,
     #[serde(default)]
@@ -174,6 +180,10 @@ impl Default for DaemonCrawlRequest {
             extract_js: None,
             extract_visible: None,
             extract_html: None,
+            #[cfg(feature = "perception")]
+            observe_page: None,
+            #[cfg(feature = "perception")]
+            observe_full_page: None,
             force_dynamic: None,
             accelerate_timers: false,
             block_media_during_crawl: true,
@@ -214,6 +224,12 @@ pub struct DaemonCrawlMeta {
     pub extracted: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible_page: Option<VisiblePageExtraction>,
+    #[cfg(feature = "perception")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perception: Option<crate::perception::PagePerception>,
+    #[cfg(feature = "perception")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_page_perception: Option<crate::perception::FullPagePerception>,
     #[serde(default)]
     pub visibility: Vec<ElementVisibility>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -235,6 +251,10 @@ impl DaemonCrawlMeta {
             visible_html: None,
             extracted: None,
             visible_page: None,
+            #[cfg(feature = "perception")]
+            perception: None,
+            #[cfg(feature = "perception")]
+            full_page_perception: None,
             visibility: Vec::new(),
             captured_responses: Vec::new(),
             step_results: Vec::new(),
@@ -382,11 +402,30 @@ async fn execute_crawl_request(
     };
 
     let run = async {
+        struct RunOutput {
+            title: Option<String>,
+            html: Option<String>,
+            visible_html: Option<String>,
+            extracted: Option<serde_json::Value>,
+            visible_page: Option<VisiblePageExtraction>,
+            #[cfg(feature = "perception")]
+            perception: Option<crate::perception::PagePerception>,
+            #[cfg(feature = "perception")]
+            full_page_perception: Option<crate::perception::FullPagePerception>,
+            visibility: Vec<ElementVisibility>,
+            captured_responses: Vec<CapturedNetworkResponse>,
+            step_results: Vec<StepOutput>,
+            step_screenshots: Vec<DaemonScreenshotSlice>,
+            img_bytes: Vec<u8>,
+        }
+
         let (
             html,
             visible_html,
             extracted,
             visible_page,
+            perception_opt,
+            full_page_opt,
             visibility,
             step_results,
             step_screenshots,
@@ -420,6 +459,22 @@ async fn execute_crawl_request(
                 None => None,
             };
 
+            #[cfg(feature = "perception")]
+            let perception_opt = match req.observe_page {
+                Some(ref opts) => Some(sess.observe_page_default(opts).await?),
+                None => None,
+            };
+            #[cfg(not(feature = "perception"))]
+            let perception_opt: Option<()> = None;
+
+            #[cfg(feature = "perception")]
+            let full_page_opt = match req.observe_full_page {
+                Some(ref opts) => Some(sess.observe_full_page_default(opts).await?),
+                None => None,
+            };
+            #[cfg(not(feature = "perception"))]
+            let full_page_opt: Option<()> = None;
+
             let visibility = if req.selectors.is_empty() {
                 Vec::new()
             } else {
@@ -437,6 +492,8 @@ async fn execute_crawl_request(
                 html_res.and_then(|r| r.visible_html),
                 extracted,
                 visible_page,
+                perception_opt,
+                full_page_opt,
                 visibility,
                 Vec::new(),
                 Vec::new(),
@@ -469,6 +526,8 @@ async fn execute_crawl_request(
                 None,
                 None,
                 None,
+                None,
+                None,
                 Vec::new(),
                 steps_out,
                 slices,
@@ -488,33 +547,29 @@ async fn execute_crawl_request(
             Vec::new()
         };
 
-        Ok::<_, anyhow::Error>((
+        #[cfg(not(feature = "perception"))]
+        let _ = (perception_opt, full_page_opt);
+
+        Ok::<_, anyhow::Error>(RunOutput {
             title,
             html,
             visible_html,
             extracted,
             visible_page,
+            #[cfg(feature = "perception")]
+            perception: perception_opt,
+            #[cfg(feature = "perception")]
+            full_page_perception: full_page_opt,
             visibility,
             captured_responses,
             step_results,
             step_screenshots,
             img_bytes,
-        ))
+        })
     };
 
     match run.await {
-        Ok((
-            title,
-            html,
-            visible_html,
-            extracted,
-            visible_page,
-            visibility,
-            captured_responses,
-            step_results,
-            step_screenshots,
-            img_bytes,
-        )) => {
+        Ok(out) => {
             let telemetry = sess.telemetry();
             if let Err(e) = sess.close().await {
                 return (
@@ -529,18 +584,22 @@ async fn execute_crawl_request(
                 DaemonCrawlMeta {
                     ok: true,
                     error: None,
-                    title,
-                    html,
-                    visible_html,
-                    extracted,
-                    visible_page,
-                    visibility,
-                    captured_responses,
-                    step_results,
-                    step_screenshots,
+                    title: out.title,
+                    html: out.html,
+                    visible_html: out.visible_html,
+                    extracted: out.extracted,
+                    visible_page: out.visible_page,
+                    #[cfg(feature = "perception")]
+                    perception: out.perception,
+                    #[cfg(feature = "perception")]
+                    full_page_perception: out.full_page_perception,
+                    visibility: out.visibility,
+                    captured_responses: out.captured_responses,
+                    step_results: out.step_results,
+                    step_screenshots: out.step_screenshots,
                     telemetry: Some(telemetry),
                 },
-                img_bytes,
+                out.img_bytes,
             )
         }
         Err(e) => {

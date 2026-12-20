@@ -9,6 +9,16 @@ description = "Zero-FPS headless browser engine wrapper with on-demand single-fr
 keywords = ["headless-browser", "cdp", "scraping", "crawler", "automation"]
 categories = ["web-programming::http-client", "command-line-utilities"]
 
+[features]
+default = []
+perception = [
+    "dep:ort",
+    "dep:sha2",
+    "dep:unicode-normalization",
+    "dep:regex",
+    "dep:url",
+]
+
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect"] }
@@ -20,6 +30,11 @@ png = "0.17"
 jpeg-encoder = "0.6"
 anyhow = "1"
 zune-jpeg = "0.5.15"
+ort = { version = "2.0.0-rc.15", optional = true, default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-31"] }
+sha2 = { version = "0.10", optional = true }
+unicode-normalization = { version = "0.1", optional = true }
+regex = { version = "1", optional = true }
+url = { version = "2", optional = true }
 
 [profile.release]
 opt-level = 2

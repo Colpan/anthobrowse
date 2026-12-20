@@ -22,6 +22,15 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
+#[cfg(feature = "perception")]
+struct ResolvedAnchor {
+    selector: String,
+    handle_id: Option<String>,
+    requires_confirmation: bool,
+    via: String,
+    score: Option<f32>,
+}
+
 const BLOCKED_IMAGE_PATTERNS: &[&str] = &[
     "*.png",
     "*.png?*",
@@ -225,6 +234,32 @@ pub enum CrawlStep {
         #[serde(default)]
         output_width: Option<u32>,
     },
+    #[cfg(feature = "perception")]
+    ObservePage {
+        #[serde(default)]
+        options: crate::perception::ObserveOptions,
+    },
+    #[cfg(feature = "perception")]
+    ObserveFullPage {
+        #[serde(default)]
+        options: crate::perception::FullPageObserveOptions,
+    },
+    #[cfg(feature = "perception")]
+    ClickNode {
+        target: crate::perception::NodeTarget,
+        #[serde(default)]
+        allow_commit: bool,
+    },
+    #[cfg(feature = "perception")]
+    FillNode {
+        target: crate::perception::NodeTarget,
+        value: String,
+    },
+    #[cfg(feature = "perception")]
+    SelectNode {
+        target: crate::perception::NodeTarget,
+        value: String,
+    },
 }
 
 fn default_wait_ms() -> u64 {
@@ -256,6 +291,12 @@ pub struct StepOutput {
     pub visibility: Vec<ElementVisibility>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screenshot_index: Option<usize>,
+    #[cfg(feature = "perception")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perception: Option<crate::perception::PagePerception>,
+    #[cfg(feature = "perception")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_page_perception: Option<crate::perception::FullPagePerception>,
 }
 
 impl StepOutput {
@@ -269,6 +310,10 @@ impl StepOutput {
             html_result: None,
             visibility: Vec::new(),
             screenshot_index: None,
+            #[cfg(feature = "perception")]
+            perception: None,
+            #[cfg(feature = "perception")]
+            full_page_perception: None,
         }
     }
 }
@@ -438,6 +483,8 @@ pub struct CrawlSession {
     blocked_by: Mutex<Option<String>>,
     paintless_ticks: AtomicU64,
     painted_frames: AtomicU64,
+    #[cfg(feature = "perception")]
+    perception_memory: Mutex<crate::perception::TemporalMemory>,
     closed: bool,
 }
 
@@ -632,6 +679,8 @@ impl CrawlSession {
             blocked_by: Mutex::new(None),
             paintless_ticks: AtomicU64::new(0),
             painted_frames: AtomicU64::new(0),
+            #[cfg(feature = "perception")]
+            perception_memory: Mutex::new(crate::perception::TemporalMemory::default()),
             closed: false,
         })
     }
@@ -1084,31 +1133,27 @@ impl CrawlSession {
 
         if opts.snap_css_transitions {
             let _ = self
-                .evaluate(
-                    r#"(() => {
-                        if (!document.getElementById('__anthobrowse_instant_css')) {
-                            const st = document.createElement('style');
-                            st.id = '__anthobrowse_instant_css';
-                            st.textContent = '*, *::before, *::after { transition-duration: 0.001s !important; transition-delay: 0s !important; scroll-behavior: auto !important; }';
-                            (document.head || document.documentElement).appendChild(st);
-                        }
-                    })()"#,
-                )
+                .evaluate(crate::visibility::INSTANT_CSS_TRANSITIONS_JS)
                 .await;
         }
 
         if opts.scroll_sweep {
+            let scroller_helper = crate::visibility::DOMINANT_SCROLLER_HELPER_JS;
             let geom = self
-                .evaluate(
-                    r#"(() => {
-                        const sh = Math.max(
-                            document.documentElement ? document.documentElement.scrollHeight : 0,
-                            document.body ? document.body.scrollHeight : 0
-                        );
-                        const vh = window.innerHeight || 1080;
-                        return { sh, vh };
-                    })()"#,
-                )
+                .evaluate(&format!(
+                    r#"(() => {{
+                        {scroller_helper}
+                        const sc = findDominantScroller();
+                        const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 1080);
+                        const sh = sc
+                            ? sc.scrollHeight
+                            : Math.max(
+                                document.documentElement ? document.documentElement.scrollHeight : 0,
+                                document.body ? document.body.scrollHeight : 0
+                            );
+                        return {{ sh, vh, useInner: Boolean(sc) }};
+                    }})()"#
+                ))
                 .await?;
             let sh = geom.get("sh").and_then(|v| v.as_f64()).unwrap_or(1080.0);
             let vh = geom
@@ -1116,6 +1161,29 @@ impl CrawlSession {
                 .and_then(|v| v.as_f64())
                 .unwrap_or(1080.0)
                 .max(200.0);
+            let use_inner = geom
+                .get("useInner")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let scroll_js = |top: f64| {
+                if use_inner {
+                    format!(
+                        r#"(() => {{
+                            {scroller_helper}
+                            const sc = findDominantScroller();
+                            if (sc) {{
+                                sc.scrollTo({{ left: 0, top: {top}, behavior: 'instant' }});
+                                sc.dispatchEvent(new Event('scroll'));
+                            }}
+                        }})()"#
+                    )
+                } else {
+                    format!(
+                        "window.scrollTo({{ left: 0, top: {top}, behavior: 'instant' }}); window.dispatchEvent(new Event('scroll'));"
+                    )
+                }
+            };
 
             if sh > vh {
                 let max_steps = opts.max_scroll_steps.max(1);
@@ -1124,18 +1192,12 @@ impl CrawlSession {
                 let mut steps = 0usize;
                 while y <= sh + 1.0 && steps < max_steps {
                     let target_y = y.min(sh);
-                    let _ = self
-                        .evaluate(&format!(
-                            "window.scrollTo({{ left: 0, top: {target_y}, behavior: 'instant' }}); window.dispatchEvent(new Event('scroll'));"
-                        ))
-                        .await;
+                    let _ = self.evaluate(&scroll_js(target_y)).await;
                     let _ = self.tick_paintless(1).await;
                     y += step_px;
                     steps += 1;
                 }
-                let _ = self
-                    .evaluate("window.scrollTo({ left: 0, top: 0, behavior: 'instant' }); window.dispatchEvent(new Event('scroll'));")
-                    .await;
+                let _ = self.evaluate(&scroll_js(0.0)).await;
                 let _ = self.tick_paintless(1).await;
             }
         }
@@ -1758,7 +1820,7 @@ impl CrawlSession {
     ) -> Result<(Vec<StepOutput>, Vec<Vec<u8>>)> {
         let mut outputs = Vec::with_capacity(steps.len());
         let mut screenshots = Vec::new();
-        let mut has_navigated = false;
+        let mut has_navigated = self.net_tracker.summary().3.is_some();
 
         for (step_index, step) in steps.iter().enumerate() {
             match self
@@ -1817,6 +1879,10 @@ impl CrawlSession {
                 if clicked != Value::Bool(true) {
                     return Err(anyhow!("Click target not found: {selector}"));
                 }
+                #[cfg(feature = "perception")]
+                if let Ok(mut mem) = self.perception_memory.lock() {
+                    mem.record_action(crate::perception::ActionKind::Click, selector);
+                }
                 let _ = self.tick_paintless(2).await;
                 self.net_tracker
                     .wait_quiescent(1, Duration::from_millis(80), Duration::from_millis(500))
@@ -1845,6 +1911,10 @@ impl CrawlSession {
                 if filled != Value::Bool(true) {
                     return Err(anyhow!("Fill target not found: {selector}"));
                 }
+                #[cfg(feature = "perception")]
+                if let Ok(mut mem) = self.perception_memory.lock() {
+                    mem.record_action(crate::perception::ActionKind::Fill, selector);
+                }
                 let _ = self.tick_paintless(1).await;
             }
             CrawlStep::Select { selector, value } => {
@@ -1863,6 +1933,10 @@ impl CrawlSession {
                     .await?;
                 if selected != Value::Bool(true) {
                     return Err(anyhow!("Select target not found: {selector}"));
+                }
+                #[cfg(feature = "perception")]
+                if let Ok(mut mem) = self.perception_memory.lock() {
+                    mem.record_action(crate::perception::ActionKind::Select, selector);
                 }
                 let _ = self.tick_paintless(1).await;
             }
@@ -1951,8 +2025,839 @@ impl CrawlSession {
                     out.screenshot_index = Some(idx);
                 }
             }
+            #[cfg(feature = "perception")]
+            CrawlStep::ObservePage { options } => {
+                let engine = shared_perception_engine(options.model_dir.as_deref())?;
+                let perception = self.observe_page(&engine, options).await?;
+                out.perception = Some(perception);
+            }
+            #[cfg(feature = "perception")]
+            CrawlStep::ObserveFullPage { options } => {
+                let engine = shared_perception_engine(options.observe.model_dir.as_deref())?;
+                let full_page = self.observe_full_page(&engine, options).await?;
+                out.full_page_perception = Some(full_page);
+            }
+            #[cfg(feature = "perception")]
+            CrawlStep::ClickNode {
+                target,
+                allow_commit,
+            } => {
+                let (selector, handle_id, requires_confirmation) =
+                    self.resolve_node_target(target)?;
+                if requires_confirmation && !allow_commit {
+                    return Err(anyhow!(
+                        "Commit gate blocked click on {selector} (pass allow_commit: true to authorize)"
+                    ));
+                }
+                let clicked = self
+                    .evaluate(&format!(
+                        r#"(() => {{
+                            {DEEP_QUERY_HELPERS_JS}
+                            const el = deepQuerySelector({selector:?});
+                            if (!el) return false;
+                            el.scrollIntoView({{ behavior: 'instant', block: 'center' }});
+                            el.focus?.();
+                            el.click();
+                            return true;
+                        }})()"#
+                    ))
+                    .await?;
+                if clicked != Value::Bool(true) {
+                    return Err(anyhow!("ClickNode target not found: {selector}"));
+                }
+                if let Ok(mut mem) = self.perception_memory.lock() {
+                    mem.record_action(
+                        crate::perception::ActionKind::Click,
+                        handle_id.as_deref().unwrap_or(&selector),
+                    );
+                }
+                let _ = self.tick_paintless(2).await;
+                self.net_tracker
+                    .wait_quiescent(1, Duration::from_millis(80), Duration::from_millis(500))
+                    .await;
+                let _ = self.tick_paintless(1).await;
+                out.extracted = Some(json!({
+                    "resolved_selector": selector,
+                    "handle": handle_id,
+                    "requires_confirmation": requires_confirmation,
+                }));
+            }
+            #[cfg(feature = "perception")]
+            CrawlStep::FillNode { target, value } => {
+                let (selector, handle_id, _) = self.resolve_node_target(target)?;
+                let filled = self
+                    .evaluate(&format!(
+                        r#"(() => {{
+                            {DEEP_QUERY_HELPERS_JS}
+                            const el = deepQuerySelector({selector:?});
+                            if (!el) return false;
+                            el.focus?.();
+                            const proto = el.tagName === 'TEXTAREA'
+                                ? HTMLTextAreaElement.prototype
+                                : HTMLInputElement.prototype;
+                            const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                            if (setter) setter.call(el, {value:?});
+                            else el.value = {value:?};
+                            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                            el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                            return true;
+                        }})()"#
+                    ))
+                    .await?;
+                if filled != Value::Bool(true) {
+                    return Err(anyhow!("FillNode target not found: {selector}"));
+                }
+                if let Ok(mut mem) = self.perception_memory.lock() {
+                    mem.record_action(
+                        crate::perception::ActionKind::Fill,
+                        handle_id.as_deref().unwrap_or(&selector),
+                    );
+                }
+                let _ = self.tick_paintless(1).await;
+                out.extracted = Some(json!({
+                    "resolved_selector": selector,
+                    "handle": handle_id,
+                }));
+            }
+            #[cfg(feature = "perception")]
+            CrawlStep::SelectNode { target, value } => {
+                let (selector, handle_id, _) = self.resolve_node_target(target)?;
+                let selected = self
+                    .evaluate(&format!(
+                        r#"(() => {{
+                            {DEEP_QUERY_HELPERS_JS}
+                            const el = deepQuerySelector({selector:?});
+                            if (!el) return false;
+                            el.value = {value:?};
+                            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                            el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                            return true;
+                        }})()"#
+                    ))
+                    .await?;
+                if selected != Value::Bool(true) {
+                    return Err(anyhow!("SelectNode target not found: {selector}"));
+                }
+                if let Ok(mut mem) = self.perception_memory.lock() {
+                    mem.record_action(
+                        crate::perception::ActionKind::Select,
+                        handle_id.as_deref().unwrap_or(&selector),
+                    );
+                }
+                let _ = self.tick_paintless(1).await;
+                out.extracted = Some(json!({
+                    "resolved_selector": selector,
+                    "handle": handle_id,
+                }));
+            }
         }
         Ok(out)
+    }
+
+    /// Run native local CPU page perception on the current viewport.
+    ///
+    /// In `FovealCropMode::Auto` (default), stays at true **0 FPS** unless the viewport
+    /// contains icon-only or visually-disabled controls where pixel crops add real signal.
+    #[cfg(feature = "perception")]
+    async fn observe_page_raw(
+        &self,
+        backend: &Arc<dyn crate::perception::PerceptionBackend>,
+        opts: &crate::perception::ObserveOptions,
+        use_temporal: bool,
+    ) -> Result<(
+        crate::perception::PagePerception,
+        crate::perception::RawPerception,
+        crate::perception::ProbeSnapshot,
+    )> {
+        let probe_t0 = Instant::now();
+        let probe_js = crate::perception::build_probe_js(opts.max_nodes.max(1));
+        let raw_val = self.evaluate(&probe_js).await?;
+        let snap: crate::perception::ProbeSnapshot = serde_json::from_value(raw_val)
+            .context("failed to deserialize perception probe snapshot")?;
+        let probe_ms = probe_t0.elapsed().as_secs_f64() * 1000.0;
+
+        let capture_crops = match opts.foveal_crops {
+            crate::perception::FovealCropMode::Always => !snap.atoms.is_empty(),
+            crate::perception::FovealCropMode::Never => false,
+            crate::perception::FovealCropMode::Auto => crate::perception::needs_foveal_crops(&snap),
+        };
+
+        let rgb_frame: Option<(Vec<u8>, u32, u32)> = if capture_crops {
+            match self
+                .capture_screenshot(ScreenshotOptions {
+                    format: ImageFormat::Jpeg(92),
+                    strip_overlays: false,
+                    only_if_overlays: false,
+                    hydrate_blocked_images: true,
+                    full_page: false,
+                    scroll_to: None,
+                    selector_clip: None,
+                    viewport_width: None,
+                    output_width: None,
+                })
+                .await
+            {
+                Ok(jpeg_bytes) if !jpeg_bytes.is_empty() => {
+                    tokio::task::spawn_blocking(move || {
+                        let dec_opts =
+                            DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
+                        let mut decoder =
+                            JpegDecoder::new_with_options(ZCursor::new(&jpeg_bytes), dec_opts);
+                        let rgb = decoder.decode().ok()?;
+                        let (w, h) = decoder.dimensions()?;
+                        Some((rgb, w as u32, h as u32))
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let tel = self.telemetry();
+        let (prev_h, prev_num_nodes, prev_action_kind, prev_target_idx) = if use_temporal {
+            self.perception_memory
+                .lock()
+                .map(|m| {
+                    (
+                        m.prev_h.clone(),
+                        m.prev_num_nodes,
+                        m.prev_action_kind,
+                        m.prev_target_idx,
+                    )
+                })
+                .unwrap_or((None, 0, crate::perception::ActionKind::None, -1))
+        } else {
+            (None, 0, crate::perception::ActionKind::None, -1)
+        };
+
+        let mut snap = snap;
+        let backend_cl = Arc::clone(backend);
+        let opts_cl = opts.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            // Layer 1A: strip invisible Unicode & redact DOM-hidden text nodes before inference.
+            let (stripped_chars, redacted_dom) =
+                crate::perception::sanitize_atoms_unicode_and_dom(&mut snap.atoms);
+
+            // Layer 1B: verify rendered pixel contrast when a viewport RGB frame was captured.
+            let redacted_optical = if opts_cl.optical_anti_ipi {
+                if let Some((ref rgb, w, h)) = rgb_frame {
+                    crate::perception::audit_optical_contrast_rgb(
+                        rgb.as_slice(),
+                        w,
+                        h,
+                        &mut snap.atoms,
+                        snap.vw,
+                        snap.vh,
+                        1.8,
+                    )
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+
+            let frame_ref = rgb_frame.as_ref().map(|(b, w, h)| (b.as_slice(), *w, *h));
+            let infer_in = crate::perception::build_infer_input(
+                &snap,
+                frame_ref,
+                prev_h,
+                prev_num_nodes,
+                prev_action_kind,
+                prev_target_idx,
+            );
+            let num_crops = infer_in.num_crops;
+            let raw_out = backend_cl.infer(&infer_in)?;
+            let mut perception = crate::perception::assemble_perception(
+                backend_cl.as_ref(),
+                &snap,
+                &raw_out,
+                crate::perception::PerceptionMeta {
+                    num_crops,
+                    probe_ms,
+                    main_status_code: tel.main_status_code,
+                    blocked_by: tel.blocked_by,
+                },
+                &opts_cl,
+            );
+            perception.stripped_invisible_chars = stripped_chars;
+            perception.redacted_hidden_nodes = redacted_dom + redacted_optical;
+            Ok::<_, anyhow::Error>((perception, raw_out, snap))
+        })
+        .await?;
+        let (mut perception, raw_out, snap) = res?;
+
+        let trigger_sels: Vec<String> = perception
+            .nodes
+            .iter()
+            .filter(|n| {
+                !n.selector_hint.is_empty()
+                    && (matches!(n.tag.as_str(), "SUMMARY" | "BUTTON" | "A" | "LI")
+                        || matches!(
+                            n.role.as_str(),
+                            "TAB" | "DISCLOSURE_TOGGLE" | "ACTION_BUTTON" | "PRIMARY_CTA"
+                        ))
+            })
+            .map(|n| n.selector_hint.clone())
+            .collect();
+
+        if !trigger_sels.is_empty() {
+            let js = crate::visibility::build_disclosure_hints_js(
+                &trigger_sels,
+                opts.include_disclosures,
+                800,
+            );
+            if let Ok(val) = self.evaluate(&js).await {
+                if let Ok(hints) =
+                    serde_json::from_value::<Vec<crate::perception::DisclosureHint>>(val)
+                {
+                    let (annotated, stripped_disc) =
+                        crate::perception::apply_disclosure_hints(&mut perception.nodes, hints);
+                    if annotated > 0 {
+                        perception.stripped_invisible_chars += stripped_disc;
+                        perception.view_1d = crate::perception::render_view_1d(
+                            &perception.url,
+                            &perception.scene,
+                            perception.temporal_mode,
+                            perception.main_status_code,
+                            &perception.blocked_by,
+                            &perception.nodes,
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok((perception, raw_out, snap))
+    }
+
+    /// Run native local CPU page perception on the current viewport.
+    ///
+    /// In `FovealCropMode::Auto` (default), stays at true **0 FPS** unless the viewport
+    /// contains icon-only or visually-disabled controls where pixel crops add real signal.
+    #[cfg(feature = "perception")]
+    pub async fn observe_page(
+        &self,
+        backend: &Arc<dyn crate::perception::PerceptionBackend>,
+        opts: &crate::perception::ObserveOptions,
+    ) -> Result<crate::perception::PagePerception> {
+        let (perception, raw_out, snap) = self.observe_page_raw(backend, opts, true).await?;
+        if let Ok(mut mem) = self.perception_memory.lock() {
+            mem.record_observation(&raw_out, &snap.atoms, &perception.nodes);
+        }
+        Ok(perception)
+    }
+
+    /// Convenience wrapper using a process-cached `PerceptionEngine` for the configured or default model dir.
+    #[cfg(feature = "perception")]
+    pub async fn observe_page_default(
+        &self,
+        opts: &crate::perception::ObserveOptions,
+    ) -> Result<crate::perception::PagePerception> {
+        let engine = shared_perception_engine(opts.model_dir.as_deref())?;
+        self.observe_page(&engine, opts).await
+    }
+
+    /// Sweep the full document in overlapping paintless viewport bands (`0 FPS` in `Auto` mode
+    /// when no pixel crops are needed), deduplicate sticky/overlapping nodes, and store merged
+    /// global `@n<idx>` handles and `anchor128` embeddings in session memory.
+    #[cfg(feature = "perception")]
+    pub async fn observe_full_page(
+        &self,
+        backend: &Arc<dyn crate::perception::PerceptionBackend>,
+        opts: &crate::perception::FullPageObserveOptions,
+    ) -> Result<crate::perception::FullPagePerception> {
+        let scroller_helper = crate::visibility::DOMINANT_SCROLLER_HELPER_JS;
+        let reveal_sel = crate::visibility::SCROLL_REVEAL_SELECTOR;
+        let metrics = self
+            .evaluate(&format!(
+                r#"(() => {{
+                    {scroller_helper}
+                    const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 1080);
+                    const sc = findDominantScroller();
+                    const sx = sc ? (sc.scrollLeft || 0) : (window.scrollX || 0);
+                    const sy = sc ? (sc.scrollTop || 0) : (window.scrollY || 0);
+                    const dh = sc
+                        ? Math.max(vh, sc.scrollHeight)
+                        : Math.max(vh, document.documentElement ? document.documentElement.scrollHeight : vh);
+                    const hasScrollReveal = Boolean(document.querySelector({reveal_sel:?}));
+                    return {{ sx, sy, vh, dh, useInner: Boolean(sc), hasScrollReveal }};
+                }})()"#
+            ))
+            .await?;
+
+        let init_sx = metrics["sx"].as_f64().unwrap_or(0.0);
+        let init_sy = metrics["sy"].as_f64().unwrap_or(0.0);
+        let vh = metrics["vh"].as_f64().unwrap_or(1080.0).max(1.0);
+        let mut doc_h = metrics["dh"].as_f64().unwrap_or(vh).max(vh);
+        let use_inner = metrics["useInner"].as_bool().unwrap_or(false);
+        let has_scroll_reveal = metrics["hasScrollReveal"].as_bool().unwrap_or(false);
+        if has_scroll_reveal {
+            let _ = self
+                .evaluate(crate::visibility::INSTANT_CSS_TRANSITIONS_JS)
+                .await;
+        }
+        let max_bands = opts.max_bands.max(1);
+        let step = (vh - opts.overlap_px.max(0.0)).max(120.0);
+
+        let scroll_js = |left: f64, top: f64| {
+            if use_inner {
+                format!(
+                    r#"(() => {{
+                        {scroller_helper}
+                        const sc = findDominantScroller();
+                        if (sc) {{
+                            sc.scrollTo({{ left: {left}, top: {top}, behavior: 'instant' }});
+                            sc.dispatchEvent(new Event('scroll'));
+                        }}
+                    }})()"#
+                )
+            } else {
+                format!(
+                    "window.scrollTo({{ left: {left}, top: {top}, behavior: 'instant' }}); window.dispatchEvent(new Event('scroll'));"
+                )
+            }
+        };
+
+        let mut bands = Vec::new();
+        let mut y = 0.0f64;
+
+        for band_idx in 0..max_bands {
+            let max_y = (doc_h - vh).max(0.0);
+            let target_y = y.min(max_y);
+
+            if band_idx > 0 || (init_sy - target_y).abs() > 1.0 || has_scroll_reveal {
+                let _ = self.evaluate(&scroll_js(0.0, target_y)).await;
+                if has_scroll_reveal {
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                }
+                let _ = self
+                    .tick_paintless(if has_scroll_reveal { 3 } else { 2 })
+                    .await;
+                let _ = self
+                    .net_tracker
+                    .wait_quiescent(1, Duration::from_millis(60), Duration::from_millis(300))
+                    .await;
+            }
+
+            let (perception, raw_out, snap) =
+                self.observe_page_raw(backend, &opts.observe, false).await?;
+            let live_dh = (snap.doc_height as f64).max(vh);
+            if live_dh > doc_h {
+                doc_h = live_dh;
+            }
+            let anchors = (0..raw_out.num_nodes)
+                .map(|i| {
+                    raw_out.anchor128
+                        [i * crate::perception::ANCHOR_DIM..(i + 1) * crate::perception::ANCHOR_DIM]
+                        .to_vec()
+                })
+                .collect();
+            let is_submit_flags = snap.atoms.iter().map(|a| a.is_submit).collect();
+
+            bands.push(crate::perception::BandCapture {
+                scroll_y: snap.scroll_y,
+                viewport_height: snap.vh,
+                doc_height: snap.doc_height,
+                perception,
+                anchors,
+                is_submit_flags,
+            });
+
+            if target_y + vh >= doc_h - 2.0 {
+                break;
+            }
+            y = target_y + step;
+        }
+
+        if opts.restore_scroll {
+            let _ = self.evaluate(&scroll_js(init_sx, init_sy)).await;
+            let _ = self.tick_paintless(1).await;
+        }
+
+        let (full, remembered) =
+            crate::perception::merge_band_perceptions(bands, opts.dedup_anchor_score);
+        if let Ok(mut mem) = self.perception_memory.lock() {
+            mem.record_full_page(&remembered);
+        }
+        Ok(full)
+    }
+
+    /// Convenience wrapper using a process-cached `PerceptionEngine` for full-page sweeps.
+    #[cfg(feature = "perception")]
+    pub async fn observe_full_page_default(
+        &self,
+        opts: &crate::perception::FullPageObserveOptions,
+    ) -> Result<crate::perception::FullPagePerception> {
+        let engine = shared_perception_engine(opts.observe.model_dir.as_deref())?;
+        self.observe_full_page(&engine, opts).await
+    }
+
+    /// Execute a parameterized `anthobrowse-workflow-v1` replay at 0 LLM tokens using
+    /// `anchor128` self-healing matching with optional CSS selector fallback and commit gating.
+    #[cfg(feature = "perception")]
+    pub async fn run_workflow(
+        &self,
+        backend: &Arc<dyn crate::perception::PerceptionBackend>,
+        spec: &crate::perception::WorkflowSpec,
+        inputs: &std::collections::HashMap<String, String>,
+    ) -> Result<crate::perception::WorkflowRunResult> {
+        spec.validate()?;
+        let t0 = Instant::now();
+        let mut results = Vec::with_capacity(spec.steps.len());
+        let mut all_ok = true;
+
+        for (step_index, step) in spec.steps.iter().enumerate() {
+            let mut sr = crate::perception::WorkflowStepResult {
+                step_index,
+                action: String::new(),
+                ok: false,
+                resolved_via: None,
+                anchor_score: None,
+                resolved_selector: None,
+                error: None,
+                view_1d: None,
+                visible_blocks: None,
+            };
+
+            let step_res: Result<()> = match step {
+                crate::perception::WorkflowStep::Goto {
+                    url,
+                    ready_selector,
+                } => {
+                    sr.action = "goto".into();
+                    let rendered_url = crate::perception::render_template(url, inputs);
+                    self.goto_ready(&rendered_url, None, ready_selector.as_deref())
+                        .await
+                }
+                crate::perception::WorkflowStep::Observe { options } => {
+                    sr.action = "observe".into();
+                    let p = self.observe_page(backend, options).await?;
+                    sr.view_1d = Some(p.view_1d);
+                    Ok(())
+                }
+                crate::perception::WorkflowStep::ObserveFullPage { options } => {
+                    sr.action = "observe_full_page".into();
+                    let fp = self.observe_full_page(backend, options).await?;
+                    sr.view_1d = Some(fp.view_1d);
+                    Ok(())
+                }
+                crate::perception::WorkflowStep::ExtractVisible { options } => {
+                    sr.action = "extract_visible".into();
+                    let vp = self.extract_visible(options.clone()).await?;
+                    sr.visible_blocks = Some(vp.main_blocks.len());
+                    Ok(())
+                }
+                crate::perception::WorkflowStep::ClickAnchor {
+                    anchor128,
+                    min_score,
+                    min_margin,
+                    fallback_selector,
+                    allow_commit,
+                    ..
+                } => {
+                    sr.action = "click_anchor".into();
+                    let resolved = self.resolve_anchor_or_fallback(
+                        anchor128,
+                        *min_score,
+                        *min_margin,
+                        fallback_selector.as_deref(),
+                    )?;
+                    let sel = resolved.selector;
+                    let handle_id = resolved.handle_id;
+                    let requires_confirm = resolved.requires_confirmation;
+                    sr.resolved_via = Some(resolved.via);
+                    sr.anchor_score = resolved.score;
+                    sr.resolved_selector = Some(sel.clone());
+                    if requires_confirm && !allow_commit {
+                        Err(anyhow!(
+                            "Commit gate blocked workflow click on {sel} (set allow_commit: true to authorize)"
+                        ))
+                    } else {
+                        let clicked = self
+                            .evaluate(&format!(
+                                r#"(() => {{
+                                    {DEEP_QUERY_HELPERS_JS}
+                                    const el = deepQuerySelector({sel:?});
+                                    if (!el) return false;
+                                    el.scrollIntoView({{ behavior: 'instant', block: 'center' }});
+                                    el.focus?.();
+                                    el.click();
+                                    return true;
+                                }})()"#
+                            ))
+                            .await?;
+                        if clicked != Value::Bool(true) {
+                            Err(anyhow!("workflow click target not found: {sel}"))
+                        } else {
+                            if let Ok(mut mem) = self.perception_memory.lock() {
+                                mem.record_action(
+                                    crate::perception::ActionKind::Click,
+                                    handle_id.as_deref().unwrap_or(&sel),
+                                );
+                            }
+                            let _ = self.tick_paintless(2).await;
+                            Ok(())
+                        }
+                    }
+                }
+                crate::perception::WorkflowStep::FillAnchor {
+                    anchor128,
+                    value_template,
+                    min_score,
+                    min_margin,
+                    fallback_selector,
+                    ..
+                } => {
+                    sr.action = "fill_anchor".into();
+                    let value = crate::perception::render_template(value_template, inputs);
+                    let resolved = self.resolve_anchor_or_fallback(
+                        anchor128,
+                        *min_score,
+                        *min_margin,
+                        fallback_selector.as_deref(),
+                    )?;
+                    let sel = resolved.selector;
+                    let handle_id = resolved.handle_id;
+                    sr.resolved_via = Some(resolved.via);
+                    sr.anchor_score = resolved.score;
+                    sr.resolved_selector = Some(sel.clone());
+                    let filled = self
+                        .evaluate(&format!(
+                            r#"(() => {{
+                                {DEEP_QUERY_HELPERS_JS}
+                                const el = deepQuerySelector({sel:?});
+                                if (!el) return false;
+                                el.focus?.();
+                                const proto = el.tagName === 'TEXTAREA'
+                                    ? HTMLTextAreaElement.prototype
+                                    : HTMLInputElement.prototype;
+                                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                                if (setter) setter.call(el, {value:?});
+                                else el.value = {value:?};
+                                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                                el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                                return true;
+                            }})()"#
+                        ))
+                        .await?;
+                    if filled != Value::Bool(true) {
+                        Err(anyhow!("workflow fill target not found: {sel}"))
+                    } else {
+                        if let Ok(mut mem) = self.perception_memory.lock() {
+                            mem.record_action(
+                                crate::perception::ActionKind::Fill,
+                                handle_id.as_deref().unwrap_or(&sel),
+                            );
+                        }
+                        let _ = self.tick_paintless(1).await;
+                        Ok(())
+                    }
+                }
+                crate::perception::WorkflowStep::SelectAnchor {
+                    anchor128,
+                    value_template,
+                    min_score,
+                    min_margin,
+                    fallback_selector,
+                    ..
+                } => {
+                    sr.action = "select_anchor".into();
+                    let value = crate::perception::render_template(value_template, inputs);
+                    let resolved = self.resolve_anchor_or_fallback(
+                        anchor128,
+                        *min_score,
+                        *min_margin,
+                        fallback_selector.as_deref(),
+                    )?;
+                    let sel = resolved.selector;
+                    let handle_id = resolved.handle_id;
+                    sr.resolved_via = Some(resolved.via);
+                    sr.anchor_score = resolved.score;
+                    sr.resolved_selector = Some(sel.clone());
+                    let selected = self
+                        .evaluate(&format!(
+                            r#"(() => {{
+                                {DEEP_QUERY_HELPERS_JS}
+                                const el = deepQuerySelector({sel:?});
+                                if (!el) return false;
+                                el.value = {value:?};
+                                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                                el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                                return true;
+                            }})()"#
+                        ))
+                        .await?;
+                    if selected != Value::Bool(true) {
+                        Err(anyhow!("workflow select target not found: {sel}"))
+                    } else {
+                        if let Ok(mut mem) = self.perception_memory.lock() {
+                            mem.record_action(
+                                crate::perception::ActionKind::Select,
+                                handle_id.as_deref().unwrap_or(&sel),
+                            );
+                        }
+                        let _ = self.tick_paintless(1).await;
+                        Ok(())
+                    }
+                }
+            };
+
+            match step_res {
+                Ok(()) => sr.ok = true,
+                Err(e) => {
+                    sr.ok = false;
+                    sr.error = Some(e.to_string());
+                    all_ok = false;
+                    results.push(sr);
+                    break;
+                }
+            }
+            results.push(sr);
+        }
+
+        let steps_executed = results.len();
+        Ok(crate::perception::WorkflowRunResult {
+            name: spec.name.clone(),
+            ok: all_ok,
+            steps_executed,
+            total_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+            steps: results,
+        })
+    }
+
+    #[cfg(feature = "perception")]
+    pub async fn run_workflow_default(
+        &self,
+        spec: &crate::perception::WorkflowSpec,
+        inputs: &std::collections::HashMap<String, String>,
+        model_dir: Option<&std::path::Path>,
+    ) -> Result<crate::perception::WorkflowRunResult> {
+        let engine = shared_perception_engine(model_dir)?;
+        self.run_workflow(&engine, spec, inputs).await
+    }
+
+    #[cfg(feature = "perception")]
+    fn resolve_anchor_or_fallback(
+        &self,
+        anchor128: &[f32],
+        min_score: f32,
+        min_margin: f32,
+        fallback_selector: Option<&str>,
+    ) -> Result<ResolvedAnchor> {
+        if let Ok(mem) = self.perception_memory.lock() {
+            if let Some((idx, score)) = mem.find_anchor_match(anchor128, min_score, min_margin) {
+                let node = &mem.last_nodes[idx];
+                return Ok(ResolvedAnchor {
+                    selector: node.selector_hint.clone(),
+                    handle_id: Some(format!("@n{idx}")),
+                    requires_confirmation: node.requires_confirmation,
+                    via: "anchor128".to_string(),
+                    score: Some((score * 1000.0).round() / 1000.0),
+                });
+            }
+            if let Some(sel) = fallback_selector {
+                let req_confirm = mem
+                    .last_nodes
+                    .iter()
+                    .find(|n| n.selector_hint == sel)
+                    .map(|n| n.requires_confirmation)
+                    .unwrap_or(false);
+                return Ok(ResolvedAnchor {
+                    selector: sel.to_string(),
+                    handle_id: None,
+                    requires_confirmation: req_confirm,
+                    via: "fallback_selector".to_string(),
+                    score: None,
+                });
+            }
+        }
+        Err(anyhow!(
+            "no unambiguous anchor128 match and no fallback_selector provided"
+        ))
+    }
+
+    /// Resolve a `NodeTarget` (`@n<idx>`, CSS selector, or `anchor128`) against session memory.
+    #[cfg(feature = "perception")]
+    pub fn resolve_node_target(
+        &self,
+        target: &crate::perception::NodeTarget,
+    ) -> Result<(String, Option<String>, bool)> {
+        let mem = self
+            .perception_memory
+            .lock()
+            .map_err(|_| anyhow!("perception_memory mutex poisoned"))?;
+        match target {
+            crate::perception::NodeTarget::Handle { id } => {
+                let idx: usize = id
+                    .strip_prefix("@n")
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| anyhow!("invalid perception handle: {id}"))?;
+                let node = mem
+                    .last_nodes
+                    .get(idx)
+                    .ok_or_else(|| anyhow!("perception handle out of range: {id}"))?;
+                Ok((
+                    node.selector_hint.clone(),
+                    Some(id.clone()),
+                    node.requires_confirmation,
+                ))
+            }
+            crate::perception::NodeTarget::Selector { selector } => {
+                let req_confirm = mem
+                    .last_nodes
+                    .iter()
+                    .find(|n| n.selector_hint == *selector)
+                    .map(|n| n.requires_confirmation)
+                    .unwrap_or(false);
+                Ok((selector.clone(), None, req_confirm))
+            }
+            crate::perception::NodeTarget::Anchor {
+                embedding,
+                min_score,
+                min_margin,
+            } => {
+                let (idx, _score) = mem
+                    .find_anchor_match(embedding, *min_score, *min_margin)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "no unambiguous anchor128 match (min_score={min_score}, min_margin={min_margin})"
+                        )
+                    })?;
+                let node = &mem.last_nodes[idx];
+                Ok((
+                    node.selector_hint.clone(),
+                    Some(format!("@n{idx}")),
+                    node.requires_confirmation,
+                ))
+            }
+        }
+    }
+
+    /// Look up the CSS selector hint of the most recent `@n<idx>` handle.
+    #[cfg(feature = "perception")]
+    pub fn selector_for_handle(&self, handle: &str) -> Option<String> {
+        let idx: usize = handle.strip_prefix("@n")?.parse().ok()?;
+        let mem = self.perception_memory.lock().ok()?;
+        mem.last_nodes.get(idx).map(|n| n.selector_hint.clone())
+    }
+
+    /// Self-healing lookup: find the closest live node to a saved 128-D `anchor128` embedding.
+    #[cfg(feature = "perception")]
+    pub fn find_anchor(
+        &self,
+        target_anchor: &[f32],
+        min_score: f32,
+        min_margin: f32,
+    ) -> Option<(String, String, f32)> {
+        let mem = self.perception_memory.lock().ok()?;
+        let (idx, score) = mem.find_anchor_match(target_anchor, min_score, min_margin)?;
+        let selector = mem.last_nodes.get(idx)?.selector_hint.clone();
+        Some((format!("@n{idx}"), selector, score))
     }
 
     pub async fn close(mut self) -> Result<()> {
@@ -2466,7 +3371,56 @@ fn step_action_name(step: &CrawlStep) -> &'static str {
         CrawlStep::QueryVisibility { .. } => "query_visibility",
         CrawlStep::Evaluate { .. } => "evaluate",
         CrawlStep::CaptureScreenshot { .. } => "capture_screenshot",
+        #[cfg(feature = "perception")]
+        CrawlStep::ObservePage { .. } => "observe_page",
+        #[cfg(feature = "perception")]
+        CrawlStep::ObserveFullPage { .. } => "observe_full_page",
+        #[cfg(feature = "perception")]
+        CrawlStep::ClickNode { .. } => "click_node",
+        #[cfg(feature = "perception")]
+        CrawlStep::FillNode { .. } => "fill_node",
+        #[cfg(feature = "perception")]
+        CrawlStep::SelectNode { .. } => "select_node",
     }
+}
+
+#[cfg(feature = "perception")]
+fn shared_perception_engine(
+    model_dir: Option<&std::path::Path>,
+) -> Result<Arc<dyn crate::perception::PerceptionBackend>> {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<dyn crate::perception::PerceptionBackend>>>> =
+        OnceLock::new();
+
+    let resolved_dir = match model_dir {
+        Some(p) => p.to_path_buf(),
+        None => crate::perception::default_model_dir().ok_or_else(|| {
+            anyhow!(
+                "Perception model directory not found. Set ANTHOBROWSE_MODEL_DIR or pass model_dir (or place files in ~/.anthobrowse/models)."
+            )
+        })?,
+    };
+
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(existing) = guard.get(&resolved_dir) {
+            return Ok(Arc::clone(existing));
+        }
+    }
+
+    let cfg = crate::perception::PerceptionConfig {
+        model_dir: resolved_dir.clone(),
+        ..Default::default()
+    };
+    let loaded: Arc<dyn crate::perception::PerceptionBackend> =
+        Arc::new(crate::perception::PerceptionEngine::load(&cfg)?);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(resolved_dir, Arc::clone(&loaded));
+    }
+    Ok(loaded)
 }
 
 const DETECT_BLOCK_JS: &str = r#"(() => {

@@ -39,3 +39,19 @@ jobs:
         run: cargo test --lib
       - name: Release build
         run: cargo build --release
+
+  perception-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (perception)
+        run: cargo clippy --all-targets --features perception -- -D warnings
+      - name: Unit & harness tests (perception, no weights required)
+        run: cargo test --features perception --test perception_integration
+      - name: Build check (perception)
+        run: cargo check --all-targets --features perception
+

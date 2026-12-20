@@ -19,18 +19,97 @@ async fn main() -> Result<()> {
         "serve" => run_serve_cli(&args[1..]).await,
         "crawl" => run_crawl_cli(&args[1..]).await,
         "batch" => run_batch_cli(&args[1..]).await,
+        #[cfg(feature = "perception")]
+        "replay" => run_replay_cli(&args[1..]).await,
         "verify" => {
             bail!("The self-verification suite is an example target to keep CLI release builds fast.\nRun: cargo run --release --example verify");
         }
         _ => {
             println!("Usage:");
             println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--workers 2] [--recycle-every 500] [--max-contexts-per-worker 4] [--js-max-heap-mb 256] [--headed] [--display :99] [--chrome-bin <path>]");
-            println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--force-dynamic] [--accelerate-timers] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--viewport-width <px>] [--output-width <px>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--force-dynamic] [--accelerate-timers] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--viewport-width <px>] [--output-width <px>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>] [--perceive] [--perceive-full-page] [--max-bands <N>] [--perceive-crops <auto|always|never>] [--perceive-no-crops] [--include-disclosures] [--model-dir <path>]");
+            #[cfg(feature = "perception")]
+            println!("  anthobrowse replay <workflow.json> [--input '<json>'] [--model-dir <path>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
             println!("  anthobrowse batch [urls.txt] [--workers 2] [--concurrency 16] [--recycle-every 40] [--screenshots 4]");
             println!("  cargo run --release --example verify");
             Ok(())
         }
     }
+}
+
+#[cfg(feature = "perception")]
+async fn run_replay_cli(args: &[String]) -> Result<()> {
+    let mut workflow_path: Option<std::path::PathBuf> = None;
+    let mut inputs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut model_dir: Option<std::path::PathBuf> = None;
+    let mut proxy_raw: Option<String> = None;
+    let mut headed = false;
+    let mut display: Option<String> = None;
+    let mut chrome_bin: Option<std::path::PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" if i + 1 < args.len() => {
+                inputs = serde_json::from_str(&args[i + 1])
+                    .with_context(|| "invalid JSON for --input")?;
+                i += 1;
+            }
+            "--model-dir" if i + 1 < args.len() => {
+                model_dir = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--proxy" if i + 1 < args.len() => {
+                proxy_raw = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--headed" => headed = true,
+            "--display" if i + 1 < args.len() => {
+                display = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--chrome-bin" if i + 1 < args.len() => {
+                chrome_bin = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            arg if !arg.starts_with('-') && workflow_path.is_none() => {
+                workflow_path = Some(std::path::PathBuf::from(arg));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let wf_path = workflow_path.context("Missing <workflow.json> for `anthobrowse replay`")?;
+    let spec = anthobrowse::WorkflowSpec::load_from_file(&wf_path)?;
+    let engine = AnthoEngine::launch(EngineConfig {
+        binary_path: chrome_bin,
+        browser_mode: if headed {
+            BrowserMode::HeadedChrome { display }
+        } else {
+            BrowserMode::HeadlessShell0Fps
+        },
+        ..Default::default()
+    })
+    .await?;
+
+    let proxy = proxy_raw.as_deref().map(UpstreamProxy::parse).transpose()?;
+    let session = engine
+        .new_session(SessionOptions {
+            proxy,
+            ..Default::default()
+        })
+        .await?;
+
+    let res = session
+        .run_workflow_default(&spec, &inputs, model_dir.as_deref())
+        .await?;
+    let _ = session.close().await;
+    println!("{}", serde_json::to_string_pretty(&res)?);
+    if !res.ok {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 async fn run_batch_cli(args: &[String]) -> Result<()> {
@@ -195,6 +274,18 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     let mut headed = false;
     let mut display: Option<String> = None;
     let mut chrome_bin: Option<std::path::PathBuf> = None;
+    #[cfg(feature = "perception")]
+    let mut perceive_enabled = false;
+    #[cfg(feature = "perception")]
+    let mut perceive_full_page = false;
+    #[cfg(feature = "perception")]
+    let mut perceive_max_bands: usize = 8;
+    #[cfg(feature = "perception")]
+    let mut perceive_crops = anthobrowse::FovealCropMode::Auto;
+    #[cfg(feature = "perception")]
+    let mut perceive_include_disclosures = false;
+    #[cfg(feature = "perception")]
+    let mut perceive_model_dir: Option<std::path::PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -266,6 +357,46 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
             }
             "--chrome-bin" if i + 1 < args.len() => {
                 chrome_bin = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            #[cfg(feature = "perception")]
+            "--perceive" => perceive_enabled = true,
+            #[cfg(feature = "perception")]
+            "--perceive-full-page" => {
+                perceive_enabled = true;
+                perceive_full_page = true;
+            }
+            #[cfg(feature = "perception")]
+            "--max-bands" if i + 1 < args.len() => {
+                if let Ok(n) = args[i + 1].parse::<usize>() {
+                    perceive_max_bands = n.max(1);
+                }
+                i += 1;
+            }
+            #[cfg(feature = "perception")]
+            "--perceive-no-crops" => {
+                perceive_enabled = true;
+                perceive_crops = anthobrowse::FovealCropMode::Never;
+            }
+            #[cfg(feature = "perception")]
+            "--perceive-crops" if i + 1 < args.len() => {
+                perceive_enabled = true;
+                perceive_crops = match args[i + 1].to_ascii_lowercase().as_str() {
+                    "always" => anthobrowse::FovealCropMode::Always,
+                    "never" | "none" | "off" => anthobrowse::FovealCropMode::Never,
+                    _ => anthobrowse::FovealCropMode::Auto,
+                };
+                i += 1;
+            }
+            #[cfg(feature = "perception")]
+            "--include-disclosures" => {
+                perceive_enabled = true;
+                perceive_include_disclosures = true;
+            }
+            #[cfg(feature = "perception")]
+            "--model-dir" if i + 1 < args.len() => {
+                perceive_enabled = true;
+                perceive_model_dir = Some(std::path::PathBuf::from(&args[i + 1]));
                 i += 1;
             }
             arg if !arg.starts_with('-') && url.is_none() => url = Some(arg.to_string()),
@@ -357,6 +488,31 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
         None
     };
 
+    #[cfg(feature = "perception")]
+    let (perception_out, full_page_out) = if perceive_enabled {
+        let obs_opts = anthobrowse::ObserveOptions {
+            foveal_crops: perceive_crops,
+            include_disclosures: perceive_include_disclosures,
+            model_dir: perceive_model_dir,
+            ..Default::default()
+        };
+        if perceive_full_page {
+            let fp = session
+                .observe_full_page_default(&anthobrowse::FullPageObserveOptions {
+                    observe: obs_opts,
+                    max_bands: perceive_max_bands,
+                    ..Default::default()
+                })
+                .await?;
+            (None, Some(fp))
+        } else {
+            let p = session.observe_page_default(&obs_opts).await?;
+            (Some(p), None)
+        }
+    } else {
+        (None, None)
+    };
+
     let saved_screenshot = match screenshot_path {
         Some(path) => {
             let bytes = session
@@ -387,7 +543,8 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     let telemetry = session.telemetry();
     session.close().await?;
 
-    let output = json!({
+    #[cfg_attr(not(feature = "perception"), allow(unused_mut))]
+    let mut output = json!({
         "url": target_url,
         "title": title,
         "telemetry": telemetry,
@@ -398,6 +555,14 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
         "captured_responses": captured_responses,
         "screenshot": saved_screenshot,
     });
+    #[cfg(feature = "perception")]
+    if let Some(p) = perception_out {
+        output["perception"] = serde_json::to_value(p)?;
+    }
+    #[cfg(feature = "perception")]
+    if let Some(fp) = full_page_out {
+        output["full_page_perception"] = serde_json::to_value(fp)?;
+    }
     println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(())
 }
