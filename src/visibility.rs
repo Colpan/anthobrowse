@@ -1648,3 +1648,196 @@ pub const STRIP_TRANSIENT_OVERLAYS_JS: &str = r#"(() => {
   if (document.body) document.body.style.setProperty('overflow', 'visible', 'important');
   return toHide.size;
 })()"#;
+
+/// Shared CSS selector for common scroll-reveal libraries (`WOW.js`, `AOS`, `SAL`, etc.).
+pub const SCROLL_REVEAL_SELECTOR: &str =
+    ".wow, [data-aos], [data-sal], [data-scroll], [data-animate], .aos-init, .scroll-reveal";
+
+/// Injects an instant-duration stylesheet so CSS transitions and scroll-reveal animations
+/// finish immediately during 0-FPS sweeps instead of remaining stuck mid-fade.
+pub const INSTANT_CSS_TRANSITIONS_JS: &str = r#"(() => {
+  if (!document.getElementById('__anthobrowse_instant_css')) {
+    const st = document.createElement('style');
+    st.id = '__anthobrowse_instant_css';
+    st.textContent = '*, *::before, *::after { transition-duration: 0.001s !important; transition-delay: 0s !important; animation-duration: 0.001s !important; animation-delay: 0s !important; scroll-behavior: auto !important; }';
+    (document.head || document.documentElement).appendChild(st);
+  }
+})()"#;
+
+/// Reusable read-only JS helper that detects the dominant inner vertical scroll container
+/// when `documentElement.scrollHeight` does not scroll (e.g., Canva embeds, Notion, dashboards).
+pub const DOMINANT_SCROLLER_HELPER_JS: &str = r#"
+  const findDominantScroller = () => {
+    const vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1920);
+    const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 1080);
+    const winDh = Math.max(
+      vh,
+      document.documentElement ? document.documentElement.scrollHeight : vh,
+      document.body ? document.body.scrollHeight : vh
+    );
+    if (winDh > vh + 40) return null;
+    let bestEl = null, bestScore = 0;
+    for (const el of document.querySelectorAll('div, main, section, article')) {
+      const ch = el.clientHeight, sh = el.scrollHeight;
+      if (ch < vh * 0.4 || el.clientWidth < vw * 0.3 || sh <= ch + 80) continue;
+      const oy = getComputedStyle(el).overflowY;
+      if (oy !== 'auto' && oy !== 'scroll' && oy !== 'overlay') continue;
+      const score = sh * el.clientWidth;
+      if (score > bestScore) { bestScore = score; bestEl = el; }
+    }
+    return bestEl;
+  };
+"#;
+
+/// Build a zero-mutation JS snippet that checks a list of visible trigger selectors using
+/// Anthobrowse's disclosure rules (`details`, tabs, `aria-controls`, `aria-expanded`,
+/// `data-bs-target`, accordion siblings, non-form info modals) and reports compact metadata
+/// (and optional capped text) for any collapsed/hidden panel already present in the DOM.
+pub fn build_disclosure_hints_js(
+    selectors: &[String],
+    include_text: bool,
+    max_panel_text: usize,
+) -> String {
+    let sels_json = serde_json::to_string(selectors).unwrap_or_else(|_| "[]".to_string());
+    let inc = if include_text { "true" } else { "false" };
+    format!(
+        r#"(() => {{
+  {DEEP_QUERY_HELPERS_JS}
+  const SELECTORS = {sels_json};
+  const INCLUDE_TEXT = {inc};
+  const MAX_TEXT = {max_panel_text};
+  const READ_MORE_RE = /^(?:read\s+more|show\s+more|view\s+more|see\s+more|more\s+details|view\s+all)(?:\s*[»›>+.\u2026]+)?$/i;
+  const COOKIE_RE = /\b(?:cookie|consent|gdpr|privacy\s+preference|accept\s+all|reject\s+all|manage\s+preferences)\b/i;
+
+  const isCollapsed = (el) => {{
+    if (!el || el.nodeType !== 1) return false;
+    const s = getComputedStyle(el);
+    if (s.display === 'none' || el.hasAttribute('hidden')) return true;
+    if (s.visibility === 'hidden' || s.visibility === 'collapse') return true;
+    if (parseFloat(s.opacity || '1') <= 0.01) return true;
+    const oy = s.overflowY || s.overflow;
+    const r = el.getBoundingClientRect();
+    return ['hidden', 'clip'].includes(oy) && r.height <= 1.5;
+  }};
+
+  const isNonFormModal = (el) => {{
+    if (el.querySelector('form, input:not([type="hidden"]), textarea, select')) return false;
+    const idCls = (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '');
+    const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (txt.length < 15) return false;
+    return !COOKIE_RE.test(idCls + ' ' + txt.slice(0, 300));
+  }};
+
+  const resolveById = (anchor, id) => {{
+    if (!id) return null;
+    const rn = anchor.getRootNode && anchor.getRootNode();
+    if (rn && typeof rn.getElementById === 'function') {{
+      const hit = rn.getElementById(id);
+      if (hit) return hit;
+    }}
+    return document.getElementById(id);
+  }};
+
+  const cleanPanelText = (el) => {{
+    let out = '';
+    const collect = (node) => {{
+      for (const ch of node.childNodes) {{
+        if (ch.nodeType === 3) out += ch.textContent || '';
+        else if (ch.nodeType === 1) {{
+          const t = (ch.tagName || '').toUpperCase();
+          if (t === 'SCRIPT' || t === 'STYLE' || t === 'NOSCRIPT' || t === 'SVG' || t === 'TEMPLATE') continue;
+          if (t === 'BR') {{ out += ' '; continue; }}
+          const isBlk = t === 'DIV' || t === 'P' || t === 'LI' || t === 'TD' || t === 'TH' || /^H[1-6]$/.test(t);
+          if (isBlk && out && /\S$/.test(out)) out += ' ';
+          collect(ch);
+          if (isBlk && out && /\S$/.test(out)) out += ' ';
+        }}
+      }}
+    }};
+    collect(el);
+    return out.replace(/\s+/g, ' ').trim();
+  }};
+
+  const out = [];
+  for (const sel of SELECTORS) {{
+    if (!sel) continue;
+    const el = deepQuerySelector(sel);
+    if (!el) continue;
+    const tag = (el.tagName || '').toUpperCase();
+    const role = String(el.getAttribute('role') || '').toLowerCase();
+    const bsToggle = String(el.getAttribute('data-bs-toggle') || el.getAttribute('data-toggle') || '').toLowerCase();
+    const ariaPopup = String(el.getAttribute('aria-haspopup') || '').toLowerCase();
+    if (['dropdown', 'tooltip', 'popover', 'offcanvas'].includes(bsToggle) || ariaPopup === 'menu') continue;
+
+    let panel = null;
+    let kind = '';
+
+    if (tag === 'SUMMARY' && el.parentElement && el.parentElement.tagName === 'DETAILS' && !el.parentElement.open) {{
+      panel = el.parentElement;
+      kind = 'details';
+    }} else {{
+      const isTab = role === 'tab' || bsToggle === 'tab' || bsToggle === 'pill';
+      const isCollapse = el.hasAttribute('aria-expanded') || bsToggle === 'collapse';
+      const isModalTrig = bsToggle === 'modal' || /\bopen-modal\b/i.test(String(el.className || ''));
+
+      const ids = [];
+      const ac = el.getAttribute('aria-controls');
+      if (ac) for (const tok of ac.trim().split(/\s+/)) if (tok) ids.push(tok);
+      for (const attr of ['data-bs-target', 'data-target', 'href']) {{
+        const v = el.getAttribute(attr);
+        if (v && v.startsWith('#') && v.length > 1) ids.push(v.slice(1));
+      }}
+      for (const tid of ids) {{
+        const tgt = resolveById(el, tid);
+        if (tgt && tgt !== el && !tgt.contains(el) && isCollapsed(tgt)) {{
+          const mRole = String(tgt.getAttribute('role') || '').toLowerCase();
+          const isModal = isModalTrig || mRole === 'dialog' || mRole === 'alertdialog' || tgt.getAttribute('aria-modal') === 'true' || /\bmodal\b/i.test(String(tgt.className || ''));
+          if (isModal && !isNonFormModal(tgt)) continue;
+          panel = tgt;
+          kind = isModal ? 'modal' : (isTab ? 'tab' : 'collapse');
+          break;
+        }}
+      }}
+      if (!panel && (isCollapse || isTab)) {{
+        let sib = el.nextElementSibling;
+        if (!sib && el.parentElement && (/^H[1-6]$|^DT$/.test(el.parentElement.tagName) || el.parentElement.childElementCount === 1)) {{
+          sib = el.parentElement.nextElementSibling;
+        }}
+        if (sib && !['BUTTON', 'A', 'INPUT', 'SELECT'].includes(sib.tagName) && isCollapsed(sib)) {{
+          panel = sib;
+          kind = isTab ? 'tab' : 'collapse';
+        }}
+      }}
+      if (!panel && (tag === 'BUTTON' || tag === 'A' || role === 'button')) {{
+        const label = (el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+        if (label && READ_MORE_RE.test(label)) {{
+          const sib = el.nextElementSibling || (el.parentElement ? el.parentElement.nextElementSibling : null);
+          if (sib && !['BUTTON', 'A', 'INPUT', 'SELECT'].includes(sib.tagName) && isCollapsed(sib)) {{
+            panel = sib;
+            kind = 'collapse';
+          }}
+        }}
+      }}
+    }}
+
+    if (!panel) continue;
+    const rawText = kind === 'details'
+      ? cleanPanelText(panel).replace(cleanPanelText(el), '').trim()
+      : cleanPanelText(panel);
+    if (rawText.length < 2) continue;
+    const items = panel.querySelectorAll('li, tr, [role="option"], [role="listitem"], article').length;
+    const entry = {{
+      selector: sel,
+      kind,
+      panel_chars: rawText.length,
+      panel_items: items,
+    }};
+    if (INCLUDE_TEXT) {{
+      entry.panel_text = rawText.slice(0, MAX_TEXT);
+    }}
+    out.push(entry);
+  }}
+  return out;
+}})()"#
+    )
+}

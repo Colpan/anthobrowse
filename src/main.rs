@@ -19,18 +19,249 @@ async fn main() -> Result<()> {
         "serve" => run_serve_cli(&args[1..]).await,
         "crawl" => run_crawl_cli(&args[1..]).await,
         "batch" => run_batch_cli(&args[1..]).await,
+        #[cfg(feature = "decision")]
+        "investigate" => run_investigate_cli(&args[1..]).await,
         "verify" => {
             bail!("The self-verification suite is an example target to keep CLI release builds fast.\nRun: cargo run --release --example verify");
         }
         _ => {
             println!("Usage:");
             println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--workers 2] [--recycle-every 500] [--max-contexts-per-worker 4] [--js-max-heap-mb 256] [--headed] [--display :99] [--chrome-bin <path>]");
-            println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--force-dynamic] [--accelerate-timers] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--viewport-width <px>] [--output-width <px>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--actions] [--force-dynamic] [--accelerate-timers] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--viewport-width <px>] [--output-width <px>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
+            #[cfg(feature = "decision")]
+            println!("  anthobrowse investigate [<url> | --batch <urls.txt>] [--goal <text>] [--check <id=question>]... [--checks-file <checks.json>] [--extract <prompt>] [--extract-schema <schema.json>] [--extract-model gemini-flash-lite-latest] [--max-steps 6] [--concurrency 4] [--workers 2] [--max-contexts-per-worker 4] [--rpm <N>] [--tpm <N>] [--max-tokens <N>] [--timeout-ms <ms>] [--no-backtrack] [--no-multimodal] [--no-xhr] [--model gemini-decision-2] [--proxy <url>] [--out <report.json>] [--headed] [--display :99] [--chrome-bin <path>]");
             println!("  anthobrowse batch [urls.txt] [--workers 2] [--concurrency 16] [--recycle-every 40] [--screenshots 4]");
             println!("  cargo run --release --example verify");
             Ok(())
         }
     }
+}
+
+#[cfg(feature = "decision")]
+async fn run_investigate_cli(args: &[String]) -> Result<()> {
+    let mut url: Option<String> = None;
+    let mut batch_file: Option<String> = None;
+    let mut goal: Option<String> = None;
+    let mut checks: Vec<anthobrowse::AuditCheck> = Vec::new();
+    let mut extract_prompt: Option<String> = None;
+    let mut extract_schema_path: Option<String> = None;
+    let mut extract_model = anthobrowse::decision::DEFAULT_EXTRACTION_MODEL.to_string();
+    let mut max_steps = 6usize;
+    let mut concurrency = 4usize;
+    let mut workers = 2usize;
+    let mut max_contexts_per_worker = 4usize;
+    let mut rpm: Option<u32> = None;
+    let mut tpm: Option<u64> = None;
+    let mut max_input_tokens: Option<u64> = None;
+    let mut max_wall_time_ms: Option<u64> = None;
+    let mut enable_backtracking = true;
+    let mut multimodal_fallback = true;
+    let mut capture_xhr_json = true;
+    let mut model: Option<String> = None;
+    let mut proxy_raw: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut headed = false;
+    let mut display: Option<String> = None;
+    let mut chrome_bin: Option<std::path::PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--batch" if i + 1 < args.len() => {
+                batch_file = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--goal" if i + 1 < args.len() => {
+                goal = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--check" if i + 1 < args.len() => {
+                let raw = &args[i + 1];
+                let (id, q) = raw
+                    .split_once('=')
+                    .or_else(|| raw.split_once(':'))
+                    .with_context(|| {
+                        format!("--check expects `<id>=<yes/no question>`, got: {raw}")
+                    })?;
+                checks.push(anthobrowse::AuditCheck::yes_no(id.trim(), q.trim()));
+                i += 1;
+            }
+            "--checks-file" if i + 1 < args.len() => {
+                let txt = std::fs::read_to_string(&args[i + 1])
+                    .with_context(|| format!("failed to read --checks-file {}", args[i + 1]))?;
+                let mut loaded: Vec<anthobrowse::AuditCheck> = serde_json::from_str(&txt)
+                    .with_context(|| "invalid JSON array of AuditCheck in --checks-file")?;
+                checks.append(&mut loaded);
+                i += 1;
+            }
+            "--extract" if i + 1 < args.len() => {
+                extract_prompt = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--extract-schema" if i + 1 < args.len() => {
+                extract_schema_path = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--extract-model" if i + 1 < args.len() => {
+                extract_model = args[i + 1].clone();
+                i += 1;
+            }
+            "--max-steps" if i + 1 < args.len() => {
+                max_steps = args[i + 1].parse().unwrap_or(6);
+                i += 1;
+            }
+            "--concurrency" | "-c" if i + 1 < args.len() => {
+                concurrency = args[i + 1].parse().unwrap_or(4);
+                i += 1;
+            }
+            "--workers" if i + 1 < args.len() => {
+                workers = args[i + 1].parse().unwrap_or(2);
+                i += 1;
+            }
+            "--max-contexts-per-worker" if i + 1 < args.len() => {
+                max_contexts_per_worker = args[i + 1].parse().unwrap_or(4);
+                i += 1;
+            }
+            "--rpm" if i + 1 < args.len() => {
+                rpm = args[i + 1].parse().ok();
+                i += 1;
+            }
+            "--tpm" if i + 1 < args.len() => {
+                tpm = args[i + 1].parse().ok();
+                i += 1;
+            }
+            "--max-tokens" if i + 1 < args.len() => {
+                max_input_tokens = args[i + 1].parse().ok();
+                i += 1;
+            }
+            "--timeout-ms" if i + 1 < args.len() => {
+                max_wall_time_ms = args[i + 1].parse().ok();
+                i += 1;
+            }
+            "--no-backtrack" => enable_backtracking = false,
+            "--no-multimodal" => multimodal_fallback = false,
+            "--no-xhr" => capture_xhr_json = false,
+            "--model" if i + 1 < args.len() => {
+                model = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--proxy" if i + 1 < args.len() => {
+                proxy_raw = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--out" if i + 1 < args.len() => {
+                out_path = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--headed" => headed = true,
+            "--display" if i + 1 < args.len() => {
+                display = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--chrome-bin" if i + 1 < args.len() => {
+                chrome_bin = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            arg if !arg.starts_with('-') && url.is_none() => url = Some(arg.to_string()),
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let default_goal = goal.unwrap_or_default();
+    let targets: Vec<(String, String)> = if let Some(path) = batch_file {
+        let content = std::fs::read_to_string(&path)
+            .with_context(|| format!("failed to read batch file {path}"))?;
+        let mut list = Vec::new();
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((u, g)) = trimmed.split_once('\t') {
+                list.push((u.trim().to_string(), g.trim().to_string()));
+            } else if !default_goal.is_empty() || !checks.is_empty() {
+                list.push((trimmed.to_string(), default_goal.clone()));
+            } else {
+                bail!(
+                    "Batch line missing tab-separated goal and no --goal or --check given: {trimmed}"
+                );
+            }
+        }
+        list
+    } else {
+        let u = url.context("Missing <url> or --batch <urls.txt> for `anthobrowse investigate`")?;
+        if default_goal.is_empty() && checks.is_empty() {
+            bail!("Missing --goal <text> or --check <id=question> for `anthobrowse investigate`");
+        }
+        vec![(u, default_goal)]
+    };
+
+    let response_schema = match extract_schema_path {
+        Some(ref p) => {
+            let raw = std::fs::read_to_string(p)
+                .with_context(|| format!("failed to read --extract-schema {p}"))?;
+            Some(serde_json::from_str(&raw).context("invalid JSON in --extract-schema")?)
+        }
+        None => None,
+    };
+    let extract = extract_prompt.map(|prompt| anthobrowse::ExtractionSpec {
+        prompt,
+        response_schema,
+        model: extract_model,
+    });
+
+    let mut client = anthobrowse::DecisionsClient::from_env()?;
+    if let Some(m) = model {
+        client = client.with_model(m);
+    }
+    if rpm.is_some() || tpm.is_some() {
+        client = client.with_rate_limits(rpm, tpm);
+    }
+
+    let proxy = proxy_raw.as_deref().map(UpstreamProxy::parse).transpose()?;
+    let opts = anthobrowse::InvestigationOptions {
+        max_steps,
+        enable_backtracking,
+        multimodal_fallback,
+        capture_xhr_json,
+        max_input_tokens,
+        max_wall_time_ms,
+        checks,
+        extract,
+        session: SessionOptions {
+            proxy,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let engine = AnthoEngine::launch(EngineConfig {
+        binary_path: chrome_bin,
+        worker_processes: workers,
+        max_contexts_per_worker,
+        browser_mode: if headed {
+            BrowserMode::HeadedChrome { display }
+        } else {
+            BrowserMode::HeadlessShell0Fps
+        },
+        ..Default::default()
+    })
+    .await?;
+
+    let reports =
+        anthobrowse::investigate_batch(&engine, &client, targets, concurrency, opts).await;
+    let json_text = if reports.len() == 1 {
+        serde_json::to_string_pretty(&reports[0])?
+    } else {
+        serde_json::to_string_pretty(&reports)?
+    };
+    if let Some(path) = out_path {
+        std::fs::write(&path, &json_text)?;
+        eprintln!("Wrote investigation report(s) to {path}");
+    }
+    println!("{json_text}");
+    Ok(())
 }
 
 async fn run_batch_cli(args: &[String]) -> Result<()> {
@@ -181,6 +412,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     let mut output_width: Option<u32> = None;
     let mut proxy_raw: Option<String> = None;
     let mut visible_only = false;
+    let mut include_actions = false;
     let mut include_html = false;
     let mut include_visible_html = false;
     let mut compact_html = false;
@@ -216,6 +448,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
                 i += 1;
             }
             "--html" => include_html = true,
+            "--actions" => include_actions = true,
             "--visible-html" => include_visible_html = true,
             "--compact-html" => compact_html = true,
             "--visible-only" => visible_only = true,
@@ -342,6 +575,15 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     } else {
         None
     };
+    let actions = if include_actions {
+        Some(
+            session
+                .probe_actions(&anthobrowse::ActionProbeOptions::default())
+                .await?,
+        )
+    } else {
+        None
+    };
     let html_res = if include_html || include_visible_html {
         Some(
             session
@@ -395,6 +637,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
         "visible_html": html_res.as_ref().and_then(|r| r.visible_html.as_ref()),
         "visibility": visibility,
         "visible_page": visible_page,
+        "actions": actions,
         "captured_responses": captured_responses,
         "screenshot": saved_screenshot,
     });
