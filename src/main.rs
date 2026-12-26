@@ -29,7 +29,7 @@ async fn main() -> Result<()> {
             println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--workers 2] [--recycle-every 500] [--max-contexts-per-worker 4] [--js-max-heap-mb 256] [--headed] [--display :99] [--chrome-bin <path>]");
             println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--actions] [--force-dynamic] [--accelerate-timers] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--viewport-width <px>] [--output-width <px>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
             #[cfg(feature = "decision")]
-            println!("  anthobrowse investigate [<url> | --batch <urls.txt>] --goal <text> [--max-steps 6] [--concurrency 4] [--workers 2] [--max-contexts-per-worker 4] [--model gemini-decision-2] [--proxy <url>] [--out <report.json>] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse investigate [<url> | --batch <urls.txt>] [--goal <text>] [--check <id=question>]... [--checks-file <checks.json>] [--extract <prompt>] [--extract-schema <schema.json>] [--extract-model gemini-flash-lite-latest] [--max-steps 6] [--concurrency 4] [--workers 2] [--max-contexts-per-worker 4] [--rpm <N>] [--tpm <N>] [--max-tokens <N>] [--timeout-ms <ms>] [--no-backtrack] [--no-multimodal] [--no-xhr] [--model gemini-decision-2] [--proxy <url>] [--out <report.json>] [--headed] [--display :99] [--chrome-bin <path>]");
             println!("  anthobrowse batch [urls.txt] [--workers 2] [--concurrency 16] [--recycle-every 40] [--screenshots 4]");
             println!("  cargo run --release --example verify");
             Ok(())
@@ -42,10 +42,21 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
     let mut url: Option<String> = None;
     let mut batch_file: Option<String> = None;
     let mut goal: Option<String> = None;
+    let mut checks: Vec<anthobrowse::AuditCheck> = Vec::new();
+    let mut extract_prompt: Option<String> = None;
+    let mut extract_schema_path: Option<String> = None;
+    let mut extract_model = anthobrowse::decision::DEFAULT_EXTRACTION_MODEL.to_string();
     let mut max_steps = 6usize;
     let mut concurrency = 4usize;
     let mut workers = 2usize;
     let mut max_contexts_per_worker = 4usize;
+    let mut rpm: Option<u32> = None;
+    let mut tpm: Option<u64> = None;
+    let mut max_input_tokens: Option<u64> = None;
+    let mut max_wall_time_ms: Option<u64> = None;
+    let mut enable_backtracking = true;
+    let mut multimodal_fallback = true;
+    let mut capture_xhr_json = true;
     let mut model: Option<String> = None;
     let mut proxy_raw: Option<String> = None;
     let mut out_path: Option<String> = None;
@@ -64,6 +75,37 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
                 goal = Some(args[i + 1].clone());
                 i += 1;
             }
+            "--check" if i + 1 < args.len() => {
+                let raw = &args[i + 1];
+                let (id, q) = raw
+                    .split_once('=')
+                    .or_else(|| raw.split_once(':'))
+                    .with_context(|| {
+                        format!("--check expects `<id>=<yes/no question>`, got: {raw}")
+                    })?;
+                checks.push(anthobrowse::AuditCheck::yes_no(id.trim(), q.trim()));
+                i += 1;
+            }
+            "--checks-file" if i + 1 < args.len() => {
+                let txt = std::fs::read_to_string(&args[i + 1])
+                    .with_context(|| format!("failed to read --checks-file {}", args[i + 1]))?;
+                let mut loaded: Vec<anthobrowse::AuditCheck> = serde_json::from_str(&txt)
+                    .with_context(|| "invalid JSON array of AuditCheck in --checks-file")?;
+                checks.append(&mut loaded);
+                i += 1;
+            }
+            "--extract" if i + 1 < args.len() => {
+                extract_prompt = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--extract-schema" if i + 1 < args.len() => {
+                extract_schema_path = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--extract-model" if i + 1 < args.len() => {
+                extract_model = args[i + 1].clone();
+                i += 1;
+            }
             "--max-steps" if i + 1 < args.len() => {
                 max_steps = args[i + 1].parse().unwrap_or(6);
                 i += 1;
@@ -80,6 +122,25 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
                 max_contexts_per_worker = args[i + 1].parse().unwrap_or(4);
                 i += 1;
             }
+            "--rpm" if i + 1 < args.len() => {
+                rpm = args[i + 1].parse().ok();
+                i += 1;
+            }
+            "--tpm" if i + 1 < args.len() => {
+                tpm = args[i + 1].parse().ok();
+                i += 1;
+            }
+            "--max-tokens" if i + 1 < args.len() => {
+                max_input_tokens = args[i + 1].parse().ok();
+                i += 1;
+            }
+            "--timeout-ms" if i + 1 < args.len() => {
+                max_wall_time_ms = args[i + 1].parse().ok();
+                i += 1;
+            }
+            "--no-backtrack" => enable_backtracking = false,
+            "--no-multimodal" => multimodal_fallback = false,
+            "--no-xhr" => capture_xhr_json = false,
             "--model" if i + 1 < args.len() => {
                 model = Some(args[i + 1].clone());
                 i += 1;
@@ -119,31 +180,55 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
             }
             if let Some((u, g)) = trimmed.split_once('\t') {
                 list.push((u.trim().to_string(), g.trim().to_string()));
-            } else if !default_goal.is_empty() {
+            } else if !default_goal.is_empty() || !checks.is_empty() {
                 list.push((trimmed.to_string(), default_goal.clone()));
             } else {
                 bail!(
-                    "Batch line missing tab-separated goal and no --goal default given: {trimmed}"
+                    "Batch line missing tab-separated goal and no --goal or --check given: {trimmed}"
                 );
             }
         }
         list
     } else {
         let u = url.context("Missing <url> or --batch <urls.txt> for `anthobrowse investigate`")?;
-        if default_goal.is_empty() {
-            bail!("Missing --goal <text> for `anthobrowse investigate`");
+        if default_goal.is_empty() && checks.is_empty() {
+            bail!("Missing --goal <text> or --check <id=question> for `anthobrowse investigate`");
         }
         vec![(u, default_goal)]
     };
+
+    let response_schema = match extract_schema_path {
+        Some(ref p) => {
+            let raw = std::fs::read_to_string(p)
+                .with_context(|| format!("failed to read --extract-schema {p}"))?;
+            Some(serde_json::from_str(&raw).context("invalid JSON in --extract-schema")?)
+        }
+        None => None,
+    };
+    let extract = extract_prompt.map(|prompt| anthobrowse::ExtractionSpec {
+        prompt,
+        response_schema,
+        model: extract_model,
+    });
 
     let mut client = anthobrowse::DecisionsClient::from_env()?;
     if let Some(m) = model {
         client = client.with_model(m);
     }
+    if rpm.is_some() || tpm.is_some() {
+        client = client.with_rate_limits(rpm, tpm);
+    }
 
     let proxy = proxy_raw.as_deref().map(UpstreamProxy::parse).transpose()?;
     let opts = anthobrowse::InvestigationOptions {
         max_steps,
+        enable_backtracking,
+        multimodal_fallback,
+        capture_xhr_json,
+        max_input_tokens,
+        max_wall_time_ms,
+        checks,
+        extract,
         session: SessionOptions {
             proxy,
             ..Default::default()

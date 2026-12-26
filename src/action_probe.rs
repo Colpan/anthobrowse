@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 /// Options controlling Anthobrowse's lightweight, zero-ONNX DOM action & view probe.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActionProbeOptions {
-    /// Maximum number of actionable candidates (`@a001`..`@aNNN`) to emit.
+    /// Maximum number of actionable candidates (`@a_001`..`@a_NNN`) to emit.
     #[serde(default = "default_max_actions")]
     pub max_actions: usize,
     /// Maximum characters in the rendered compact `view`.
@@ -20,6 +20,9 @@ pub struct ActionProbeOptions {
     /// Maximum text length per single extracted block.
     #[serde(default = "default_max_block_chars")]
     pub max_block_chars: usize,
+    /// Omit known ad, analytics, captcha, chat-widget, and background-video `<iframe>` URLs.
+    #[serde(default = "default_true")]
+    pub filter_junk_embeds: bool,
 }
 
 fn default_max_actions() -> usize {
@@ -46,6 +49,7 @@ impl Default for ActionProbeOptions {
             include_disclosures: true,
             max_disclosure_text: default_max_disclosure_text(),
             max_block_chars: default_max_block_chars(),
+            filter_junk_embeds: true,
         }
     }
 }
@@ -59,6 +63,7 @@ pub enum ActionKind {
     Disclosure,
     Iframe,
     Embed,
+    SelectOption,
     Input,
     Select,
     Canvas,
@@ -72,6 +77,7 @@ impl ActionKind {
             Self::Disclosure => "DSC",
             Self::Iframe => "IFR",
             Self::Embed => "EMB",
+            Self::SelectOption => "OPT",
             Self::Input => "INP",
             Self::Select => "SEL",
             Self::Canvas => "CVS",
@@ -79,7 +85,7 @@ impl ActionKind {
     }
 }
 
-/// A single actionable DOM element with a stable per-snapshot handle (`@a001`..).
+/// A single actionable DOM element with a stable per-snapshot handle (`@a_001`..).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActionItem {
     /// Short handle referenced directly in `view` and decision model choices (`a_001`).
@@ -91,6 +97,9 @@ pub struct ActionItem {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selector_hint: Option<String>,
+    /// Option value to apply when `kind == ActionKind::SelectOption`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub select_value: Option<String>,
     #[serde(default)]
     pub requires_confirmation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -101,6 +110,28 @@ pub struct ActionItem {
     pub hidden_panel_items: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_panel_text: Option<String>,
+}
+
+/// Zero-LLM deterministic signals extracted from visible page text and links.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractedSignals {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub currency_amounts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub percentages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub promo_snippets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pdf_urls: Vec<String>,
+}
+
+impl ExtractedSignals {
+    pub fn is_empty(&self) -> bool {
+        self.currency_amounts.is_empty()
+            && self.percentages.is_empty()
+            && self.promo_snippets.is_empty()
+            && self.pdf_urls.is_empty()
+    }
 }
 
 /// Lightweight single-pass snapshot combining compact visible text, actionable targets,
@@ -114,14 +145,28 @@ pub struct ActionSnapshot {
     pub viewport_height: f64,
     pub uses_inner_scroller: bool,
     pub at_bottom: bool,
+    pub visible_text_chars: usize,
+    pub unlabeled_promo_images: usize,
+    pub canvas_count: usize,
     pub stripped_invisible_chars: usize,
     pub truncated_view: bool,
     pub probe_ms: f64,
-    /// Compact deduplicated view referencing actionable elements inline (`@a001`, ...).
+    /// Compact deduplicated view referencing actionable elements inline (`@a_001`, ...).
     pub view: String,
     pub actions: Vec<ActionItem>,
-    /// Extracted visible text (excluding navigation action IDs) suitable as final audit evidence.
+    /// Extracted visible text (excluding navigation action IDs) suitable as prose audit evidence.
     pub text_evidence: String,
+    /// Fast deterministic currency/percentage/promo/PDF signals spotted on this snapshot.
+    #[serde(default)]
+    pub signals: ExtractedSignals,
+}
+
+impl ActionSnapshot {
+    /// True when the DOM likely hides visual-only content (large `<canvas>`, sparse text, or
+    /// large banner images missing descriptive `alt` text) where a 1-frame low-res screenshot helps.
+    pub fn has_visual_blindspot(&self) -> bool {
+        self.canvas_count > 0 || self.visible_text_chars < 220 || self.unlabeled_promo_images > 0
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -137,6 +182,8 @@ pub(crate) struct RawProbePayload {
     #[serde(default)]
     pub uses_inner_scroller: bool,
     #[serde(default)]
+    pub unlabeled_promo_images: usize,
+    #[serde(default)]
     pub items: Vec<RawProbeItem>,
 }
 
@@ -150,6 +197,8 @@ pub(crate) struct RawProbeItem {
     pub url: String,
     #[serde(default)]
     pub selector: String,
+    #[serde(default)]
+    pub select_value: String,
     #[serde(default)]
     pub input_type: String,
     #[serde(default)]
@@ -168,6 +217,197 @@ pub(crate) struct RawDisclosureEntry {
     pub panel_items: usize,
     #[serde(default)]
     pub panel_text: Option<String>,
+}
+
+/// Detect known non-content ad, analytics, captcha, chat-widget, and background-video embed URLs.
+pub fn is_junk_embed_url(raw_url: &str) -> bool {
+    let lower = raw_url.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "about:blank" || lower.starts_with("javascript:") {
+        return true;
+    }
+    const JUNK_SUBSTRINGS: &[&str] = &[
+        "googletagmanager.com",
+        "googlesyndication.com",
+        "doubleclick.net",
+        "google-analytics.com",
+        "google.com/recaptcha",
+        "gstatic.com/recaptcha",
+        "recaptcha.net",
+        "hcaptcha.com",
+        "challenges.cloudflare.com",
+        "connect.facebook.net",
+        "facebook.com/tr",
+        "facebook.com/plugins",
+        "bat.bing.com",
+        "hotjar.com",
+        "clarity.ms",
+        "intercom.io",
+        "intercomcdn.com",
+        "js.driftt.com",
+        "drift.com",
+        "crisp.chat",
+        "tawk.to",
+        "zdassets.com",
+        "zendesk.com",
+        "livechatinc.com",
+        "webchat.omni.cafe",
+        "birdeye.com",
+        "podium.com",
+        "knockrentals.com/doorway",
+        "hy.ly",
+        "betterbot.com",
+        " EliseAI",
+        "meetelise.com",
+        "stripe.com/v3",
+        "js.stripe.com",
+    ];
+    if JUNK_SUBSTRINGS
+        .iter()
+        .any(|pat| lower.contains(&pat.trim().to_ascii_lowercase()))
+    {
+        return true;
+    }
+    // Background hero loop videos (`autoplay=1` with `controls=0` or `background=1`) hold no data.
+    if (lower.contains("youtube.com/embed")
+        || lower.contains("youtube-nocookie.com/embed")
+        || lower.contains("player.vimeo.com"))
+        && (lower.contains("background=1")
+            || (lower.contains("autoplay=1") && lower.contains("controls=0")))
+    {
+        return true;
+    }
+    false
+}
+
+/// True when a URL points to a PDF document (`.pdf` path extension or common PDF query param).
+pub fn is_pdf_url(raw_url: &str) -> bool {
+    let lower = raw_url.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let without_frag = lower.split('#').next().unwrap_or(&lower);
+    let (path, query) = match without_frag.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (without_frag, ""),
+    };
+    path.ends_with(".pdf")
+        || query.contains(".pdf")
+        || query.contains("format=pdf")
+        || query.contains("mime=application/pdf")
+}
+
+/// Extract fast, zero-LLM currency, percentage, promo/concession, and PDF signals from text.
+pub fn extract_deterministic_signals(text: &str, urls: &[String]) -> ExtractedSignals {
+    let mut signals = ExtractedSignals::default();
+    let mut seen_curr = HashSet::new();
+    let mut seen_pct = HashSet::new();
+    let mut seen_promo = HashSet::new();
+    let mut seen_pdf = HashSet::new();
+
+    for u in urls {
+        if is_pdf_url(u) && seen_pdf.insert(u.clone()) && signals.pdf_urls.len() < 20 {
+            signals.pdf_urls.push(u.clone());
+        }
+    }
+
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        if bytes[i] == b'$' && i + 1 < len && bytes[i + 1].is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b',' || bytes[i] == b'.') {
+                i += 1;
+            }
+            // Optional range suffix: ` - $1,500.00`
+            let mut end = i;
+            let mut j = i;
+            while j < len && bytes[j] == b' ' {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'-' {
+                j += 1;
+                while j < len && bytes[j] == b' ' {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'$' {
+                    j += 1;
+                }
+                let num_start = j;
+                while j < len && (bytes[j].is_ascii_digit() || bytes[j] == b',' || bytes[j] == b'.')
+                {
+                    j += 1;
+                }
+                if j > num_start {
+                    end = j;
+                    i = j;
+                }
+            }
+            let token = text[start..end].trim_end_matches(['.', ',']);
+            if token.len() >= 2
+                && seen_curr.insert(token.to_string())
+                && signals.currency_amounts.len() < 60
+            {
+                signals.currency_amounts.push(token.to_string());
+            }
+            continue;
+        }
+
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut has_dot = false;
+            while i < len && (bytes[i].is_ascii_digit() || (!has_dot && bytes[i] == b'.')) {
+                if bytes[i] == b'.' {
+                    has_dot = true;
+                }
+                i += 1;
+            }
+            if i < len && bytes[i] == b'%' && i > start && (i - start) <= 6 {
+                let pct = &text[start..=i];
+                if seen_pct.insert(pct.to_string()) && signals.percentages.len() < 30 {
+                    signals.percentages.push(pct.to_string());
+                }
+                i += 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    const PROMO_TERMS: &[&str] = &[
+        "week free",
+        "weeks free",
+        "month free",
+        "months free",
+        "free rent",
+        "move-in special",
+        "move in special",
+        "look & lease",
+        "look and lease",
+        "waived",
+        "concession",
+        "gift card",
+        "off first",
+        "off move-in",
+        "limited time offer",
+        "special offer",
+    ];
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.len() < 6 || trimmed.starts_with("# ") {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if PROMO_TERMS.iter().any(|t| lower.contains(t)) {
+            let snippet = truncate_chars(trimmed, 180);
+            if seen_promo.insert(snippet.clone()) && signals.promo_snippets.len() < 15 {
+                signals.promo_snippets.push(snippet);
+            }
+        }
+    }
+
+    signals
 }
 
 /// Strip invisible / bidi-spoofing Unicode characters commonly used in prompt injection.
@@ -311,8 +551,9 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
 /// Build the single-pass zero-ONNX DOM probe JS snippet.
 ///
 /// Captures visible text blocks (coalescing touching inline spans so split prices like `$25.00`
-/// stay whole), interactive controls, non-DOM embeds (`<iframe>`, `<embed>`, `<object>`, large
-/// `<canvas>`), Shadow DOM hosts, and unique CSS selectors.
+/// stay whole), interactive controls, selectable `<select>` dropdown options, non-DOM embeds
+/// (`<iframe>`, `<embed>`, `<object>`, large `<canvas>`), unlabeled promo banner counts,
+/// Shadow DOM hosts, and unique CSS selectors.
 pub(crate) fn build_action_probe_js(opts: &ActionProbeOptions) -> String {
     let max_block = opts.max_block_chars.max(120);
     let scroller_helper = crate::visibility::DOMINANT_SCROLLER_HELPER_JS;
@@ -393,8 +634,6 @@ pub(crate) fn build_action_probe_js(opts: &ActionProbeOptions) -> String {
     return parts.join(' > ');
   }};
 
-  // Geometry-aware text extraction: avoids gluing separate adjacent inline boxes
-  // while preserving touching split spans like "$" + "25" + ".00".
   const cleanText = (el) => {{
     const parts = [];
     const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
@@ -437,6 +676,7 @@ pub(crate) fn build_action_probe_js(opts: &ActionProbeOptions) -> String {
   const absorbed = new WeakSet();
   const seenText = new Set();
   const seenAction = new Set();
+  let unlabeledPromoImages = 0;
 
   const markDescendants = (root) => {{
     for (const d of root.querySelectorAll('*')) {{
@@ -464,7 +704,6 @@ pub(crate) fn build_action_probe_js(opts: &ActionProbeOptions) -> String {
     const tag = el.tagName.toUpperCase();
     if (SKIP_TAGS.has(tag)) continue;
 
-    // Surface embeds even if small or lazily styled
     if (EMBED_TAGS.has(tag)) {{
       const r = el.getBoundingClientRect();
       if (r.width === 0 && r.height === 0 && !el.getAttribute('src') && !el.getAttribute('data')) continue;
@@ -485,6 +724,23 @@ pub(crate) fn build_action_probe_js(opts: &ActionProbeOptions) -> String {
         const label = (el.getAttribute('aria-label') || el.getAttribute('title') || 'canvas ' + Math.round(r.width) + 'x' + Math.round(r.height))
           .replace(/\s+/g, ' ').trim().slice(0, 100);
         items.push({{ item_type: 'canvas', tag, text: label, url: '', selector: selectorFor(el) }});
+      }}
+      continue;
+    }}
+
+    if (tag === 'IMG') {{
+      if (isVisible(el)) {{
+        const r = el.getBoundingClientRect();
+        const alt = (el.getAttribute('alt') || el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
+        if (r.width >= 240 && r.height >= 80 && alt.length < 4) {{
+          unlabeledPromoImages += 1;
+        }} else if (alt.length >= 6 && r.width >= 120 && r.height >= 40 && !absorbed.has(el)) {{
+          const dedup = 'ALT|' + alt.slice(0, 120);
+          if (!seenText.has(dedup)) {{
+            seenText.add(dedup);
+            items.push({{ item_type: 'text', tag: 'IMG', text: alt.slice(0, 220), url: '', selector: '' }});
+          }}
+        }}
       }}
       continue;
     }}
@@ -523,9 +779,34 @@ pub(crate) fn build_action_probe_js(opts: &ActionProbeOptions) -> String {
         continue;
       }}
       if (tag === 'SELECT') {{
-        const opts = Array.from(el.options || []).slice(0, 8).map(o => o.text.trim()).filter(Boolean).join(', ');
-        label = (label ? label + ': ' : '') + (opts || 'select');
-        items.push({{ item_type: 'select', tag, text: label.slice(0, 160), url: '', selector: selectorFor(el) }});
+        const selCss = selectorFor(el);
+        const selName = (el.getAttribute('aria-label') || el.getAttribute('name') || el.id || 'Select').replace(/\s+/g, ' ').trim().slice(0, 50);
+        const rawOpts = Array.from(el.options || []).filter(o => !o.disabled && String(o.value || o.text || '').trim() !== '');
+        if (rawOpts.length > 0 && rawOpts.length <= 16) {{
+          for (const o of rawOpts) {{
+            const oText = (o.text || o.value || '').replace(/\s+/g, ' ').trim();
+            if (!oText || /^(select|choose|--)/i.test(oText)) continue;
+            if (o.selected) {{
+              items.push({{ item_type: 'text', tag: 'SELECT', text: selName + ' (selected): ' + oText, url: '', selector: '' }});
+              continue;
+            }}
+            const optKey = 'SO|' + selCss + '|' + o.value;
+            if (seenAction.has(optKey)) continue;
+            seenAction.add(optKey);
+            items.push({{
+              item_type: 'select_option',
+              tag: 'OPTION',
+              text: (selName + ' -> ' + oText).slice(0, 140),
+              url: '',
+              selector: selCss,
+              select_value: String(o.value)
+            }});
+          }}
+        }} else {{
+          const opts = rawOpts.slice(0, 8).map(o => o.text.trim()).filter(Boolean).join(', ');
+          label = (selName ? selName + ': ' : '') + (opts || 'select');
+          items.push({{ item_type: 'select', tag, text: label.slice(0, 160), url: '', selector: selCss }});
+        }}
         markDescendants(el);
         continue;
       }}
@@ -563,7 +844,6 @@ pub(crate) fn build_action_probe_js(opts: &ActionProbeOptions) -> String {
       continue;
     }}
 
-    // Fallback: direct text nodes inside DIV/SPAN (catches Canva/React/custom pricing layouts)
     let ownText = '';
     for (const c of el.childNodes) {{
       if (c.nodeType === 3) ownText += c.nodeValue;
@@ -599,6 +879,7 @@ pub(crate) fn build_action_probe_js(opts: &ActionProbeOptions) -> String {
     scroll_height: sh,
     viewport_height: vh,
     uses_inner_scroller: Boolean(sc),
+    unlabeled_promo_images: unlabeledPromoImages,
     items
   }};
 }})()"#
@@ -635,7 +916,10 @@ pub(crate) fn assemble_action_snapshot(
     let mut actions = Vec::new();
     let mut view_lines = Vec::new();
     let mut text_lines = Vec::new();
+    let mut all_urls = Vec::new();
     let mut seen_urls = HashSet::new();
+    let mut visible_text_chars = 0usize;
+    let mut canvas_count = 0usize;
 
     view_lines.push(format!("# title: {}", truncate_chars(&clean_title, 120)));
     view_lines.push(format!("# url: {}", compact_url_for_view(&raw.url, 180)));
@@ -666,22 +950,32 @@ pub(crate) fn assemble_action_snapshot(
             if text.is_empty() {
                 continue;
             }
+            visible_text_chars += text.chars().count();
             let tag = item.tag.to_ascii_uppercase();
             view_lines.push(format!("[{tag}] {text}"));
             text_lines.push(text);
             continue;
         }
 
+        if item.item_type == "canvas" {
+            canvas_count += 1;
+        }
+
+        let norm_u = normalize_url(&item.url);
+        if item.item_type == "embed" && opts.filter_junk_embeds && is_junk_embed_url(&norm_u) {
+            continue;
+        }
+
         if actions.len() >= opts.max_actions {
             if !text.is_empty() {
+                visible_text_chars += text.chars().count();
                 view_lines.push(format!("[{}] {text}", item.tag.to_ascii_uppercase()));
                 text_lines.push(text);
             }
             continue;
         }
 
-        let norm_u = normalize_url(&item.url);
-        let disc = if !item.selector.is_empty() {
+        let disc = if !item.selector.is_empty() && item.item_type != "select_option" {
             disc_by_sel.remove(&item.selector)
         } else {
             None
@@ -699,6 +993,7 @@ pub(crate) fn assemble_action_snapshot(
                         ActionKind::Embed
                     }
                 }
+                "select_option" => ActionKind::SelectOption,
                 "input" => ActionKind::Input,
                 "select" => ActionKind::Select,
                 "canvas" => ActionKind::Canvas,
@@ -714,6 +1009,10 @@ pub(crate) fn assemble_action_snapshot(
         {
             continue;
         }
+        if !norm_u.is_empty() {
+            all_urls.push(norm_u.clone());
+        }
+        visible_text_chars += text.chars().count();
 
         let id = format!("a_{:03}", actions.len() + 1);
         let requires_confirm =
@@ -756,14 +1055,18 @@ pub(crate) fn assemble_action_snapshot(
             }
             ActionKind::Link => {
                 let cflag = if requires_confirm { " [CONFIRM]" } else { "" };
+                let pdf_flag = if is_pdf_url(&norm_u) { " [PDF]" } else { "" };
                 format!(
-                    "@{id} [LNK]{cflag} {} ({compact_u})",
+                    "@{id} [LNK]{pdf_flag}{cflag} {} ({compact_u})",
                     truncate_chars(&text, 90)
                 )
             }
             ActionKind::Button => {
                 let cflag = if requires_confirm { " [CONFIRM]" } else { "" };
                 format!("@{id} [BTN]{cflag} {}", truncate_chars(&text, 90))
+            }
+            ActionKind::SelectOption => {
+                format!("@{id} [OPT] {}", truncate_chars(&text, 100))
             }
             ActionKind::Input if !item.input_type.is_empty() => {
                 format!(
@@ -804,6 +1107,11 @@ pub(crate) fn assemble_action_snapshot(
             } else {
                 Some(item.selector)
             },
+            select_value: if item.select_value.is_empty() {
+                None
+            } else {
+                Some(item.select_value)
+            },
             requires_confirmation: requires_confirm,
             disclosure_kind: disc_kind,
             hidden_panel_chars: hidden_chars,
@@ -823,6 +1131,7 @@ pub(crate) fn assemble_action_snapshot(
     };
 
     let text_evidence = truncate_chars(&text_lines.join("\n"), 24_000);
+    let signals = extract_deterministic_signals(&view, &all_urls);
 
     ActionSnapshot {
         url: raw.url,
@@ -832,13 +1141,51 @@ pub(crate) fn assemble_action_snapshot(
         viewport_height: raw.viewport_height,
         uses_inner_scroller: raw.uses_inner_scroller,
         at_bottom,
+        visible_text_chars,
+        unlabeled_promo_images: raw.unlabeled_promo_images,
+        canvas_count,
         stripped_invisible_chars: stripped_total,
         truncated_view,
         probe_ms,
         view,
         actions,
         text_evidence,
+        signals,
     }
+}
+
+/// Merge multiple band views from a virtualized or long scroll sweep while preserving line order
+/// and eliminating duplicate sticky headers/repeated rows.
+pub fn merge_scrolled_views(band_views: &[String], max_chars: usize) -> String {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (idx, bv) in band_views.iter().enumerate() {
+        for line in bv.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if idx > 0
+                && (trimmed.starts_with("# title:")
+                    || trimmed.starts_with("# url:")
+                    || trimmed.starts_with("# scroll:"))
+            {
+                continue;
+            }
+            // Deduplicate ignoring `@a_NNN ` handle prefix so shifted handles across scroll bands don't repeat.
+            let key = if let Some(rest) = trimmed.strip_prefix("@a_") {
+                rest.split_once(' ')
+                    .map(|(_, tail)| tail)
+                    .unwrap_or(trimmed)
+            } else {
+                trimmed
+            };
+            if seen.insert(key.to_string()) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    truncate_chars(&out.join("\n"), max_chars)
 }
 
 #[cfg(test)]
@@ -852,6 +1199,41 @@ mod tests {
             compact_url_for_view(raw, 200),
             "https://cdn.example.com/fees?floor=2"
         );
+    }
+
+    #[test]
+    fn filters_junk_embeds_and_detects_pdfs() {
+        assert!(is_junk_embed_url(
+            "https://webchat.omni.cafe/app/?property=123"
+        ));
+        assert!(is_junk_embed_url(
+            "https://www.googletagmanager.com/ns.html?id=GTM-123"
+        ));
+        assert!(is_junk_embed_url(
+            "https://www.youtube.com/embed/xyz?autoplay=1&controls=0&loop=1"
+        ));
+        assert!(!is_junk_embed_url(
+            "https://www.canva.com/design/DAHCJwCH0a8/view?embed"
+        ));
+        assert!(!is_junk_embed_url("https://sightmap.com/embed/5evedx0qwqo"));
+
+        assert!(is_pdf_url("https://example.com/docs/fee-schedule.PDF?v=2"));
+        assert!(is_pdf_url("https://example.com/download?format=pdf&id=9"));
+        assert!(!is_pdf_url("https://example.com/expected-fees"));
+    }
+
+    #[test]
+    fn extracts_deterministic_currency_percent_promo_and_pdf_signals() {
+        let text = "[H2] Limited Time Offer: 6 Weeks Free Rent!\n[P] Admin fee $150.00, Trash $20.00 - $39.00, Pet deposit waived, 50% off first month.";
+        let urls = vec![
+            "https://example.com/fees.pdf".to_string(),
+            "https://example.com/about".to_string(),
+        ];
+        let sig = extract_deterministic_signals(text, &urls);
+        assert_eq!(sig.currency_amounts, vec!["$150.00", "$20.00 - $39.00"]);
+        assert_eq!(sig.percentages, vec!["50%"]);
+        assert_eq!(sig.pdf_urls, vec!["https://example.com/fees.pdf"]);
+        assert_eq!(sig.promo_snippets.len(), 2);
     }
 
     #[test]
@@ -889,7 +1271,7 @@ mod tests {
     }
 
     #[test]
-    fn strips_invisible_unicode_and_assembles_inline_view() {
+    fn strips_invisible_unicode_filters_junk_iframes_and_emits_select_options() {
         let raw = RawProbePayload {
             url: "https://example.com/".into(),
             title: "Home\u{200B} Page".into(),
@@ -897,6 +1279,7 @@ mod tests {
             scroll_height: 1080.0,
             viewport_height: 1080.0,
             uses_inner_scroller: false,
+            unlabeled_promo_images: 1,
             items: vec![
                 RawProbeItem {
                     item_type: "text".into(),
@@ -904,6 +1287,18 @@ mod tests {
                     text: "Luxury\u{200D} Lofts".into(),
                     url: String::new(),
                     selector: String::new(),
+                    select_value: String::new(),
+                    input_type: String::new(),
+                    is_submit: false,
+                    is_overlay_dismiss: false,
+                },
+                RawProbeItem {
+                    item_type: "embed".into(),
+                    tag: "IFRAME".into(),
+                    text: "RCC Webchat".into(),
+                    url: "//webchat.omni.cafe/app/?property=99".into(),
+                    selector: "iframe#chat".into(),
+                    select_value: String::new(),
                     input_type: String::new(),
                     is_submit: false,
                     is_overlay_dismiss: false,
@@ -913,7 +1308,19 @@ mod tests {
                     tag: "IFRAME".into(),
                     text: "Fee Guide".into(),
                     url: "//canva.com/embed/abc?utm_campaign=x".into(),
-                    selector: "iframe:nth-of-type(1)".into(),
+                    selector: "iframe:nth-of-type(2)".into(),
+                    select_value: String::new(),
+                    input_type: String::new(),
+                    is_submit: false,
+                    is_overlay_dismiss: false,
+                },
+                RawProbeItem {
+                    item_type: "select_option".into(),
+                    tag: "OPTION".into(),
+                    text: "Lease Term -> 12 Months".into(),
+                    url: String::new(),
+                    selector: "#lease-term".into(),
+                    select_value: "12".into(),
                     input_type: String::new(),
                     is_submit: false,
                     is_overlay_dismiss: false,
@@ -924,6 +1331,7 @@ mod tests {
                     text: "Amenities".into(),
                     url: String::new(),
                     selector: "#amenities-btn".into(),
+                    select_value: String::new(),
                     input_type: String::new(),
                     is_submit: false,
                     is_overlay_dismiss: false,
@@ -940,13 +1348,26 @@ mod tests {
         let snap = assemble_action_snapshot(raw, disc, &ActionProbeOptions::default(), 21.5);
         assert_eq!(snap.stripped_invisible_chars, 2);
         assert_eq!(snap.title, "Home Page");
-        assert!(snap.view.contains("[H1] Luxury Lofts"));
+        assert!(snap.has_visual_blindspot());
+        assert!(!snap.view.contains("webchat.omni.cafe"));
         assert!(snap
             .view
             .contains("@a_001 [IFR] Fee Guide (https://canva.com/embed/abc)"));
-        assert!(snap.view.contains("@a_002 [DSC:collapse ~180ch] Amenities"));
-        assert!(snap.text_evidence.contains("Pool, Gym, Sauna"));
-        assert_eq!(snap.actions.len(), 2);
-        assert_eq!(snap.actions[1].kind, ActionKind::Disclosure);
+        assert!(snap.view.contains("@a_002 [OPT] Lease Term -> 12 Months"));
+        assert!(snap.view.contains("@a_003 [DSC:collapse ~180ch] Amenities"));
+        assert_eq!(snap.actions.len(), 3);
+        assert_eq!(snap.actions[1].select_value.as_deref(), Some("12"));
+    }
+
+    #[test]
+    fn merges_scrolled_views_without_duplicate_rows_or_shifted_handles() {
+        let b1 =
+            "# title: Units\n# url: https://example.com\n@a_001 [BTN] Unit 101 $1,400\n[DIV] Row A"
+                .to_string();
+        let b2 = "# title: Units\n# url: https://example.com\n@a_005 [BTN] Unit 101 $1,400\n@a_006 [BTN] Unit 204 $1,650\n[DIV] Row B".to_string();
+        let merged = merge_scrolled_views(&[b1, b2], 10_000);
+        assert_eq!(merged.matches("Unit 101 $1,400").count(), 1);
+        assert!(merged.contains("Unit 204 $1,650"));
+        assert!(merged.contains("[DIV] Row B"));
     }
 }

@@ -9,18 +9,23 @@ pub mod session;
 pub mod stealth;
 pub mod visibility;
 
-pub use action_probe::{ActionItem, ActionKind, ActionProbeOptions, ActionSnapshot};
+pub use action_probe::{
+    extract_deterministic_signals, is_junk_embed_url, is_pdf_url, merge_scrolled_views, ActionItem,
+    ActionKind, ActionProbeOptions, ActionSnapshot, ExtractedSignals,
+};
 #[cfg(unix)]
 pub use daemon::serve_unix;
 pub use daemon::{
     serve_tcp, DaemonClient, DaemonCrawlMeta, DaemonCrawlRequest, DaemonCrawlResult,
-    DaemonScreenshotSlice, DaemonScreenshotSpec,
+    DaemonInvestigateSpec, DaemonScreenshotSlice, DaemonScreenshotSpec,
 };
 #[cfg(feature = "decision")]
 pub use decision::{
-    investigate_batch, investigate_url, DecisionAnswer, DecisionQuestion, DecisionResponse,
-    DecisionUsage, DecisionsClient, EvidencePage, InvestigationOptions, InvestigationReport,
-    InvestigationStatus, StepDecisionRecord,
+    investigate_batch, investigate_url, AuditCheck, AuditCheckResult, CapturedApiEvidence,
+    DecisionAnswer, DecisionContentBlock, DecisionInput, DecisionQuestion, DecisionResponse,
+    DecisionUsage, DecisionsClient, EvidencePage, ExtractionResult, ExtractionSpec,
+    InvestigationOptions, InvestigationReport, InvestigationStatus, RateLimitGovernor,
+    StepDecisionRecord,
 };
 pub use engine::{AnthoEngine, BrowserMode, EngineConfig};
 pub use proxy::UpstreamProxy;

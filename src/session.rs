@@ -640,6 +640,14 @@ impl CrawlSession {
         self._context_guard = Some(guard);
     }
 
+    /// Local HTTP CONNECT bridge URL (`http://127.0.0.1:<port>`) when an upstream HTTP or SOCKS5
+    /// proxy is attached to this session.
+    pub fn local_proxy_url(&self) -> Option<String> {
+        self._proxy_bridge
+            .as_ref()
+            .map(|b| b.browser_context_proxy_arg())
+    }
+
     pub fn telemetry(&self) -> SessionTelemetry {
         let (network_requests, network_encoded_bytes, main_status_code, final_url) =
             self.net_tracker.summary();
@@ -2013,10 +2021,112 @@ impl CrawlSession {
         ))
     }
 
+    /// Install an in-tab `window.open` / `target="_blank"` trap on both future navigations and
+    /// the current document so popup links and JS `window.open('/fees.pdf')` handlers never
+    /// escape into detached background tabs during autonomous investigations.
+    pub async fn install_popup_trap(&self) -> Result<()> {
+        const TRAP_JS: &str = r#"(() => {
+            if (window.__anthobrowse_popup_trap_installed) return;
+            window.__anthobrowse_popup_trap_installed = true;
+            window.__anthobrowse_last_popup_url = null;
+            window.open = function(url) {
+                if (url && typeof url === 'string') {
+                    try {
+                        window.__anthobrowse_last_popup_url = new URL(url, location.href).href;
+                    } catch (_) {
+                        window.__anthobrowse_last_popup_url = url;
+                    }
+                }
+                return window;
+            };
+        })()"#;
+        let _ = self
+            .worker
+            .cdp
+            .call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": TRAP_JS }),
+                Some(&self.session_id),
+            )
+            .await;
+        let _ = self.evaluate(TRAP_JS).await;
+        Ok(())
+    }
+
     /// Click an element matched by CSS selector (crossing open Shadow DOM and same-origin iframes)
     /// while staying at 0 FPS, then settle briefly for DOM/network updates.
     pub async fn click_selector(&self, selector: &str) -> Result<bool> {
+        let (clicked, _) = self.click_selector_capture_popup(selector).await?;
+        Ok(clicked)
+    }
+
+    /// Click an element by CSS selector, rewrite any `target="_blank"` on the element or enclosing
+    /// link/form so navigation stays in-tab, and return any URL intercepted from `window.open(...)`.
+    pub async fn click_selector_capture_popup(
+        &self,
+        selector: &str,
+    ) -> Result<(bool, Option<String>)> {
         let sel_json = serde_json::to_string(selector)?;
+        let deep = crate::visibility::DEEP_QUERY_HELPERS_JS;
+        let js = format!(
+            r#"(() => {{
+                {deep}
+                window.__anthobrowse_last_popup_url = null;
+                const matches = deepQuerySelectorAll({sel_json}, document, 1);
+                const el = matches[0];
+                if (!el) return {{ clicked: false, popupUrl: null }};
+                let cur = el;
+                for (let i = 0; cur && i < 5; i++) {{
+                    if ((cur.tagName === 'A' || cur.tagName === 'FORM') && cur.getAttribute('target') === '_blank') {{
+                        cur.setAttribute('target', '_self');
+                    }}
+                    cur = cur.parentElement;
+                }}
+                try {{ el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); }} catch (_) {{}}
+                let ok = false;
+                try {{
+                    el.dispatchEvent(new PointerEvent('pointerdown', {{ bubbles: true, cancelable: true }}));
+                    el.dispatchEvent(new MouseEvent('mousedown', {{ bubbles: true, cancelable: true }}));
+                    el.click();
+                    el.dispatchEvent(new MouseEvent('mouseup', {{ bubbles: true, cancelable: true }}));
+                    ok = true;
+                }} catch (_) {{
+                    try {{ el.click(); ok = true; }} catch (__) {{ ok = false; }}
+                }}
+                return {{ clicked: ok, popupUrl: window.__anthobrowse_last_popup_url || null }};
+            }})()"#
+        );
+        let res = self.evaluate(&js).await?;
+        let clicked = res
+            .get("clicked")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mut popup_url = res
+            .get("popupUrl")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        if clicked {
+            let _ = self.tick_paintless(1).await;
+            self.net_tracker
+                .wait_quiescent(1, Duration::from_millis(200), Duration::from_millis(1200))
+                .await;
+            let _ = self.tick_paintless(1).await;
+            if popup_url.is_none() {
+                popup_url = self
+                    .evaluate("window.__anthobrowse_last_popup_url || null")
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string));
+            }
+        }
+        Ok((clicked, popup_url))
+    }
+
+    /// Select an `<option>` value on a `<select>` element (across light DOM, open Shadow DOM, or
+    /// same-origin iframes) at 0 FPS and wait briefly for triggered XHR/DOM updates.
+    pub async fn select_option(&self, selector: &str, value: &str) -> Result<bool> {
+        let sel_json = serde_json::to_string(selector)?;
+        let val_json = serde_json::to_string(value)?;
         let deep = crate::visibility::DEEP_QUERY_HELPERS_JS;
         let js = format!(
             r#"(() => {{
@@ -2024,27 +2134,77 @@ impl CrawlSession {
                 const matches = deepQuerySelectorAll({sel_json}, document, 1);
                 const el = matches[0];
                 if (!el) return false;
-                try {{ el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); }} catch (_) {{}}
-                try {{
-                    el.dispatchEvent(new PointerEvent('pointerdown', {{ bubbles: true, cancelable: true }}));
-                    el.dispatchEvent(new MouseEvent('mousedown', {{ bubbles: true, cancelable: true }}));
-                    el.click();
-                    el.dispatchEvent(new MouseEvent('mouseup', {{ bubbles: true, cancelable: true }}));
-                    return true;
-                }} catch (_) {{
-                    try {{ el.click(); return true; }} catch (__) {{ return false; }}
-                }}
+                el.value = {val_json};
+                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                return true;
             }})()"#
         );
-        let clicked = self.evaluate(&js).await?.as_bool().unwrap_or(false);
-        if clicked {
+        let selected = self.evaluate(&js).await?.as_bool().unwrap_or(false);
+        if selected {
             let _ = self.tick_paintless(1).await;
             self.net_tracker
                 .wait_quiescent(1, Duration::from_millis(200), Duration::from_millis(1200))
                 .await;
             let _ = self.tick_paintless(1).await;
         }
-        Ok(clicked)
+        Ok(selected)
+    }
+
+    /// Reset either the dominant inner scroll container or `window` back to `top: 0` at 0 FPS.
+    pub async fn scroll_to_top(&self) -> Result<()> {
+        let scroller_helper = crate::visibility::DOMINANT_SCROLLER_HELPER_JS;
+        let js = format!(
+            r#"(() => {{
+                {scroller_helper}
+                const sc = findDominantScroller();
+                if (sc) {{
+                    sc.scrollTo({{ left: 0, top: 0, behavior: 'instant' }});
+                    sc.dispatchEvent(new Event('scroll'));
+                }} else {{
+                    window.scrollTo({{ left: 0, top: 0, behavior: 'instant' }});
+                    window.dispatchEvent(new Event('scroll'));
+                }}
+            }})()"#
+        );
+        let _ = self.evaluate(&js).await;
+        let _ = self.tick_paintless(1).await;
+        Ok(())
+    }
+
+    /// Sweep a tall or virtualized scroll container across up to `max_bands` viewport steps,
+    /// probing each band as rows mount and merging unique lines in order, then restoring scroll.
+    pub async fn harvest_full_scroll_view(
+        &self,
+        opts: &crate::action_probe::ActionProbeOptions,
+        max_bands: usize,
+    ) -> Result<String> {
+        let bands = max_bands.clamp(1, 12);
+        let _ = self.scroll_to_top().await;
+        let first = self.probe_actions(opts).await?;
+        if bands <= 1 || first.scroll_height <= first.viewport_height * 1.25 {
+            return Ok(first.view);
+        }
+        let mut views = vec![first.view];
+        for _ in 1..bands {
+            if !self.scroll_next(0.82).await.unwrap_or(false) {
+                break;
+            }
+            if let Ok(next_snap) = self.probe_actions(opts).await {
+                let at_bottom = next_snap.at_bottom;
+                views.push(next_snap.view);
+                if at_bottom {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        let _ = self.scroll_to_top().await;
+        Ok(crate::action_probe::merge_scrolled_views(
+            &views,
+            opts.max_view_chars.max(24_000),
+        ))
     }
 
     /// Scroll either the dominant inner scroll container or `window` down by `fraction * vh`.
