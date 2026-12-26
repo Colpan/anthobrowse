@@ -1084,31 +1084,27 @@ impl CrawlSession {
 
         if opts.snap_css_transitions {
             let _ = self
-                .evaluate(
-                    r#"(() => {
-                        if (!document.getElementById('__anthobrowse_instant_css')) {
-                            const st = document.createElement('style');
-                            st.id = '__anthobrowse_instant_css';
-                            st.textContent = '*, *::before, *::after { transition-duration: 0.001s !important; transition-delay: 0s !important; scroll-behavior: auto !important; }';
-                            (document.head || document.documentElement).appendChild(st);
-                        }
-                    })()"#,
-                )
+                .evaluate(crate::visibility::INSTANT_CSS_TRANSITIONS_JS)
                 .await;
         }
 
         if opts.scroll_sweep {
+            let scroller_helper = crate::visibility::DOMINANT_SCROLLER_HELPER_JS;
             let geom = self
-                .evaluate(
-                    r#"(() => {
-                        const sh = Math.max(
-                            document.documentElement ? document.documentElement.scrollHeight : 0,
-                            document.body ? document.body.scrollHeight : 0
-                        );
-                        const vh = window.innerHeight || 1080;
-                        return { sh, vh };
-                    })()"#,
-                )
+                .evaluate(&format!(
+                    r#"(() => {{
+                        {scroller_helper}
+                        const sc = findDominantScroller();
+                        const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 1080);
+                        const sh = sc
+                            ? sc.scrollHeight
+                            : Math.max(
+                                document.documentElement ? document.documentElement.scrollHeight : 0,
+                                document.body ? document.body.scrollHeight : 0
+                            );
+                        return {{ sh, vh, useInner: Boolean(sc) }};
+                    }})()"#
+                ))
                 .await?;
             let sh = geom.get("sh").and_then(|v| v.as_f64()).unwrap_or(1080.0);
             let vh = geom
@@ -1116,6 +1112,29 @@ impl CrawlSession {
                 .and_then(|v| v.as_f64())
                 .unwrap_or(1080.0)
                 .max(200.0);
+            let use_inner = geom
+                .get("useInner")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let scroll_js = |top: f64| {
+                if use_inner {
+                    format!(
+                        r#"(() => {{
+                            {scroller_helper}
+                            const sc = findDominantScroller();
+                            if (sc) {{
+                                sc.scrollTo({{ left: 0, top: {top}, behavior: 'instant' }});
+                                sc.dispatchEvent(new Event('scroll'));
+                            }}
+                        }})()"#
+                    )
+                } else {
+                    format!(
+                        "window.scrollTo({{ left: 0, top: {top}, behavior: 'instant' }}); window.dispatchEvent(new Event('scroll'));"
+                    )
+                }
+            };
 
             if sh > vh {
                 let max_steps = opts.max_scroll_steps.max(1);
@@ -1124,18 +1143,12 @@ impl CrawlSession {
                 let mut steps = 0usize;
                 while y <= sh + 1.0 && steps < max_steps {
                     let target_y = y.min(sh);
-                    let _ = self
-                        .evaluate(&format!(
-                            "window.scrollTo({{ left: 0, top: {target_y}, behavior: 'instant' }}); window.dispatchEvent(new Event('scroll'));"
-                        ))
-                        .await;
+                    let _ = self.evaluate(&scroll_js(target_y)).await;
                     let _ = self.tick_paintless(1).await;
                     y += step_px;
                     steps += 1;
                 }
-                let _ = self
-                    .evaluate("window.scrollTo({ left: 0, top: 0, behavior: 'instant' }); window.dispatchEvent(new Event('scroll'));")
-                    .await;
+                let _ = self.evaluate(&scroll_js(0.0)).await;
                 let _ = self.tick_paintless(1).await;
             }
         }
@@ -1953,6 +1966,143 @@ impl CrawlSession {
             }
         }
         Ok(out)
+    }
+
+    /// Fast zero-ONNX single-pass DOM probe returning compact inline text, `@aNNN` action handles,
+    /// embed URLs (`<iframe>`/`<embed>`/`<object>`/`<canvas>`), and collapsed disclosure hints.
+    pub async fn probe_actions(
+        &self,
+        opts: &crate::action_probe::ActionProbeOptions,
+    ) -> Result<crate::action_probe::ActionSnapshot> {
+        let started = Instant::now();
+        let probe_js = crate::action_probe::build_action_probe_js(opts);
+        let raw_val = self.evaluate(&probe_js).await?;
+        let raw: crate::action_probe::RawProbePayload =
+            serde_json::from_value(raw_val).context("failed to parse action probe JSON")?;
+
+        let disc_selectors: Vec<String> = raw
+            .items
+            .iter()
+            .filter(|i| {
+                !i.selector.is_empty()
+                    && !matches!(i.item_type.as_str(), "text" | "embed" | "canvas")
+            })
+            .map(|i| i.selector.clone())
+            .take(180)
+            .collect();
+
+        let disclosures: Vec<crate::action_probe::RawDisclosureEntry> =
+            if !disc_selectors.is_empty() {
+                let disc_js = crate::action_probe::build_probe_disclosures_js(
+                    &disc_selectors,
+                    opts.include_disclosures,
+                    opts.max_disclosure_text,
+                );
+                let disc_val = self.evaluate(&disc_js).await.unwrap_or_default();
+                serde_json::from_value(disc_val).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+        let probe_ms = started.elapsed().as_secs_f64() * 1000.0;
+        Ok(crate::action_probe::assemble_action_snapshot(
+            raw,
+            disclosures,
+            opts,
+            probe_ms,
+        ))
+    }
+
+    /// Click an element matched by CSS selector (crossing open Shadow DOM and same-origin iframes)
+    /// while staying at 0 FPS, then settle briefly for DOM/network updates.
+    pub async fn click_selector(&self, selector: &str) -> Result<bool> {
+        let sel_json = serde_json::to_string(selector)?;
+        let deep = crate::visibility::DEEP_QUERY_HELPERS_JS;
+        let js = format!(
+            r#"(() => {{
+                {deep}
+                const matches = deepQuerySelectorAll({sel_json}, document, 1);
+                const el = matches[0];
+                if (!el) return false;
+                try {{ el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); }} catch (_) {{}}
+                try {{
+                    el.dispatchEvent(new PointerEvent('pointerdown', {{ bubbles: true, cancelable: true }}));
+                    el.dispatchEvent(new MouseEvent('mousedown', {{ bubbles: true, cancelable: true }}));
+                    el.click();
+                    el.dispatchEvent(new MouseEvent('mouseup', {{ bubbles: true, cancelable: true }}));
+                    return true;
+                }} catch (_) {{
+                    try {{ el.click(); return true; }} catch (__) {{ return false; }}
+                }}
+            }})()"#
+        );
+        let clicked = self.evaluate(&js).await?.as_bool().unwrap_or(false);
+        if clicked {
+            let _ = self.tick_paintless(1).await;
+            self.net_tracker
+                .wait_quiescent(1, Duration::from_millis(200), Duration::from_millis(1200))
+                .await;
+            let _ = self.tick_paintless(1).await;
+        }
+        Ok(clicked)
+    }
+
+    /// Scroll either the dominant inner scroll container or `window` down by `fraction * vh`.
+    /// Returns `true` if the scroll position moved.
+    pub async fn scroll_next(&self, fraction: f64) -> Result<bool> {
+        let scroller_helper = crate::visibility::DOMINANT_SCROLLER_HELPER_JS;
+        let frac = fraction.clamp(0.2, 1.5);
+        let js = format!(
+            r#"(() => {{
+                {scroller_helper}
+                const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 1080);
+                const delta = Math.round(vh * {frac});
+                const sc = findDominantScroller();
+                if (sc) {{
+                    const before = sc.scrollTop || 0;
+                    const maxY = Math.max(0, sc.scrollHeight - sc.clientHeight);
+                    const next = Math.min(maxY, before + delta);
+                    sc.scrollTo({{ left: 0, top: next, behavior: 'instant' }});
+                    sc.dispatchEvent(new Event('scroll'));
+                    return next > before + 2;
+                }}
+                const before = window.scrollY || 0;
+                const sh = Math.max(
+                    document.documentElement ? document.documentElement.scrollHeight : vh,
+                    document.body ? document.body.scrollHeight : vh
+                );
+                const maxY = Math.max(0, sh - vh);
+                const next = Math.min(maxY, before + delta);
+                window.scrollTo({{ left: 0, top: next, behavior: 'instant' }});
+                window.dispatchEvent(new Event('scroll'));
+                return next > before + 2;
+            }})()"#
+        );
+        let moved = self.evaluate(&js).await?.as_bool().unwrap_or(false);
+        if moved {
+            let _ = self.tick_paintless(1).await;
+            self.net_tracker
+                .wait_quiescent(1, Duration::from_millis(150), Duration::from_millis(800))
+                .await;
+            let _ = self.tick_paintless(1).await;
+        }
+        Ok(moved)
+    }
+
+    /// Resolve a relative URL against the current document location using the browser's URL parser.
+    pub async fn resolve_href(&self, href: &str) -> Result<String> {
+        let href_json = serde_json::to_string(href)?;
+        let js = format!(
+            r#"(() => {{
+                try {{ return new URL({href_json}, location.href).href; }} catch (_) {{ return {href_json}; }}
+            }})()"#
+        );
+        Ok(self
+            .evaluate(&js)
+            .await?
+            .as_str()
+            .unwrap_or(href)
+            .to_string())
     }
 
     pub async fn close(mut self) -> Result<()> {

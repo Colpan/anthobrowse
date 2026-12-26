@@ -37,5 +37,9 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Unit tests
         run: cargo test --lib
+      - name: Clippy (decision)
+        run: cargo clippy --all-targets --features decision -- -D warnings
+      - name: Unit tests (decision)
+        run: cargo test --features decision --lib
       - name: Release build
         run: cargo build --release

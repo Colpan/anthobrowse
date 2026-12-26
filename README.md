@@ -140,6 +140,30 @@ asyncio.run(main())
 
 ---
 
+## Lightweight Action Probe & Decision-Driven Investigations
+
+Anthobrowse supports fast, zero-ONNX browser driving for parallel data auditing without model downloads:
+
+* **Default build (`--actions`):** `crawl --actions` runs a single-pass DOM probe (`src/action_probe.rs`, ~15–50 ms at 0 FPS) that returns compact visible text with inline `@a_NNN` action handles, coalesced split prices (e.g., `$25.00`, `$20.00 - $39.00`), normalized `<iframe>`/`<embed>`/`<object>` URLs, collapsed DOM disclosure hints (via shared rules in `src/visibility.rs`), unique CSS selectors, invisible-Unicode stripping, and a deterministic `[CONFIRM]` guard for destructive/payment/submit buttons.
+* **Opt-in `decision` feature (`--features decision`):** Pairs that compact view with **Gemini Decision 2** (`POST /v1beta/decisions`, zero output tokens, ~\$0.10 / 1M input tokens) via `anthobrowse investigate` — autonomously navigating links, expanding disclosures, and following embedded iframes (e.g., Canva fee guides, SightMap maps) in parallel across a shared warm `AnthoEngine` pool.
+
+```bash
+# Default build: emit compact @a_NNN action snapshot at 0 FPS
+cargo run --release -- crawl "https://example.com" --force-dynamic --actions
+
+# Opt-in decision feature: run a single investigation
+export GEMINI_API_KEY="your-key" # or GEMINI_DECISION_API_KEY
+cargo run --release --features decision -- investigate "https://example.com" \
+  --goal "Find itemized fees, pricing, or an embedded fee guide." \
+  --max-steps 6 --out report.json
+
+# Run many audits concurrently over one shared browser pool (URL or URL<TAB>goal per line)
+cargo run --release --features decision -- investigate \
+  --batch audits.txt --concurrency 4 --workers 2 --out reports.json
+```
+
+---
+
 ## License
 
 Licensed under the [MIT License](LICENSE).
