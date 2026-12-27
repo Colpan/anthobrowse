@@ -23,11 +23,13 @@ pub use daemon::{
 };
 #[cfg(feature = "decision")]
 pub use decision::{
-    investigate_batch, investigate_batch_with_sink, investigate_url, load_completed_jsonl_keys,
-    resolve_effective_goal, AuditCheck, AuditCheckResult, CapturedApiEvidence, DecisionAnswer,
-    DecisionContentBlock, DecisionInput, DecisionQuestion, DecisionResponse, DecisionUsage,
-    DecisionsClient, EvidencePage, ExtractionResult, ExtractionSpec, InvestigationOptions,
-    InvestigationReport, InvestigationStatus, RateLimitGovernor, StepDecisionRecord,
+    build_backend_from_env, investigate_batch, investigate_batch_with_sink, investigate_url,
+    load_completed_jsonl_keys, resolve_effective_goal, AuditCheck, AuditCheckResult,
+    CapturedApiEvidence, DecisionAnswer, DecisionBackend, DecisionCapabilities,
+    DecisionContentBlock, DecisionFuture, DecisionInput, DecisionQuestion, DecisionResponse,
+    DecisionUsage, DecisionsClient, EvidencePage, ExtractionResult, ExtractionSpec,
+    GeminiDecisionClient, InvestigationOptions, InvestigationReport, InvestigationStatus,
+    RateLimitGovernor, StepDecisionRecord, DEFAULT_DECISION_PROVIDER,
 };
 pub use engine::{AnthoEngine, BrowserMode, EngineConfig};
 pub use proxy::UpstreamProxy;

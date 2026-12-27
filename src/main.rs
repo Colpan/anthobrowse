@@ -63,6 +63,7 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
     let mut capture_xhr_json = true;
     let mut allow_private_network = false;
     let mut strict_site_isolation = false;
+    let mut provider: Option<String> = None;
     let mut model: Option<String> = None;
     let mut proxy_raw: Option<String> = None;
     let mut out_path: Option<String> = None;
@@ -171,6 +172,10 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
             "--allow-private-net" => allow_private_network = true,
             "--strict-isolation" => strict_site_isolation = true,
             "--resume" => resume = true,
+            "--provider" if i + 1 < args.len() => {
+                provider = Some(args[i + 1].clone());
+                i += 1;
+            }
             "--model" if i + 1 < args.len() => {
                 model = Some(args[i + 1].clone());
                 i += 1;
@@ -281,13 +286,8 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
         model: extract_model,
     });
 
-    let mut client = anthobrowse::DecisionsClient::from_env()?;
-    if let Some(m) = model {
-        client = client.with_model(m);
-    }
-    if rpm.is_some() || tpm.is_some() {
-        client = client.with_rate_limits(rpm, tpm);
-    }
+    let client =
+        anthobrowse::build_backend_from_env(provider.as_deref(), model.as_deref(), rpm, tpm)?;
 
     let proxy = proxy_raw.as_deref().map(UpstreamProxy::parse).transpose()?;
     let opts = anthobrowse::InvestigationOptions {

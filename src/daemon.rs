@@ -133,6 +133,8 @@ pub struct DaemonInvestigateSpec {
     #[serde(default)]
     pub max_wall_time_ms: Option<u64>,
     #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub checks: Vec<serde_json::Value>,
@@ -157,6 +159,7 @@ impl Default for DaemonInvestigateSpec {
             form_inputs: std::collections::BTreeMap::new(),
             max_input_tokens: None,
             max_wall_time_ms: None,
+            provider: None,
             model: None,
             checks: Vec::new(),
             extract: None,
@@ -490,15 +493,37 @@ async fn execute_crawl_request(
         }
         #[cfg(feature = "decision")]
         {
-            let mut client = match shared_daemon_decisions_client() {
-                Ok(c) => c,
-                Err(e) => return (DaemonCrawlMeta::err(format!("{e:#}")), Vec::new()),
-            };
-            if let Some(ref m) = inv_spec.model {
-                if !m.trim().is_empty() {
-                    client = client.with_model(m.trim());
+            let prov = inv_spec
+                .provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(crate::decision::DEFAULT_DECISION_PROVIDER);
+            let backend: Arc<dyn crate::decision::DecisionBackend> = if prov
+                .eq_ignore_ascii_case("gemini")
+                || prov.eq_ignore_ascii_case("gemini-decision")
+            {
+                let mut client = match shared_daemon_decisions_client() {
+                    Ok(c) => c,
+                    Err(e) => return (DaemonCrawlMeta::err(format!("{e:#}")), Vec::new()),
+                };
+                if let Some(ref m) = inv_spec.model {
+                    if !m.trim().is_empty() {
+                        client = client.with_model(m.trim());
+                    }
                 }
-            }
+                Arc::new(client)
+            } else {
+                match crate::decision::build_backend_from_env(
+                    Some(prov),
+                    inv_spec.model.as_deref(),
+                    None,
+                    None,
+                ) {
+                    Ok(b) => b,
+                    Err(e) => return (DaemonCrawlMeta::err(format!("{e:#}")), Vec::new()),
+                }
+            };
             let mut checks = Vec::with_capacity(inv_spec.checks.len());
             for raw_chk in inv_spec.checks {
                 match serde_json::from_value::<crate::decision::AuditCheck>(raw_chk) {
@@ -549,7 +574,7 @@ async fn execute_crawl_request(
             };
 
             let report =
-                crate::decision::investigate_url(engine, &client, &req.url, &inv_spec.goal, &opts)
+                crate::decision::investigate_url(engine, &backend, &req.url, &inv_spec.goal, &opts)
                     .await;
             let ok = report.status != crate::decision::InvestigationStatus::Error;
             let err = if ok { None } else { report.error.clone() };
