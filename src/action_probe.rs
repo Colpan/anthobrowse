@@ -205,7 +205,7 @@ pub(crate) struct RawProbePayload {
     pub items: Vec<RawProbeItem>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub(crate) struct RawProbeItem {
     pub item_type: String,
     pub tag: String,
@@ -274,15 +274,12 @@ pub fn is_junk_embed_url(raw_url: &str) -> bool {
         "knockrentals.com/doorway",
         "hy.ly",
         "betterbot.com",
-        " EliseAI",
+        "eliseai",
         "meetelise.com",
         "stripe.com/v3",
         "js.stripe.com",
     ];
-    if JUNK_SUBSTRINGS
-        .iter()
-        .any(|pat| lower.contains(&pat.trim().to_ascii_lowercase()))
-    {
+    if JUNK_SUBSTRINGS.iter().any(|pat| lower.contains(pat)) {
         return true;
     }
     // Background hero loop videos (`autoplay=1` with `controls=0` or `background=1`) hold no data.
@@ -649,10 +646,10 @@ pub fn requires_confirmation_action(
 }
 
 pub fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => s[..byte_idx].to_string(),
+        None => s.to_string(),
     }
-    s.chars().take(max_chars).collect()
 }
 
 /// Build the single-pass zero-ONNX DOM probe JS snippet.
@@ -1460,12 +1457,7 @@ mod tests {
                     item_type: "text".into(),
                     tag: "H1".into(),
                     text: "Cloud\u{200D} Platform".into(),
-                    url: String::new(),
-                    selector: String::new(),
-                    select_value: String::new(),
-                    input_type: String::new(),
-                    is_submit: false,
-                    is_overlay_dismiss: false,
+                    ..Default::default()
                 },
                 RawProbeItem {
                     item_type: "embed".into(),
@@ -1473,10 +1465,7 @@ mod tests {
                     text: "RCC Webchat".into(),
                     url: "//webchat.omni.cafe/app/?property=99".into(),
                     selector: "iframe#chat".into(),
-                    select_value: String::new(),
-                    input_type: String::new(),
-                    is_submit: false,
-                    is_overlay_dismiss: false,
+                    ..Default::default()
                 },
                 RawProbeItem {
                     item_type: "embed".into(),
@@ -1484,32 +1473,22 @@ mod tests {
                     text: "Pricing Calculator".into(),
                     url: "//canva.com/embed/abc?utm_campaign=x".into(),
                     selector: "iframe:nth-of-type(2)".into(),
-                    select_value: String::new(),
-                    input_type: String::new(),
-                    is_submit: false,
-                    is_overlay_dismiss: false,
+                    ..Default::default()
                 },
                 RawProbeItem {
                     item_type: "select_option".into(),
                     tag: "OPTION".into(),
                     text: "Billing Cycle -> Annual".into(),
-                    url: String::new(),
                     selector: "#billing-cycle".into(),
                     select_value: "annual".into(),
-                    input_type: String::new(),
-                    is_submit: false,
-                    is_overlay_dismiss: false,
+                    ..Default::default()
                 },
                 RawProbeItem {
                     item_type: "button".into(),
                     tag: "BUTTON".into(),
                     text: "Plan Limits".into(),
-                    url: String::new(),
                     selector: "#limits-btn".into(),
-                    select_value: String::new(),
-                    input_type: String::new(),
-                    is_submit: false,
-                    is_overlay_dismiss: false,
+                    ..Default::default()
                 },
             ],
         };

@@ -2056,7 +2056,7 @@ impl CrawlSession {
         Ok(out)
     }
 
-    /// Fast zero-ONNX single-pass DOM probe returning compact inline text, `@aNNN` action handles,
+    /// Fast zero-ONNX single-pass DOM probe returning compact inline text, `@a_NNN` action handles,
     /// embed URLs (`<iframe>`/`<embed>`/`<object>`/`<canvas>`), and collapsed disclosure hints.
     pub async fn probe_actions(
         &self,

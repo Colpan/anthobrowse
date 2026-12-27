@@ -24,10 +24,10 @@ pub use daemon::{
 #[cfg(feature = "decision")]
 pub use decision::{
     investigate_batch, investigate_batch_with_sink, investigate_url, load_completed_jsonl_keys,
-    AuditCheck, AuditCheckResult, CapturedApiEvidence, DecisionAnswer, DecisionContentBlock,
-    DecisionInput, DecisionQuestion, DecisionResponse, DecisionUsage, DecisionsClient,
-    EvidencePage, ExtractionResult, ExtractionSpec, InvestigationOptions, InvestigationReport,
-    InvestigationStatus, RateLimitGovernor, StepDecisionRecord,
+    resolve_effective_goal, AuditCheck, AuditCheckResult, CapturedApiEvidence, DecisionAnswer,
+    DecisionContentBlock, DecisionInput, DecisionQuestion, DecisionResponse, DecisionUsage,
+    DecisionsClient, EvidencePage, ExtractionResult, ExtractionSpec, InvestigationOptions,
+    InvestigationReport, InvestigationStatus, RateLimitGovernor, StepDecisionRecord,
 };
 pub use engine::{AnthoEngine, BrowserMode, EngineConfig};
 pub use proxy::UpstreamProxy;

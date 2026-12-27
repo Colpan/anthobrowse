@@ -236,22 +236,11 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
             bail!("--resume requires --jsonl <out.jsonl>");
         };
         let done_keys = anthobrowse::load_completed_jsonl_keys(std::path::Path::new(jl))?;
-        let fallback_check_goal = if !checks.is_empty() {
-            let ids: Vec<&str> = checks.iter().map(|c| c.id.as_str()).collect();
-            format!("Verify audit checks: {}", ids.join(", "))
-        } else {
-            "Find key page information".to_string()
-        };
         let before = targets.len();
         targets.retain(|(u, g)| {
-            let eff_g = if !g.trim().is_empty() {
-                g.trim()
-            } else {
-                fallback_check_goal.as_str()
-            };
+            let eff_g = anthobrowse::resolve_effective_goal(g, &checks);
             let cu = anthobrowse::canonicalize_visit_url(u);
-            !done_keys.contains(&(u.clone(), eff_g.to_string()))
-                && !done_keys.contains(&(cu, eff_g.to_string()))
+            !done_keys.contains(&(u.clone(), eff_g.clone())) && !done_keys.contains(&(cu, eff_g))
         });
         eprintln!(
             "Resume ({jl}): skipped {} already-completed target(s), {} remaining.",

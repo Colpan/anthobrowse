@@ -4,7 +4,8 @@ use crate::action_probe::{
 };
 use crate::engine::AnthoEngine;
 use crate::session::{
-    CapturedNetworkResponse, DynamicLoadOptions, ImageFormat, ScreenshotOptions, SessionOptions,
+    CapturedNetworkResponse, CrawlSession, DynamicLoadOptions, ImageFormat, ScreenshotOptions,
+    SessionOptions,
 };
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as B64;
@@ -184,6 +185,8 @@ pub struct DecisionsClient {
     timeout: Duration,
     max_retries_429: u32,
     governor: RateLimitGovernor,
+    /// Shared HTTP/TLS connection pool reused across Decisions API and extraction calls.
+    api_agent: Arc<ureq::Agent>,
 }
 
 impl std::fmt::Debug for DecisionsClient {
@@ -196,6 +199,28 @@ impl std::fmt::Debug for DecisionsClient {
             .field("api_key", &"<redacted>")
             .finish()
     }
+}
+
+fn make_ureq_agent(
+    timeout: Duration,
+    proxy_url: Option<&str>,
+    max_redirects: u32,
+) -> Result<ureq::Agent> {
+    let mut builder = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .max_redirects(max_redirects)
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        );
+    if let Some(p) = proxy_url {
+        let proxy = ureq::Proxy::new(p).with_context(|| format!("invalid proxy URL: {p}"))?;
+        builder = builder.proxy(Some(proxy));
+    }
+    Ok(builder.build().into())
 }
 
 impl DecisionsClient {
@@ -221,14 +246,20 @@ impl DecisionsClient {
     }
 
     pub fn new(api_key: String) -> Self {
+        let timeout = Duration::from_secs(30);
+        let api_agent = Arc::new(
+            make_ureq_agent(timeout, None, 3)
+                .expect("default ureq agent without proxy is infallible"),
+        );
         Self {
             api_key,
             model: DEFAULT_DECISION_MODEL.to_string(),
             endpoint: DEFAULT_DECISIONS_ENDPOINT.to_string(),
             generate_base_url: DEFAULT_GENERATE_BASE_URL.to_string(),
-            timeout: Duration::from_secs(30),
+            timeout,
             max_retries_429: 2,
             governor: RateLimitGovernor::default(),
+            api_agent,
         }
     }
 
@@ -249,6 +280,9 @@ impl DecisionsClient {
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        if let Ok(agent) = make_ureq_agent(timeout, None, 3) {
+            self.api_agent = Arc::new(agent);
+        }
         self
     }
 
@@ -267,21 +301,7 @@ impl DecisionsClient {
     }
 
     fn build_ureq_agent(&self, proxy_url: Option<&str>, max_redirects: u32) -> Result<ureq::Agent> {
-        let mut builder = ureq::Agent::config_builder()
-            .timeout_global(Some(self.timeout))
-            .http_status_as_error(false)
-            .max_redirects(max_redirects)
-            .tls_config(
-                ureq::tls::TlsConfig::builder()
-                    .provider(ureq::tls::TlsProvider::NativeTls)
-                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                    .build(),
-            );
-        if let Some(p) = proxy_url {
-            let proxy = ureq::Proxy::new(p).with_context(|| format!("invalid proxy URL: {p}"))?;
-            builder = builder.proxy(Some(proxy));
-        }
-        Ok(builder.build().into())
+        make_ureq_agent(self.timeout, proxy_url, max_redirects)
     }
 
     /// Blocking Decisions API call supporting text or multimodal content blocks.
@@ -296,10 +316,10 @@ impl DecisionsClient {
             questions,
         };
         let payload = serde_json::to_vec(&req).context("failed to serialize Decisions request")?;
-        let agent = self.build_ureq_agent(None, 3)?;
 
         let started = Instant::now();
-        let mut resp = agent
+        let mut resp = self
+            .api_agent
             .post(&self.endpoint)
             .header("x-goog-api-key", &self.api_key)
             .header("Content-Type", "application/json")
@@ -473,9 +493,9 @@ impl DecisionsClient {
             model.trim_start_matches("models/")
         );
 
-        let agent = self.build_ureq_agent(None, 3)?;
         let started = Instant::now();
-        let mut resp = agent
+        let mut resp = self
+            .api_agent
             .post(&url)
             .header("x-goog-api-key", &self.api_key)
             .header("Content-Type", "application/json")
@@ -1164,7 +1184,6 @@ struct FrontierEntry {
     url: String,
     label: String,
     score: f64,
-    is_pdf: bool,
 }
 
 fn push_or_boost_frontier(
@@ -1184,7 +1203,6 @@ fn push_or_boost_frontier(
     {
         return;
     }
-    let is_pdf = is_pdf_url(&url);
     if let Some(existing) = frontier.iter_mut().find(|f| f.url == url) {
         if score > existing.score {
             existing.score = score;
@@ -1192,12 +1210,7 @@ fn push_or_boost_frontier(
         return;
     }
     if frontier.len() < 48 {
-        frontier.push(FrontierEntry {
-            url,
-            label,
-            score,
-            is_pdf,
-        });
+        frontier.push(FrontierEntry { url, label, score });
     }
 }
 
@@ -1327,27 +1340,177 @@ fn filter_captured_apis(raw: Vec<CapturedNetworkResponse>) -> Vec<CapturedApiEvi
     out
 }
 
+fn merge_unique_capped(dst: &mut Vec<String>, src: &[String], cap: usize) {
+    for item in src {
+        if dst.len() >= cap {
+            break;
+        }
+        if !dst.contains(item) {
+            dst.push(item.clone());
+        }
+    }
+}
+
 fn merge_signals(dst: &mut ExtractedSignals, src: &ExtractedSignals) {
-    for c in &src.currency_amounts {
-        if !dst.currency_amounts.contains(c) && dst.currency_amounts.len() < 120 {
-            dst.currency_amounts.push(c.clone());
+    merge_unique_capped(&mut dst.currency_amounts, &src.currency_amounts, 120);
+    merge_unique_capped(&mut dst.percentages, &src.percentages, 60);
+    merge_unique_capped(&mut dst.promo_snippets, &src.promo_snippets, 30);
+    merge_unique_capped(&mut dst.pdf_urls, &src.pdf_urls, 30);
+}
+
+/// Resolve the effective audit goal string from an explicit `goal` or fallback `checks`.
+/// Shared by [`investigate_url`] and CLI `--resume` key matching so both stay in sync.
+pub fn resolve_effective_goal(goal: &str, checks: &[AuditCheck]) -> String {
+    if !goal.trim().is_empty() {
+        goal.trim().to_string()
+    } else if !checks.is_empty() {
+        let ids: Vec<&str> = checks.iter().map(|c| c.id.as_str()).collect();
+        format!("Verify audit checks: {}", ids.join(", "))
+    } else {
+        "Find key page information".to_string()
+    }
+}
+
+fn answer_noul(answers: &BTreeMap<String, DecisionAnswer>, key: &str) -> f64 {
+    match answers.get(key) {
+        Some(DecisionAnswer::Noul { noul, .. }) => *noul,
+        _ => 0.0,
+    }
+}
+
+fn answer_score(answers: &BTreeMap<String, DecisionAnswer>, key: &str) -> f64 {
+    match answers.get(key) {
+        Some(DecisionAnswer::Score { score, .. }) => *score,
+        _ => 0.0,
+    }
+}
+
+/// Apply Decisions API `chk__<id>` answers to open audit checks, returning `true` if any
+/// previously-open check resolved on this step.
+fn apply_check_answers(
+    checks: &[AuditCheck],
+    answers: &BTreeMap<String, DecisionAnswer>,
+    check_results: &mut [AuditCheckResult],
+    best_scores: &mut [f64],
+    source_url: &str,
+    step_idx: usize,
+) -> bool {
+    let mut any_resolved = false;
+    for (idx, chk) in checks.iter().enumerate() {
+        if check_results[idx].resolved {
+            continue;
+        }
+        if let Some(ans) = answers.get(&format!("chk__{}", chk.id)) {
+            let (resolved, score) = evaluate_check_resolution(chk, ans);
+            if resolved {
+                any_resolved = true;
+            }
+            if resolved || score > best_scores[idx] {
+                best_scores[idx] = score;
+                check_results[idx].answer = Some(ans.clone());
+                check_results[idx].source_url = Some(source_url.to_string());
+                check_results[idx].step = Some(step_idx);
+                check_results[idx].resolved = resolved;
+            }
         }
     }
-    for p in &src.percentages {
-        if !dst.percentages.contains(p) && dst.percentages.len() < 60 {
-            dst.percentages.push(p.clone());
-        }
+    any_resolved
+}
+
+fn infer_terminal_status(
+    opts: &InvestigationOptions,
+    check_results: &[AuditCheckResult],
+    evidence: &[EvidencePage],
+    default_if_empty: InvestigationStatus,
+) -> InvestigationStatus {
+    let all_checks_done = !opts.checks.is_empty() && check_results.iter().all(|c| c.resolved);
+    if all_checks_done
+        || (opts.checks.is_empty()
+            && evidence
+                .iter()
+                .any(|e| e.has_target_data >= opts.done_threshold))
+    {
+        InvestigationStatus::Found
+    } else if !evidence.is_empty() || check_results.iter().any(|c| c.resolved) {
+        InvestigationStatus::Partial
+    } else {
+        default_if_empty
     }
-    for s in &src.promo_snippets {
-        if !dst.promo_snippets.contains(s) && dst.promo_snippets.len() < 30 {
-            dst.promo_snippets.push(s.clone());
-        }
+}
+
+/// Return `raw_url` directly when already absolute `http(s)://`, avoiding a CDP round-trip.
+async fn resolve_action_url(session: &CrawlSession, raw_url: &str) -> String {
+    if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+        raw_url.to_string()
+    } else {
+        session
+            .resolve_href(raw_url)
+            .await
+            .unwrap_or_else(|_| raw_url.to_string())
     }
-    for u in &src.pdf_urls {
-        if !dst.pdf_urls.contains(u) && dst.pdf_urls.len() < 30 {
-            dst.pdf_urls.push(u.clone());
-        }
+}
+
+enum NavOutcome {
+    LoadedHtml,
+    QueuedPdf { url: String, via_mime: bool },
+    Failed(String),
+}
+
+/// Navigate to `url` or route it straight to multimodal PDF scoring (either by URL pattern or
+/// main-frame `Content-Type: application/pdf`), running `force_dynamic_load` on HTML pages.
+async fn navigate_or_queue_pdf(
+    session: &CrawlSession,
+    url: &str,
+    opts: &InvestigationOptions,
+    visited_urls: &mut HashSet<String>,
+    pending_pdf_url: &mut Option<String>,
+) -> NavOutcome {
+    if is_pdf_url(url) {
+        *pending_pdf_url = Some(url.to_string());
+        return NavOutcome::QueuedPdf {
+            url: url.to_string(),
+            via_mime: false,
+        };
     }
+    match session.goto(url, None).await {
+        Ok(()) => {
+            if session.is_current_document_pdf() {
+                let actual = session
+                    .telemetry()
+                    .final_url
+                    .unwrap_or_else(|| url.to_string());
+                *pending_pdf_url = Some(actual.clone());
+                NavOutcome::QueuedPdf {
+                    url: actual,
+                    via_mime: true,
+                }
+            } else {
+                let _ = session.force_dynamic_load(&opts.dynamic_load).await;
+                visited_urls.insert(canonicalize_visit_url(url));
+                NavOutcome::LoadedHtml
+            }
+        }
+        Err(err) => NavOutcome::Failed(format!("{err:#}")),
+    }
+}
+
+/// Pop the highest-scored unvisited frontier branch, navigate/queue it, and return a trace tag.
+async fn try_backtrack_frontier(
+    session: &CrawlSession,
+    frontier: &mut Vec<FrontierEntry>,
+    visited_urls: &mut HashSet<String>,
+    pending_pdf_url: &mut Option<String>,
+    opts: &InvestigationOptions,
+    backtracks_used: &mut usize,
+) -> Option<String> {
+    let next_f = pop_best_frontier(frontier, visited_urls, 0.08)?;
+    *backtracks_used += 1;
+    let tag = format!(
+        "backtrack:{} [{}] ({:.2})",
+        next_f.url, next_f.label, next_f.score
+    );
+    let _ = navigate_or_queue_pdf(session, &next_f.url, opts, visited_urls, pending_pdf_url).await;
+    Some(tag)
 }
 
 /// Drive a single Anthobrowse session autonomously using `gemini-decision-2` with frontier
@@ -1362,14 +1525,7 @@ pub async fn investigate_url(
 ) -> InvestigationReport {
     let wall_start = Instant::now();
     let max_steps = opts.max_steps.max(1);
-    let effective_goal = if !goal.trim().is_empty() {
-        goal.trim().to_string()
-    } else if !opts.checks.is_empty() {
-        let ids: Vec<&str> = opts.checks.iter().map(|c| c.id.as_str()).collect();
-        format!("Verify audit checks: {}", ids.join(", "))
-    } else {
-        "Find key page information".to_string()
-    };
+    let effective_goal = resolve_effective_goal(goal, &opts.checks);
 
     let mut check_results: Vec<AuditCheckResult> = opts
         .checks
@@ -1450,48 +1606,40 @@ pub async fn investigate_url(
     let mut frontier: Vec<FrontierEntry> = Vec::new();
     let mut pending_pdf_url: Option<String> = None;
 
-    if is_pdf_url(start_url) {
-        pending_pdf_url = Some(start_url.to_string());
-    } else if let Err(err) = session.goto(start_url, None).await {
+    if let NavOutcome::Failed(err) = navigate_or_queue_pdf(
+        &session,
+        start_url,
+        opts,
+        &mut visited_urls,
+        &mut pending_pdf_url,
+    )
+    .await
+    {
         let _ = session.close().await;
         report.status = InvestigationStatus::Error;
-        report.error = Some(format!("goto failed: {err:#}"));
+        report.error = Some(format!("goto failed: {err}"));
         report.check_results = check_results;
         report.total_wall_ms = wall_start.elapsed().as_secs_f64() * 1000.0;
         return report;
-    } else if session.is_current_document_pdf() {
-        let actual = session
-            .telemetry()
-            .final_url
-            .unwrap_or_else(|| start_url.to_string());
-        pending_pdf_url = Some(actual);
-    } else {
-        let _ = session.force_dynamic_load(&opts.dynamic_load).await;
     }
     visited_urls.insert(canonicalize_visit_url(start_url));
 
     let mut saw_low_confidence = false;
 
     for step_idx in 1..=max_steps {
-        if let Some(max_ms) = opts.max_wall_time_ms {
-            if wall_start.elapsed().as_millis() as u64 >= max_ms {
-                report.status = if !report.evidence.is_empty() {
-                    InvestigationStatus::Partial
-                } else {
-                    InvestigationStatus::BudgetExceeded
-                };
-                break;
-            }
-        }
-        if let Some(max_toks) = opts.max_input_tokens {
-            if report.total_input_tokens >= max_toks {
-                report.status = if !report.evidence.is_empty() {
-                    InvestigationStatus::Partial
-                } else {
-                    InvestigationStatus::BudgetExceeded
-                };
-                break;
-            }
+        let wall_exceeded = opts
+            .max_wall_time_ms
+            .is_some_and(|max_ms| wall_start.elapsed().as_millis() as u64 >= max_ms);
+        let tok_exceeded = opts
+            .max_input_tokens
+            .is_some_and(|max_toks| report.total_input_tokens >= max_toks);
+        if wall_exceeded || tok_exceeded {
+            report.status = if !report.evidence.is_empty() {
+                InvestigationStatus::Partial
+            } else {
+                InvestigationStatus::BudgetExceeded
+            };
+            break;
         }
 
         // Branch A: Direct multimodal PDF evaluation when target is a PDF document.
@@ -1566,36 +1714,16 @@ pub async fn investigate_url(
                         report.total_cost_usd += step_cost;
                         report.total_api_ms += timed.latency_ms;
 
-                        let has_target = match timed.response.answers.get("has_target_data") {
-                            Some(DecisionAnswer::Noul { noul, .. }) => *noul,
-                            _ => 0.0,
-                        };
-                        let relevance = match timed.response.answers.get("page_relevance") {
-                            Some(DecisionAnswer::Score { score, .. }) => *score,
-                            _ => 0.0,
-                        };
-
-                        let mut any_pdf_check_resolved = false;
-                        for (idx, chk) in opts.checks.iter().enumerate() {
-                            if check_results[idx].resolved {
-                                continue;
-                            }
-                            if let Some(ans) =
-                                timed.response.answers.get(&format!("chk__{}", chk.id))
-                            {
-                                let (resolved, score) = evaluate_check_resolution(chk, ans);
-                                if resolved {
-                                    any_pdf_check_resolved = true;
-                                }
-                                if resolved || score > best_check_scores[idx] {
-                                    best_check_scores[idx] = score;
-                                    check_results[idx].answer = Some(ans.clone());
-                                    check_results[idx].source_url = Some(pdf_url.clone());
-                                    check_results[idx].step = Some(step_idx);
-                                    check_results[idx].resolved = resolved;
-                                }
-                            }
-                        }
+                        let has_target = answer_noul(&timed.response.answers, "has_target_data");
+                        let relevance = answer_score(&timed.response.answers, "page_relevance");
+                        let any_pdf_check_resolved = apply_check_answers(
+                            &opts.checks,
+                            &timed.response.answers,
+                            &mut check_results,
+                            &mut best_check_scores,
+                            &pdf_url,
+                            step_idx,
+                        );
 
                         merge_signals(&mut report.aggregated_signals, &dummy_snap.signals);
                         if (has_target >= 0.40 || relevance >= 2.0 || any_pdf_check_resolved)
@@ -1616,62 +1744,50 @@ pub async fn investigate_url(
                                     pdf_url,
                                     pdf_bytes.len()
                                 ),
-                                media_mime_type: if opts.extract.is_some() {
-                                    Some("application/pdf".to_string())
-                                } else {
-                                    None
-                                },
-                                media_base64: if opts.extract.is_some() {
-                                    Some(pdf_b64)
-                                } else {
-                                    None
-                                },
+                                media_mime_type: opts
+                                    .extract
+                                    .is_some()
+                                    .then(|| "application/pdf".to_string()),
+                                media_base64: opts.extract.is_some().then_some(pdf_b64),
                             });
                         }
 
                         let all_checks_done =
                             opts.checks.is_empty() || check_results.iter().all(|c| c.resolved);
-                        let mut executed = "scored_pdf".to_string();
-                        let mut done = false;
-
-                        if has_target >= opts.done_threshold && all_checks_done {
-                            report.status = InvestigationStatus::Found;
-                            executed = "done_found_pdf".to_string();
-                            done = true;
-                        } else if opts.enable_backtracking {
-                            if let Some(next_f) =
-                                pop_best_frontier(&mut frontier, &visited_urls, 0.08)
-                            {
-                                report.backtracks_used += 1;
-                                executed = format!("backtrack:{}", next_f.url);
-                                if next_f.is_pdf {
-                                    pending_pdf_url = Some(next_f.url);
-                                } else if session.goto(&next_f.url, None).await.is_ok() {
-                                    if session.is_current_document_pdf() {
-                                        pending_pdf_url = Some(
-                                            session.telemetry().final_url.unwrap_or(next_f.url),
-                                        );
-                                    } else {
-                                        let _ =
-                                            session.force_dynamic_load(&opts.dynamic_load).await;
-                                    }
+                        let (executed, done) =
+                            if has_target >= opts.done_threshold && all_checks_done {
+                                report.status = InvestigationStatus::Found;
+                                ("done_found_pdf".to_string(), true)
+                            } else if opts.enable_backtracking {
+                                if let Some(bt_tag) = try_backtrack_frontier(
+                                    &session,
+                                    &mut frontier,
+                                    &mut visited_urls,
+                                    &mut pending_pdf_url,
+                                    opts,
+                                    &mut report.backtracks_used,
+                                )
+                                .await
+                                {
+                                    (bt_tag, false)
+                                } else {
+                                    report.status = infer_terminal_status(
+                                        opts,
+                                        &check_results,
+                                        &report.evidence,
+                                        InvestigationStatus::NotFound,
+                                    );
+                                    ("scored_pdf".to_string(), true)
                                 }
                             } else {
-                                report.status = if !report.evidence.is_empty() {
-                                    InvestigationStatus::Found
-                                } else {
-                                    InvestigationStatus::NotFound
-                                };
-                                done = true;
-                            }
-                        } else {
-                            report.status = if !report.evidence.is_empty() {
-                                InvestigationStatus::Found
-                            } else {
-                                InvestigationStatus::NotFound
+                                report.status = infer_terminal_status(
+                                    opts,
+                                    &check_results,
+                                    &report.evidence,
+                                    InvestigationStatus::NotFound,
+                                );
+                                ("scored_pdf".to_string(), true)
                             };
-                            done = true;
-                        }
 
                         report.trace.push(StepDecisionRecord {
                             step: step_idx,
@@ -1698,22 +1814,19 @@ pub async fn investigate_url(
                     }
                 }
                 Err(err) => {
-                    if opts.enable_backtracking {
-                        if let Some(next_f) = pop_best_frontier(&mut frontier, &visited_urls, 0.08)
-                        {
-                            report.backtracks_used += 1;
-                            if next_f.is_pdf {
-                                pending_pdf_url = Some(next_f.url);
-                            } else if session.goto(&next_f.url, None).await.is_ok() {
-                                if session.is_current_document_pdf() {
-                                    pending_pdf_url =
-                                        Some(session.telemetry().final_url.unwrap_or(next_f.url));
-                                } else {
-                                    let _ = session.force_dynamic_load(&opts.dynamic_load).await;
-                                }
-                            }
-                            continue;
-                        }
+                    if opts.enable_backtracking
+                        && try_backtrack_frontier(
+                            &session,
+                            &mut frontier,
+                            &mut visited_urls,
+                            &mut pending_pdf_url,
+                            opts,
+                            &mut report.backtracks_used,
+                        )
+                        .await
+                        .is_some()
+                    {
+                        continue;
                     }
                     report.error = Some(format!("PDF fetch failed: {err:#}"));
                     report.status = if !report.evidence.is_empty() {
@@ -1840,22 +1953,10 @@ pub async fn investigate_url(
         report.total_cost_usd += step_cost;
         report.total_api_ms += timed.latency_ms;
 
-        let has_target = match timed.response.answers.get("has_target_data") {
-            Some(DecisionAnswer::Noul { noul, .. }) => *noul,
-            _ => 0.0,
-        };
-        let has_embed = match timed.response.answers.get("has_relevant_embed") {
-            Some(DecisionAnswer::Noul { noul, .. }) => *noul,
-            _ => 0.0,
-        };
-        let has_overlay = match timed.response.answers.get("has_blocking_overlay") {
-            Some(DecisionAnswer::Noul { noul, .. }) => *noul,
-            _ => 0.0,
-        };
-        let relevance = match timed.response.answers.get("page_relevance") {
-            Some(DecisionAnswer::Score { score, .. }) => *score,
-            _ => 0.0,
-        };
+        let has_target = answer_noul(&timed.response.answers, "has_target_data");
+        let has_embed = answer_noul(&timed.response.answers, "has_relevant_embed");
+        let has_overlay = answer_noul(&timed.response.answers, "has_blocking_overlay");
+        let relevance = answer_score(&timed.response.answers, "page_relevance");
         let (chosen, confidence, choice_probs) = match timed.response.answers.get("next_action") {
             Some(DecisionAnswer::Choice {
                 choice,
@@ -1876,37 +1977,25 @@ pub async fn investigate_url(
             let _ = session.tick_paintless(1).await;
         }
 
-        let mut any_check_resolved_here = false;
-        for (idx, chk) in opts.checks.iter().enumerate() {
-            if check_results[idx].resolved {
-                continue;
-            }
-            if let Some(ans) = timed.response.answers.get(&format!("chk__{}", chk.id)) {
-                let (resolved, score) = evaluate_check_resolution(chk, ans);
-                if resolved {
-                    any_check_resolved_here = true;
-                }
-                if resolved || score > best_check_scores[idx] {
-                    best_check_scores[idx] = score;
-                    check_results[idx].answer = Some(ans.clone());
-                    check_results[idx].source_url = Some(snap.url.clone());
-                    check_results[idx].step = Some(step_idx);
-                    check_results[idx].resolved = resolved;
-                }
-            }
-        }
+        let any_check_resolved_here = apply_check_answers(
+            &opts.checks,
+            &timed.response.answers,
+            &mut check_results,
+            &mut best_check_scores,
+            &snap.url,
+            step_idx,
+        );
 
         // Seed runner-up navigable branches into the priority frontier without serial CDP round-trips
         // when URLs are already absolute (resolved in-browser during `probe_actions`).
         if opts.enable_backtracking {
             for a in &snap.actions {
-                if a.requires_confirmation {
-                    continue;
-                }
-                if !matches!(
-                    a.kind,
-                    ActionKind::Link | ActionKind::Iframe | ActionKind::Embed
-                ) {
+                if a.requires_confirmation
+                    || !matches!(
+                        a.kind,
+                        ActionKind::Link | ActionKind::Iframe | ActionKind::Embed
+                    )
+                {
                     continue;
                 }
                 let Some(ref raw_u) = a.url else { continue };
@@ -1919,14 +2008,7 @@ pub async fn investigate_url(
                         0.0
                     } + 0.04 * relevance;
                 if prob >= 0.06 || (is_emb && has_embed >= 0.65) {
-                    let resolved = if raw_u.starts_with("http://") || raw_u.starts_with("https://")
-                    {
-                        raw_u.clone()
-                    } else if let Ok(r) = session.resolve_href(raw_u).await {
-                        r
-                    } else {
-                        continue;
-                    };
+                    let resolved = resolve_action_url(&session, raw_u).await;
                     push_or_boost_frontier(
                         &mut frontier,
                         &visited_urls,
@@ -1986,11 +2068,8 @@ pub async fn investigate_url(
                 captured_apis,
                 signals: page_signals,
                 text: truncate_chars(&full_text, 22_000),
-                media_mime_type: if opts.extract.is_some() && frame_b64.is_some() {
-                    Some("image/jpeg".to_string())
-                } else {
-                    None
-                },
+                media_mime_type: (opts.extract.is_some() && frame_b64.is_some())
+                    .then(|| "image/jpeg".to_string()),
                 media_base64: if opts.extract.is_some() {
                     frame_b64
                 } else {
@@ -2001,7 +2080,7 @@ pub async fn investigate_url(
             merge_signals(&mut report.aggregated_signals, &snap.signals);
         }
 
-        // Rank unvisited non-junk embeds/PDFs by `choice.probabilities` instead of DOM order!
+        // Rank unvisited non-junk embeds/PDFs by `choice.probabilities` instead of DOM order.
         let best_unvisited_embed = snap
             .actions
             .iter()
@@ -2042,16 +2121,13 @@ pub async fn investigate_url(
             matches!(i.kind, ActionKind::Iframe | ActionKind::Embed)
                 || i.url.as_deref().is_some_and(is_pdf_url)
         });
-        let fastpath_embed = if opts.follow_relevant_embeds
+        let fastpath_embed = (opts.follow_relevant_embeds
             && has_embed >= 0.88
             && confidence < 0.45
             && !chosen_is_embed_or_pdf
-            && parse_fill_choice_id(&chosen).is_none()
-        {
-            best_unvisited_embed
-        } else {
-            None
-        };
+            && parse_fill_choice_id(&chosen).is_none())
+        .then_some(best_unvisited_embed)
+        .flatten();
 
         let mut executed = String::new();
         let mut done = false;
@@ -2059,31 +2135,25 @@ pub async fn investigate_url(
 
         if let Some(emb) = fastpath_embed {
             if let Some(ref emb_url) = emb.url {
-                let resolved = if emb_url.starts_with("http://") || emb_url.starts_with("https://")
+                let resolved = resolve_action_url(&session, emb_url).await;
+                visited_keys.insert(format!("url:{}", canonicalize_visit_url(&resolved)));
+                match navigate_or_queue_pdf(
+                    &session,
+                    &resolved,
+                    opts,
+                    &mut visited_urls,
+                    &mut pending_pdf_url,
+                )
+                .await
                 {
-                    emb_url.clone()
-                } else {
-                    session
-                        .resolve_href(emb_url)
-                        .await
-                        .unwrap_or_else(|_| emb_url.clone())
-                };
-                let canon_emb = canonicalize_visit_url(&resolved);
-                visited_keys.insert(format!("url:{canon_emb}"));
-                if is_pdf_url(&resolved) {
-                    executed = format!("follow_pdf_fastpath:{resolved}");
-                    pending_pdf_url = Some(resolved);
-                } else {
-                    executed = format!("follow_embed_fastpath:{resolved}");
-                    if session.goto(&resolved, None).await.is_ok() {
-                        if session.is_current_document_pdf() {
-                            pending_pdf_url =
-                                Some(session.telemetry().final_url.unwrap_or(resolved));
-                        } else {
-                            let _ = session.force_dynamic_load(&opts.dynamic_load).await;
-                            visited_urls.insert(canon_emb);
-                        }
-                    } else {
+                    NavOutcome::QueuedPdf { url, .. } => {
+                        executed = format!("follow_pdf_fastpath:{url}");
+                    }
+                    NavOutcome::LoadedHtml => {
+                        executed = format!("follow_embed_fastpath:{resolved}");
+                    }
+                    NavOutcome::Failed(_) => {
+                        executed = format!("follow_embed_error:{resolved}");
                         need_backtrack = opts.enable_backtracking;
                     }
                 }
@@ -2122,44 +2192,33 @@ pub async fn investigate_url(
                 && has_embed < opts.embed_threshold
                 && all_checks_resolved)
         {
-            if opts.follow_relevant_embeds && has_embed >= opts.embed_threshold {
-                if let Some(emb) = best_unvisited_embed {
-                    if let Some(ref emb_url) = emb.url {
-                        let resolved =
-                            if emb_url.starts_with("http://") || emb_url.starts_with("https://") {
-                                emb_url.clone()
-                            } else {
-                                session
-                                    .resolve_href(emb_url)
-                                    .await
-                                    .unwrap_or_else(|_| emb_url.clone())
-                            };
-                        let canon_emb = canonicalize_visit_url(&resolved);
-                        visited_keys.insert(format!("url:{canon_emb}"));
-                        if is_pdf_url(&resolved) {
-                            executed = format!("follow_pdf:{resolved}");
-                            pending_pdf_url = Some(resolved);
-                        } else {
+            if let Some(emb) = (opts.follow_relevant_embeds && has_embed >= opts.embed_threshold)
+                .then_some(best_unvisited_embed)
+                .flatten()
+            {
+                if let Some(ref emb_url) = emb.url {
+                    let resolved = resolve_action_url(&session, emb_url).await;
+                    visited_keys.insert(format!("url:{}", canonicalize_visit_url(&resolved)));
+                    match navigate_or_queue_pdf(
+                        &session,
+                        &resolved,
+                        opts,
+                        &mut visited_urls,
+                        &mut pending_pdf_url,
+                    )
+                    .await
+                    {
+                        NavOutcome::QueuedPdf { url, .. } => {
+                            executed = format!("follow_pdf:{url}");
+                        }
+                        NavOutcome::LoadedHtml => {
                             executed = format!("follow_embed:{resolved}");
-                            if session.goto(&resolved, None).await.is_ok() {
-                                if session.is_current_document_pdf() {
-                                    pending_pdf_url =
-                                        Some(session.telemetry().final_url.unwrap_or(resolved));
-                                } else {
-                                    let _ = session.force_dynamic_load(&opts.dynamic_load).await;
-                                    visited_urls.insert(canon_emb);
-                                }
-                            } else {
-                                need_backtrack = true;
-                            }
+                        }
+                        NavOutcome::Failed(_) => {
+                            executed = format!("follow_embed_error:{resolved}");
+                            need_backtrack = true;
                         }
                     }
-                } else if !all_checks_resolved && opts.enable_backtracking {
-                    need_backtrack = true;
-                } else {
-                    executed = "done_found".to_string();
-                    report.status = InvestigationStatus::Found;
-                    done = true;
                 }
             } else if !all_checks_resolved && opts.enable_backtracking {
                 need_backtrack = true;
@@ -2211,35 +2270,29 @@ pub async fn investigate_url(
                 ActionKind::Iframe | ActionKind::Embed | ActionKind::Link
             ) {
                 if let Some(ref raw_url) = item.url {
-                    let resolved =
-                        if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
-                            raw_url.clone()
-                        } else {
-                            session
-                                .resolve_href(raw_url)
-                                .await
-                                .unwrap_or_else(|_| raw_url.clone())
-                        };
-                    if is_pdf_url(&resolved) {
-                        executed = format!("goto_pdf:{resolved}");
-                        pending_pdf_url = Some(resolved);
-                    } else {
-                        executed = format!("goto:{resolved}");
-                        if let Err(err) = session.goto(&resolved, None).await {
+                    let resolved = resolve_action_url(&session, raw_url).await;
+                    match navigate_or_queue_pdf(
+                        &session,
+                        &resolved,
+                        opts,
+                        &mut visited_urls,
+                        &mut pending_pdf_url,
+                    )
+                    .await
+                    {
+                        NavOutcome::QueuedPdf { url, via_mime } => {
+                            executed = if via_mime {
+                                format!("goto_pdf_mime:{url}")
+                            } else {
+                                format!("goto_pdf:{url}")
+                            };
+                        }
+                        NavOutcome::LoadedHtml => executed = format!("goto:{resolved}"),
+                        NavOutcome::Failed(err) => {
                             executed = format!("goto_error:{err}");
                             if opts.enable_backtracking {
                                 need_backtrack = true;
                             }
-                        } else if session.is_current_document_pdf() {
-                            let actual = session
-                                .telemetry()
-                                .final_url
-                                .unwrap_or_else(|| resolved.clone());
-                            executed = format!("goto_pdf_mime:{actual}");
-                            pending_pdf_url = Some(actual);
-                        } else {
-                            let _ = session.force_dynamic_load(&opts.dynamic_load).await;
-                            visited_urls.insert(canonicalize_visit_url(&resolved));
                         }
                     }
                 } else {
@@ -2284,20 +2337,26 @@ pub async fn investigate_url(
                         if let Some(pop) = popup_url {
                             let canon_pop = canonicalize_visit_url(&pop);
                             if !canon_pop.is_empty() && !visited_urls.contains(&canon_pop) {
-                                if is_pdf_url(&pop) {
-                                    executed = format!("click_popup_pdf:{pop}");
-                                    pending_pdf_url = Some(pop);
-                                } else if session.goto(&pop, None).await.is_ok() {
-                                    if session.is_current_document_pdf() {
-                                        let actual = session.telemetry().final_url.unwrap_or(pop);
-                                        executed = format!("click_popup_pdf_mime:{actual}");
-                                        pending_pdf_url = Some(actual);
-                                    } else {
-                                        executed = format!("click_popup:{pop}");
-                                        let _ =
-                                            session.force_dynamic_load(&opts.dynamic_load).await;
-                                        visited_urls.insert(canon_pop);
+                                match navigate_or_queue_pdf(
+                                    &session,
+                                    &pop,
+                                    opts,
+                                    &mut visited_urls,
+                                    &mut pending_pdf_url,
+                                )
+                                .await
+                                {
+                                    NavOutcome::QueuedPdf { url, via_mime } => {
+                                        executed = if via_mime {
+                                            format!("click_popup_pdf_mime:{url}")
+                                        } else {
+                                            format!("click_popup_pdf:{url}")
+                                        };
                                     }
+                                    NavOutcome::LoadedHtml => {
+                                        executed = format!("click_popup:{pop}");
+                                    }
+                                    NavOutcome::Failed(_) => {}
                                 }
                             }
                         }
@@ -2321,38 +2380,25 @@ pub async fn investigate_url(
         }
 
         if need_backtrack {
-            if let Some(next_f) = pop_best_frontier(&mut frontier, &visited_urls, 0.08) {
-                report.backtracks_used += 1;
-                executed = format!(
-                    "backtrack:{} [{}] ({:.2})",
-                    next_f.url, next_f.label, next_f.score
-                );
-                if next_f.is_pdf {
-                    pending_pdf_url = Some(next_f.url);
-                } else if session.goto(&next_f.url, None).await.is_ok() {
-                    if session.is_current_document_pdf() {
-                        pending_pdf_url = Some(session.telemetry().final_url.unwrap_or(next_f.url));
-                    } else {
-                        let _ = session.force_dynamic_load(&opts.dynamic_load).await;
-                        visited_urls.insert(canonicalize_visit_url(&next_f.url));
-                    }
-                }
+            if let Some(bt_tag) = try_backtrack_frontier(
+                &session,
+                &mut frontier,
+                &mut visited_urls,
+                &mut pending_pdf_url,
+                opts,
+                &mut report.backtracks_used,
+            )
+            .await
+            {
+                executed = bt_tag;
             } else {
                 executed = "stop_frontier_exhausted".to_string();
-                let all_done = !opts.checks.is_empty() && check_results.iter().all(|c| c.resolved);
-                report.status = if all_done
-                    || (opts.checks.is_empty()
-                        && report
-                            .evidence
-                            .iter()
-                            .any(|e| e.has_target_data >= opts.done_threshold))
-                {
-                    InvestigationStatus::Found
-                } else if !report.evidence.is_empty() || check_results.iter().any(|c| c.resolved) {
-                    InvestigationStatus::Partial
-                } else {
-                    InvestigationStatus::NotFound
-                };
+                report.status = infer_terminal_status(
+                    opts,
+                    &check_results,
+                    &report.evidence,
+                    InvestigationStatus::NotFound,
+                );
                 done = true;
             }
         }
@@ -2446,18 +2492,12 @@ pub async fn investigate_url(
     let _ = session.close().await;
 
     if report.status == InvestigationStatus::MaxSteps {
-        let all_done = !opts.checks.is_empty() && check_results.iter().all(|c| c.resolved);
-        if all_done
-            || (opts.checks.is_empty()
-                && report
-                    .evidence
-                    .iter()
-                    .any(|e| e.has_target_data >= opts.done_threshold))
-        {
-            report.status = InvestigationStatus::Found;
-        } else if !report.evidence.is_empty() || check_results.iter().any(|c| c.resolved) {
-            report.status = InvestigationStatus::Partial;
-        }
+        report.status = infer_terminal_status(
+            opts,
+            &check_results,
+            &report.evidence,
+            InvestigationStatus::MaxSteps,
+        );
     }
 
     if let Some(ref extract_spec) = opts.extract {
@@ -2664,6 +2704,23 @@ mod tests {
         assert!(!evaluate_check_resolution(&chk, &neg).0);
     }
 
+    fn make_test_action(id: &str, kind: ActionKind, tag: &str, label: &str) -> ActionItem {
+        ActionItem {
+            id: id.into(),
+            kind,
+            tag: tag.into(),
+            label: label.into(),
+            url: None,
+            selector_hint: None,
+            select_value: None,
+            requires_confirmation: false,
+            disclosure_kind: None,
+            hidden_panel_chars: None,
+            hidden_panel_items: None,
+            hidden_panel_text: None,
+        }
+    }
+
     #[test]
     fn compact_questions_include_select_options_pdfs_form_inputs_checks_and_omit_confirm() {
         let snap = ActionSnapshot {
@@ -2685,74 +2742,28 @@ mod tests {
             view: "@a_001 [IFR] Pricing (https://canva.com/x)\n@a_002 [BTN] [CONFIRM] Pay Now\n@a_003 [OPT] Billing -> Annual\n@a_004 [LNK] [PDF] Pricing PDF (https://example.com/pricing.pdf)\n@a_005 [INP:search] Search docs".into(),
             actions: vec![
                 ActionItem {
-                    id: "a_001".into(),
-                    kind: ActionKind::Iframe,
-                    tag: "IFRAME".into(),
-                    label: "Pricing".into(),
                     url: Some("https://canva.com/x".into()),
                     selector_hint: Some("iframe".into()),
-                    select_value: None,
-                    requires_confirmation: false,
-                    disclosure_kind: None,
-                    hidden_panel_chars: None,
-                    hidden_panel_items: None,
-                    hidden_panel_text: None,
+                    ..make_test_action("a_001", ActionKind::Iframe, "IFRAME", "Pricing")
                 },
                 ActionItem {
-                    id: "a_002".into(),
-                    kind: ActionKind::Button,
-                    tag: "BUTTON".into(),
-                    label: "Pay Now".into(),
-                    url: None,
                     selector_hint: Some("#pay".into()),
-                    select_value: None,
                     requires_confirmation: true,
-                    disclosure_kind: None,
-                    hidden_panel_chars: None,
-                    hidden_panel_items: None,
-                    hidden_panel_text: None,
+                    ..make_test_action("a_002", ActionKind::Button, "BUTTON", "Pay Now")
                 },
                 ActionItem {
-                    id: "a_003".into(),
-                    kind: ActionKind::SelectOption,
-                    tag: "OPTION".into(),
-                    label: "Billing -> Annual".into(),
-                    url: None,
                     selector_hint: Some("#billing".into()),
                     select_value: Some("annual".into()),
-                    requires_confirmation: false,
-                    disclosure_kind: None,
-                    hidden_panel_chars: None,
-                    hidden_panel_items: None,
-                    hidden_panel_text: None,
+                    ..make_test_action("a_003", ActionKind::SelectOption, "OPTION", "Billing -> Annual")
                 },
                 ActionItem {
-                    id: "a_004".into(),
-                    kind: ActionKind::Link,
-                    tag: "A".into(),
-                    label: "Pricing PDF".into(),
                     url: Some("https://example.com/pricing.pdf".into()),
                     selector_hint: Some("a.pdf".into()),
-                    select_value: None,
-                    requires_confirmation: false,
-                    disclosure_kind: None,
-                    hidden_panel_chars: None,
-                    hidden_panel_items: None,
-                    hidden_panel_text: None,
+                    ..make_test_action("a_004", ActionKind::Link, "A", "Pricing PDF")
                 },
                 ActionItem {
-                    id: "a_005".into(),
-                    kind: ActionKind::Input,
-                    tag: "INPUT".into(),
-                    label: "Search docs".into(),
-                    url: None,
                     selector_hint: Some("input#search".into()),
-                    select_value: None,
-                    requires_confirmation: false,
-                    disclosure_kind: None,
-                    hidden_panel_chars: None,
-                    hidden_panel_items: None,
-                    hidden_panel_text: None,
+                    ..make_test_action("a_005", ActionKind::Input, "INPUT", "Search docs")
                 },
             ],
             text_evidence: String::new(),
@@ -2846,7 +2857,7 @@ mod tests {
         assert_eq!(frontier.len(), 2);
         let best = pop_best_frontier(&mut frontier, &visited, 0.08).unwrap();
         assert_eq!(best.url, "https://example.com/fees.pdf");
-        assert!(best.is_pdf);
+        assert!(is_pdf_url(&best.url));
         visited.insert("https://example.com/faq".into());
         assert!(pop_best_frontier(&mut frontier, &visited, 0.08).is_none());
 
@@ -2855,6 +2866,26 @@ mod tests {
         let err = anyhow::anyhow!("HTTP 429: {msg}");
         assert!(is_rate_limited(&err));
         assert_eq!(parse_retry_after_secs(&err), Some(15));
+    }
+
+    #[test]
+    fn resolves_effective_goal_from_explicit_text_or_audit_checks() {
+        let checks = vec![
+            AuditCheck::yes_no("pricing", "Is pricing shown?"),
+            AuditCheck::yes_no("sla", "Is an SLA shown?"),
+        ];
+        assert_eq!(
+            resolve_effective_goal("  find fees  ", &checks),
+            "find fees"
+        );
+        assert_eq!(
+            resolve_effective_goal("", &checks),
+            "Verify audit checks: pricing, sla"
+        );
+        assert_eq!(
+            resolve_effective_goal("   ", &[]),
+            "Find key page information"
+        );
     }
 
     #[test]
