@@ -26,10 +26,10 @@ async fn main() -> Result<()> {
         }
         _ => {
             println!("Usage:");
-            println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--workers 2] [--recycle-every 500] [--max-contexts-per-worker 4] [--js-max-heap-mb 256] [--headed] [--display :99] [--chrome-bin <path>]");
-            println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--actions] [--force-dynamic] [--accelerate-timers] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--viewport-width <px>] [--output-width <px>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--workers 2] [--recycle-every 500] [--max-contexts-per-worker 4] [--js-max-heap-mb 256] [--strict-isolation] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--actions] [--force-dynamic] [--accelerate-timers] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--block-private-net] [--strict-isolation] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--viewport-width <px>] [--output-width <px>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
             #[cfg(feature = "decision")]
-            println!("  anthobrowse investigate [<url> | --batch <urls.txt>] [--goal <text>] [--check <id=question>]... [--checks-file <checks.json>] [--extract <prompt>] [--extract-schema <schema.json>] [--extract-model gemini-flash-lite-latest] [--max-steps 6] [--concurrency 4] [--workers 2] [--max-contexts-per-worker 4] [--rpm <N>] [--tpm <N>] [--max-tokens <N>] [--timeout-ms <ms>] [--no-backtrack] [--no-multimodal] [--no-xhr] [--model gemini-decision-2] [--proxy <url>] [--out <report.json>] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse investigate [<url> | --batch <urls.txt>] [--goal <text>] [--check <id=question>]... [--checks-file <checks.json>] [--input <key=value>]... [--extract <prompt>] [--extract-schema <schema.json>] [--extract-model gemini-flash-lite-latest] [--max-steps 6] [--concurrency 4] [--workers 2] [--max-contexts-per-worker 4] [--rpm <N>] [--tpm <N>] [--max-tokens <N>] [--timeout-ms <ms>] [--no-backtrack] [--no-multimodal] [--no-xhr] [--allow-private-net] [--strict-isolation] [--model gemini-decision-2] [--proxy <url>] [--out <report.json>] [--jsonl <out.jsonl>] [--resume] [--headed] [--display :99] [--chrome-bin <path>]");
             println!("  anthobrowse batch [urls.txt] [--workers 2] [--concurrency 16] [--recycle-every 40] [--screenshots 4]");
             println!("  cargo run --release --example verify");
             Ok(())
@@ -39,10 +39,14 @@ async fn main() -> Result<()> {
 
 #[cfg(feature = "decision")]
 async fn run_investigate_cli(args: &[String]) -> Result<()> {
+    use std::io::Write as _;
+
     let mut url: Option<String> = None;
     let mut batch_file: Option<String> = None;
     let mut goal: Option<String> = None;
     let mut checks: Vec<anthobrowse::AuditCheck> = Vec::new();
+    let mut form_inputs: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     let mut extract_prompt: Option<String> = None;
     let mut extract_schema_path: Option<String> = None;
     let mut extract_model = anthobrowse::decision::DEFAULT_EXTRACTION_MODEL.to_string();
@@ -57,9 +61,13 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
     let mut enable_backtracking = true;
     let mut multimodal_fallback = true;
     let mut capture_xhr_json = true;
+    let mut allow_private_network = false;
+    let mut strict_site_isolation = false;
     let mut model: Option<String> = None;
     let mut proxy_raw: Option<String> = None;
     let mut out_path: Option<String> = None;
+    let mut jsonl_path: Option<String> = None;
+    let mut resume = false;
     let mut headed = false;
     let mut display: Option<String> = None;
     let mut chrome_bin: Option<std::path::PathBuf> = None;
@@ -92,6 +100,25 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
                 let mut loaded: Vec<anthobrowse::AuditCheck> = serde_json::from_str(&txt)
                     .with_context(|| "invalid JSON array of AuditCheck in --checks-file")?;
                 checks.append(&mut loaded);
+                i += 1;
+            }
+            "--input" if i + 1 < args.len() => {
+                let raw = &args[i + 1];
+                let (k_raw, v_raw) = match raw.split_once('=') {
+                    Some((k, v)) => (k.trim().to_string(), v.to_string()),
+                    None => (format!("q{}", form_inputs.len() + 1), raw.clone()),
+                };
+                let clean_k: String = k_raw
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                    .take(24)
+                    .collect();
+                let key = if clean_k.is_empty() {
+                    format!("q{}", form_inputs.len() + 1)
+                } else {
+                    clean_k
+                };
+                form_inputs.insert(key, v_raw);
                 i += 1;
             }
             "--extract" if i + 1 < args.len() => {
@@ -141,6 +168,9 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
             "--no-backtrack" => enable_backtracking = false,
             "--no-multimodal" => multimodal_fallback = false,
             "--no-xhr" => capture_xhr_json = false,
+            "--allow-private-net" => allow_private_network = true,
+            "--strict-isolation" => strict_site_isolation = true,
+            "--resume" => resume = true,
             "--model" if i + 1 < args.len() => {
                 model = Some(args[i + 1].clone());
                 i += 1;
@@ -151,6 +181,10 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
             }
             "--out" if i + 1 < args.len() => {
                 out_path = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--jsonl" if i + 1 < args.len() => {
+                jsonl_path = Some(args[i + 1].clone());
                 i += 1;
             }
             "--headed" => headed = true,
@@ -169,7 +203,7 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
     }
 
     let default_goal = goal.unwrap_or_default();
-    let targets: Vec<(String, String)> = if let Some(path) = batch_file {
+    let mut targets: Vec<(String, String)> = if let Some(path) = batch_file {
         let content = std::fs::read_to_string(&path)
             .with_context(|| format!("failed to read batch file {path}"))?;
         let mut list = Vec::new();
@@ -195,6 +229,53 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
             bail!("Missing --goal <text> or --check <id=question> for `anthobrowse investigate`");
         }
         vec![(u, default_goal)]
+    };
+
+    if resume {
+        let Some(ref jl) = jsonl_path else {
+            bail!("--resume requires --jsonl <out.jsonl>");
+        };
+        let done_keys = anthobrowse::load_completed_jsonl_keys(std::path::Path::new(jl))?;
+        let fallback_check_goal = if !checks.is_empty() {
+            let ids: Vec<&str> = checks.iter().map(|c| c.id.as_str()).collect();
+            format!("Verify audit checks: {}", ids.join(", "))
+        } else {
+            "Find key page information".to_string()
+        };
+        let before = targets.len();
+        targets.retain(|(u, g)| {
+            let eff_g = if !g.trim().is_empty() {
+                g.trim()
+            } else {
+                fallback_check_goal.as_str()
+            };
+            let cu = anthobrowse::canonicalize_visit_url(u);
+            !done_keys.contains(&(u.clone(), eff_g.to_string()))
+                && !done_keys.contains(&(cu, eff_g.to_string()))
+        });
+        eprintln!(
+            "Resume ({jl}): skipped {} already-completed target(s), {} remaining.",
+            before.saturating_sub(targets.len()),
+            targets.len()
+        );
+        if targets.is_empty() {
+            println!("[]");
+            return Ok(());
+        }
+    }
+
+    let mut jsonl_writer = match jsonl_path {
+        Some(ref jl) => {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(resume)
+                .truncate(!resume)
+                .open(jl)
+                .with_context(|| format!("failed to open --jsonl output {jl}"))?;
+            Some(std::io::BufWriter::new(file))
+        }
+        None => None,
     };
 
     let response_schema = match extract_schema_path {
@@ -225,6 +306,8 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
         enable_backtracking,
         multimodal_fallback,
         capture_xhr_json,
+        allow_private_network,
+        form_inputs,
         max_input_tokens,
         max_wall_time_ms,
         checks,
@@ -240,6 +323,7 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
         binary_path: chrome_bin,
         worker_processes: workers,
         max_contexts_per_worker,
+        strict_site_isolation,
         browser_mode: if headed {
             BrowserMode::HeadedChrome { display }
         } else {
@@ -249,8 +333,23 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
     })
     .await?;
 
-    let reports =
-        anthobrowse::investigate_batch(&engine, &client, targets, concurrency, opts).await;
+    let reports = anthobrowse::investigate_batch_with_sink(
+        &engine,
+        &client,
+        targets,
+        concurrency,
+        opts,
+        |rep| {
+            if let Some(ref mut w) = jsonl_writer {
+                if let Ok(line) = serde_json::to_string(rep) {
+                    let _ = writeln!(w, "{line}");
+                    let _ = w.flush();
+                }
+            }
+        },
+    )
+    .await;
+
     let json_text = if reports.len() == 1 {
         serde_json::to_string_pretty(&reports[0])?
     } else {
@@ -317,6 +416,7 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
     let mut recycle_every = 500u64;
     let mut max_contexts_per_worker = 4usize;
     let mut js_max_old_space_mb = 256u32;
+    let mut strict_site_isolation = false;
     let mut headed = false;
     let mut display: Option<String> = None;
     let mut chrome_bin: Option<std::path::PathBuf> = None;
@@ -348,6 +448,7 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
                 js_max_old_space_mb = args[i + 1].parse().unwrap_or(256);
                 i += 1;
             }
+            "--strict-isolation" => strict_site_isolation = true,
             "--headed" => headed = true,
             "--display" if i + 1 < args.len() => {
                 display = Some(args[i + 1].clone());
@@ -374,6 +475,7 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
         browser_mode,
         js_max_old_space_mb,
         max_contexts_per_worker,
+        strict_site_isolation,
         ..Default::default()
     })
     .await?;
@@ -422,6 +524,8 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     let mut block_video = true;
     let mut block_fonts = false;
     let mut block_trackers = false;
+    let mut block_private_network = false;
+    let mut strict_site_isolation = false;
     let mut nav_timeout_ms: Option<u64> = None;
     let mut ready_timeout_ms: Option<u64> = None;
     let mut headed = false;
@@ -458,6 +562,8 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
             "--no-block-video" => block_video = false,
             "--block-fonts" => block_fonts = true,
             "--block-trackers" => block_trackers = true,
+            "--block-private-net" => block_private_network = true,
+            "--strict-isolation" => strict_site_isolation = true,
             "--full-page" => full_page = true,
             "--nav-timeout-ms" if i + 1 < args.len() => {
                 nav_timeout_ms = args[i + 1].parse().ok();
@@ -510,6 +616,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     let target_url = url.context("Missing <url> for `anthobrowse crawl <url>`")?;
     let engine = AnthoEngine::launch(EngineConfig {
         binary_path: chrome_bin,
+        strict_site_isolation,
         browser_mode: if headed {
             BrowserMode::HeadedChrome { display }
         } else {
@@ -530,6 +637,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
             block_video,
             block_fonts,
             block_trackers,
+            block_private_network,
             navigation_timeout_ms: nav_timeout_ms.unwrap_or(defaults.navigation_timeout_ms),
             ready_timeout_ms: ready_timeout_ms.unwrap_or(defaults.ready_timeout_ms),
             extra_blocked_urls,

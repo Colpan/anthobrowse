@@ -142,31 +142,36 @@ asyncio.run(main())
 
 ## Lightweight Action Probe & Decision-Driven Investigations
 
-Anthobrowse supports fast, zero-ONNX browser driving for parallel data auditing without model downloads:
+Anthobrowse supports fast, zero-ONNX browser driving for parallel data auditing across any web vertical without model downloads:
 
-* **Default build (`--actions` / `probe_actions`):** Single-pass DOM probe (`src/action_probe.rs`, ~15–50 ms at 0 FPS) returning compact visible text with inline `@a_NNN` action handles, coalesced split prices (e.g., `$25.00`, `$20.00 - $39.00`), selectable `<select>` dropdown options (`[OPT]`), normalized content `<iframe>`/`<embed>`/`<object>` URLs (filtering ad/chat/analytics junk iframes), `[PDF]` link detection, collapsed DOM disclosure hints (`src/visibility.rs`), `window.open` / `target="_blank"` in-tab popup trapping, virtualized multi-band scroll harvesting, deterministic currency/percent/promo signal extraction, invisible-Unicode stripping, and `[CONFIRM]` guards for destructive/payment/submit buttons.
+* **Default build (`--actions` / `probe_actions`):** Single-pass DOM probe (`src/action_probe.rs`, ~15–50 ms at 0 FPS) returning compact visible text with inline `@a_NNN` action handles, in-browser URL resolution & canonical deduplication, coalesced split prices (`$`, `€`, `£`), selectable `<select>` dropdown options (`[OPT]`), normalized content `<iframe>`/`<embed>`/`<object>` URLs (filtering ad/chat/analytics junk iframes), `[PDF]` link & `Content-Type: application/pdf` detection, collapsed DOM disclosure hints (`src/visibility.rs`), `window.open` / `target="_blank"` in-tab popup trapping, virtualized multi-band scroll harvesting, deterministic currency/percent/commercial signal extraction, CSS-hidden & Unicode-Tag prompt-injection filtering, and `[CONFIRM]` guards for destructive/payment/submit buttons.
+* **Untrusted-Web Security & Isolation (`src/security.rs`):**
+  * OS sandbox stays **on** by default, each session uses an isolated ephemeral `BrowserContext` (`256 MiB` V8 heap cap, worker auto-recycling, drive-by downloads denied via `Browser.setDownloadBehavior: "deny"`, non-proxied WebRTC UDP disabled), and `--strict-isolation` (`EngineConfig::strict_site_isolation`) keeps full `site-per-process` cross-origin renderer isolation enabled.
+  * Non-`http(s)` schemes (`file://`, `chrome://`, `devtools://`, `javascript:`, `data:`) are unconditionally blocked, and `investigate` enforces private-network / loopback / cloud-metadata (`169.254.169.254`, `127.0.0.0/8`, RFC1918, IPv6 ULA/link-local, DNS rebinding, and per-hop PDF HTTP redirects) SSRF blocking by default (use `--allow-private-net` only for local test servers).
 * **Opt-in `decision` feature (`--features decision`):** Pairs that compact view with **Gemini Decision 2** (`POST /v1beta/decisions`, zero output tokens, ~\$0.10 / 1M input tokens) via `anthobrowse investigate` or the multiplexed daemon (`client.investigate(...)`):
-  * **Priority frontier backtracking:** Recovers from dead-ends and ranks multiple embeds by calibrated `choice.probabilities` instead of DOM order.
-  * **Multi-check audit specs (`--check` / `--checks-file`):** Evaluates N typed `noul` / `choice` / `score` audit rules in one shared-input pass per page and keeps exploring branches until every rule resolves.
-  * **Multimodal & XHR coverage:** Directly scores `.pdf` documents via the session's proxy bridge, snaps a single on-demand low-res JPEG frame (~256 tokens) on `<canvas>`, sparse-DOM, or unlabeled promo-banner pages, auto-dismisses blocking overlays, and attaches high-signal XHR/Fetch JSON API responses.
-  * **Shared RPM/TPM governor + optional final JSON extraction (`--extract`):** Paces concurrent batches smoothly (auto-learning 429 ceilings) and optionally runs one final `gemini-flash-lite-latest` structured-JSON pass over the compact winning evidence snippets.
+  * **Priority frontier backtracking & final-step harvest:** Recovers from dead-ends, fast-tracks high-confidence embeds, and captures a zero-API post-mutation DOM/XHR snapshot when the final step clicks, selects, or fills an input.
+  * **Multi-check audit specs & parameterized form inputs (`--check`, `--input key=value`):** Evaluates N typed `noul` / `choice` / `score` audit rules in one shared-input pass per page and exposes finite `f__a_NNN__<key>` choices so `gemini-decision-2` can drive search bars and filter gates at 0 output tokens.
+  * **Multimodal & XHR coverage:** Directly scores `.pdf` links and extensionless `application/pdf` endpoints via the session's proxy bridge, snaps a single on-demand low-res JPEG frame (~256 tokens) on `<canvas>`, sparse-DOM, or unlabeled promo-banner pages, auto-dismisses blocking overlays, and attaches high-signal XHR/Fetch JSON API responses.
+  * **Shared RPM/TPM governor, streaming JSONL (`--jsonl` + `--resume`), & optional JSON extraction (`--extract`):** Paces concurrent batches smoothly (auto-learning 429 ceilings), streams crash-safe `.jsonl` results as each audit finishes (resuming across quota resets via `--resume`), and optionally runs one `<untrusted_webpage_evidence>`-isolated `gemini-flash-lite-latest` structured-JSON pass over winning evidence.
 
 ```bash
 # Default build: emit compact @a_NNN action snapshot + deterministic signals at 0 FPS
 cargo run --release -- crawl "https://example.com" --force-dynamic --actions
 
-# Opt-in decision feature: multi-check audit + final structured JSON extraction
+# Opt-in decision feature: multi-check audit + parameterized search input + structured JSON extraction
 export GEMINI_API_KEY="your-key" # or GEMINI_DECISION_API_KEY
 cargo run --release --features decision -- investigate "https://example.com" \
-  --goal "Audit apartment concessions, itemized fees, and unit pricing." \
-  --check "fees_disclosed=Are itemized administrative or application fee dollar amounts disclosed?" \
-  --check "unit_pricing=Are specific apartment unit or floorplan rent prices visible?" \
-  --extract "Return JSON with concession_text, fees (array of {name, amount}), and sample_units (array of {unit_or_plan, price})." \
-  --max-steps 6 --out report.json
+  --goal "Audit plan tiers, free-trial terms, SLA guarantees, and itemized fees." \
+  --check "free_tier=Is a free tier or free trial explicitly offered?" \
+  --check "pricing_disclosed=Are concrete plan prices or fee amounts visible?" \
+  --input "query=pricing" \
+  --extract "Return JSON with free_trial, plans (array of {name, price}), and fees (array of {name, amount})." \
+  --strict-isolation --max-steps 6 --out report.json
 
-# Run many audits concurrently over one shared browser pool + shared RPM/TPM governor
+# Run & resume large concurrent audits with streaming JSONL and shared RPM/TPM pacing
 cargo run --release --features decision -- investigate \
-  --batch audits.txt --concurrency 8 --workers 2 --tpm 45000 --out reports.json
+  --batch audits.txt --concurrency 8 --workers 2 --tpm 45000 \
+  --jsonl audits.jsonl --resume
 ```
 
 ---

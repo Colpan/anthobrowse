@@ -140,6 +140,8 @@ impl ExtractedSignals {
 pub struct ActionSnapshot {
     pub url: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content_type: String,
     pub scroll_y: f64,
     pub scroll_height: f64,
     pub viewport_height: f64,
@@ -149,6 +151,8 @@ pub struct ActionSnapshot {
     pub unlabeled_promo_images: usize,
     pub canvas_count: usize,
     pub stripped_invisible_chars: usize,
+    #[serde(default)]
+    pub redacted_hidden_elements: usize,
     pub truncated_view: bool,
     pub probe_ms: f64,
     /// Compact deduplicated view referencing actionable elements inline (`@a_001`, ...).
@@ -167,12 +171,24 @@ impl ActionSnapshot {
     pub fn has_visual_blindspot(&self) -> bool {
         self.canvas_count > 0 || self.visible_text_chars < 220 || self.unlabeled_promo_images > 0
     }
+
+    /// True when the document itself is a native PDF response (`document.contentType == "application/pdf"`).
+    pub fn is_pdf_document(&self) -> bool {
+        self.content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("application/pdf")
+    }
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct RawProbePayload {
     pub url: String,
     pub title: String,
+    #[serde(default)]
+    pub content_type: String,
     #[serde(default)]
     pub scroll_y: f64,
     #[serde(default)]
@@ -183,6 +199,8 @@ pub(crate) struct RawProbePayload {
     pub uses_inner_scroller: bool,
     #[serde(default)]
     pub unlabeled_promo_images: usize,
+    #[serde(default)]
+    pub redacted_hidden_elements: usize,
     #[serde(default)]
     pub items: Vec<RawProbeItem>,
 }
@@ -296,7 +314,7 @@ pub fn is_pdf_url(raw_url: &str) -> bool {
         || query.contains("mime=application/pdf")
 }
 
-/// Extract fast, zero-LLM currency, percentage, promo/concession, and PDF signals from text.
+/// Extract fast, zero-LLM currency (`$`, `€`, `£`), percentage, commercial/promo, and PDF signals from text.
 pub fn extract_deterministic_signals(text: &str, urls: &[String]) -> ExtractedSignals {
     let mut signals = ExtractedSignals::default();
     let mut seen_curr = HashSet::new();
@@ -314,13 +332,18 @@ pub fn extract_deterministic_signals(text: &str, urls: &[String]) -> ExtractedSi
     let len = bytes.len();
     let mut i = 0;
     while i < len {
-        if bytes[i] == b'$' && i + 1 < len && bytes[i + 1].is_ascii_digit() {
+        let cur_ch = text[i..].chars().next().unwrap_or('\0');
+        let sym_len = cur_ch.len_utf8();
+        if matches!(cur_ch, '$' | '€' | '£')
+            && i + sym_len < len
+            && bytes[i + sym_len].is_ascii_digit()
+        {
             let start = i;
-            i += 1;
+            i += sym_len;
             while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b',' || bytes[i] == b'.') {
                 i += 1;
             }
-            // Optional range suffix: ` - $1,500.00`
+            // Optional range suffix: ` - $1,500.00` / ` - £19.99`
             let mut end = i;
             let mut j = i;
             while j < len && bytes[j] == b' ' {
@@ -331,8 +354,11 @@ pub fn extract_deterministic_signals(text: &str, urls: &[String]) -> ExtractedSi
                 while j < len && bytes[j] == b' ' {
                     j += 1;
                 }
-                if j < len && bytes[j] == b'$' {
-                    j += 1;
+                if j < len {
+                    let next_ch = text[j..].chars().next().unwrap_or('\0');
+                    if matches!(next_ch, '$' | '€' | '£') {
+                        j += next_ch.len_utf8();
+                    }
                 }
                 let num_start = j;
                 while j < len && (bytes[j].is_ascii_digit() || bytes[j] == b',' || bytes[j] == b'.')
@@ -345,7 +371,7 @@ pub fn extract_deterministic_signals(text: &str, urls: &[String]) -> ExtractedSi
                 }
             }
             let token = text[start..end].trim_end_matches(['.', ',']);
-            if token.len() >= 2
+            if token.chars().count() >= 2
                 && seen_curr.insert(token.to_string())
                 && signals.currency_amounts.len() < 60
             {
@@ -371,11 +397,37 @@ pub fn extract_deterministic_signals(text: &str, urls: &[String]) -> ExtractedSi
                 i += 1;
                 continue;
             }
+            continue;
         }
-        i += 1;
+        i += sym_len.max(1);
     }
 
     const PROMO_TERMS: &[&str] = &[
+        // Universal SaaS / commerce / finance / public fee & offer cues
+        "free trial",
+        "free tier",
+        "free plan",
+        "free shipping",
+        "money-back",
+        "% off",
+        "discount",
+        "billed annually",
+        "annual billing",
+        "per month",
+        "/month",
+        "/mo",
+        "per year",
+        "/year",
+        "/yr",
+        "starting at",
+        "service fee",
+        "processing fee",
+        "tuition",
+        "limited time offer",
+        "special offer",
+        "gift card",
+        "waived",
+        // Real estate / hospitality cues
         "week free",
         "weeks free",
         "month free",
@@ -385,13 +437,9 @@ pub fn extract_deterministic_signals(text: &str, urls: &[String]) -> ExtractedSi
         "move in special",
         "look & lease",
         "look and lease",
-        "waived",
         "concession",
-        "gift card",
         "off first",
         "off move-in",
-        "limited time offer",
-        "special offer",
     ];
     for line in text.lines() {
         let trimmed = line.trim();
@@ -410,7 +458,8 @@ pub fn extract_deterministic_signals(text: &str, urls: &[String]) -> ExtractedSi
     signals
 }
 
-/// Strip invisible / bidi-spoofing Unicode characters commonly used in prompt injection.
+/// Strip invisible, bidi-spoofing, and Unicode Tags (`U+E0000..U+E007F`) characters commonly used
+/// for ASCII-smuggling indirect prompt injection on untrusted webpages.
 pub fn sanitize_invisible_unicode(input: &str) -> (String, usize) {
     let mut out = String::with_capacity(input.len());
     let mut stripped = 0usize;
@@ -425,6 +474,7 @@ pub fn sanitize_invisible_unicode(input: &str) -> (String, usize) {
                 | '\u{034F}'
                 | '\u{061C}'
                 | '\u{180E}'
+                | '\u{E0000}'..='\u{E007F}'
         );
         if is_bad {
             stripped += 1;
@@ -435,35 +485,85 @@ pub fn sanitize_invisible_unicode(input: &str) -> (String, usize) {
     (out, stripped)
 }
 
-/// Remove tracking query params and shorten long URLs while preserving path and meaningful params.
-pub fn compact_url_for_view(raw: &str, max_chars: usize) -> String {
+fn is_tracking_query_key(key: &str) -> bool {
+    key.starts_with("utm_")
+        || key.starts_with("__hs")
+        || matches!(
+            key,
+            "fbclid"
+                | "gclid"
+                | "msclkid"
+                | "mc_cid"
+                | "mc_eid"
+                | "_gl"
+                | "_ga"
+                | "mkt_tok"
+                | "igshid"
+                | "yclid"
+        )
+}
+
+/// Canonicalize a URL for deduplicating visited pages and frontier entries:
+/// - normalizes protocol-relative `//...` to `https://...`
+/// - strips tracking query parameters (`utm_*`, `__hs*`, `fbclid`, `gclid`, etc.)
+/// - strips non-route `#anchor` fragments while preserving SPA hash routes (`#/pricing`, `#!/plans`)
+/// - normalizes bare origin URLs (`https://example.com` -> `https://example.com/`)
+pub fn canonicalize_visit_url(raw: &str) -> String {
     let trimmed = normalize_url(raw);
     if trimmed.is_empty() {
         return String::new();
     }
-    let cleaned = match trimmed.split_once('?') {
-        Some((base, query)) => {
+    let (before_frag, frag_opt) = match trimmed.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (trimmed.as_str(), None),
+    };
+    let kept_frag = frag_opt
+        .filter(|f| (f.starts_with('/') && f.len() > 1) || (f.starts_with("!/") && f.len() > 2));
+
+    let (raw_base, query_opt) = match before_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (before_frag, None),
+    };
+    let base = if let Some((scheme, rest)) = raw_base.split_once("://") {
+        if !rest.is_empty() && !rest.contains('/') {
+            format!("{scheme}://{rest}/")
+        } else {
+            raw_base.to_string()
+        }
+    } else {
+        raw_base.to_string()
+    };
+
+    let mut out = match query_opt {
+        Some(query) => {
             let kept: Vec<&str> = query
                 .split('&')
                 .filter(|pair| {
                     let key = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
-                    !key.is_empty()
-                        && !key.starts_with("utm_")
-                        && !key.starts_with("__hs")
-                        && !matches!(
-                            key.as_str(),
-                            "fbclid" | "gclid" | "msclkid" | "mc_cid" | "mc_eid"
-                        )
+                    !key.is_empty() && !is_tracking_query_key(&key)
                 })
                 .collect();
             if kept.is_empty() {
-                base.to_string()
+                base
             } else {
                 format!("{base}?{}", kept.join("&"))
             }
         }
-        None => trimmed,
+        None => base,
     };
+    if let Some(f) = kept_frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+/// Remove tracking query params and shorten long URLs while preserving path and meaningful params.
+pub fn compact_url_for_view(raw: &str, max_chars: usize) -> String {
+    let cleaned = canonicalize_visit_url(raw);
+    if cleaned.is_empty() {
+        return String::new();
+    }
     truncate_chars(&cleaned, max_chars)
 }
 
@@ -496,12 +596,19 @@ pub fn requires_confirmation_action(
     const DESTRUCTIVE_TERMS: &[&str] = &[
         "delete",
         "remove account",
+        "deactivate",
+        "unsubscribe",
+        "terminate",
+        "revoke",
         "cancel subscription",
         "pay now",
+        "buy now",
         "place order",
         "complete purchase",
         "confirm payment",
         "wire transfer",
+        "transfer funds",
+        "start paid",
         "checkout",
         "apply now",
         "submit application",
@@ -537,7 +644,7 @@ pub fn requires_confirmation_action(
     is_submit
         && matches!(
             lower.as_str(),
-            "submit" | "send" | "confirm" | "pay" | "buy"
+            "submit" | "send" | "confirm" | "pay" | "buy" | "order"
         )
 }
 
@@ -553,7 +660,7 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
 /// Captures visible text blocks (coalescing touching inline spans so split prices like `$25.00`
 /// stay whole), interactive controls, selectable `<select>` dropdown options, non-DOM embeds
 /// (`<iframe>`, `<embed>`, `<object>`, large `<canvas>`), unlabeled promo banner counts,
-/// Shadow DOM hosts, and unique CSS selectors.
+/// Shadow DOM hosts, and unique CSS selectors, while filtering CSS-hidden indirect prompt injection.
 pub(crate) fn build_action_probe_js(opts: &ActionProbeOptions) -> String {
     let max_block = opts.max_block_chars.max(120);
     let scroller_helper = crate::visibility::DOMINANT_SCROLLER_HELPER_JS;
@@ -572,6 +679,35 @@ pub(crate) fn build_action_probe_js(opts: &ActionProbeOptions) -> String {
   const TEXT_CONTAINER_TAGS = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'P', 'LI', 'TH', 'TD', 'DT', 'DD', 'BLOCKQUOTE', 'FIGCAPTION', 'LEGEND', 'LABEL']);
   const CONSENT_ID_RE = /(onetrust|cookie|consent|gdpr|usercentrics|didomi|cookiebot|privacy-banner)/i;
   const CONSENT_TXT_RE = /^(accept(\s+all|\s+cookies)?|allow\s+all|reject\s+all|got\s+it|dismiss|close|ok)$/i;
+  let redactedHiddenElements = 0;
+
+  const parseRgba = (str) => {{
+    if (!str) return null;
+    const m = str.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,/\s]+([\d.]+))?\s*\)/i);
+    if (!m) return null;
+    return [parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]), m[4] !== undefined ? parseFloat(m[4]) : 1];
+  }};
+
+  const isCssPromptInjectionHidden = (el, s, r) => {{
+    const fs = parseFloat(s.fontSize);
+    if (!Number.isNaN(fs) && fs < 2) return true;
+    if (r.right < -2000 || r.bottom < -2000 || r.left > 25000) return true;
+    if (s.clip === 'rect(0px, 0px, 0px, 0px)') return true;
+    const cp = String(s.clipPath || '');
+    if (cp && (cp.includes('inset(100%') || cp.includes('inset(50%') || cp.startsWith('circle(0px'))) return true;
+    const ov = (s.overflow || '') + ' ' + (s.overflowX || '') + ' ' + (s.overflowY || '');
+    if ((r.width <= 2 || r.height <= 2) && /(hidden|clip)/.test(ov)) return true;
+    const bgClip = String(s.webkitBackgroundClip || s.backgroundClip || '');
+    if (bgClip !== 'text') {{
+      const fg = parseRgba(s.color);
+      if (fg && fg[3] <= 0.02) return true;
+      const bg = parseRgba(s.backgroundColor);
+      if (fg && bg && bg[3] >= 0.5 && (Math.abs(fg[0] - bg[0]) + Math.abs(fg[1] - bg[1]) + Math.abs(fg[2] - bg[2])) <= 6) {{
+        return true;
+      }}
+    }}
+    return false;
+  }};
 
   const isVisible = (el) => {{
     if (!el || el.nodeType !== 1) return false;
@@ -579,15 +715,24 @@ pub(crate) fn build_action_probe_js(opts: &ActionProbeOptions) -> String {
     if (s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse') return false;
     if (parseFloat(s.opacity || '1') <= 0.01) return false;
     const r = el.getBoundingClientRect();
+    if (isCssPromptInjectionHidden(el, s, r)) {{
+      if ((el.textContent || '').trim().length >= 4) redactedHiddenElements += 1;
+      return false;
+    }}
     return r.width > 1 && r.height > 1;
   }};
 
   const normUrl = (raw) => {{
     if (!raw) return '';
     const t = String(raw).trim();
-    if (!t || t.startsWith('javascript:') || t === '#') return '';
-    if (t.startsWith('//')) return 'https:' + t;
-    return t;
+    if (!t || t === '#' || /^(javascript:|mailto:|tel:|sms:|data:|blob:|vbscript:|about:)/i.test(t)) return '';
+    try {{
+      const resolved = new URL(t, location.href).href;
+      if (!/^https?:\/\//i.test(resolved)) return '';
+      return resolved;
+    }} catch (_) {{
+      return t.startsWith('//') ? ('https:' + t) : '';
+    }}
   }};
 
   const cssEscape = (v) => (window.CSS && CSS.escape)
@@ -647,6 +792,10 @@ pub(crate) fn build_action_probe_js(opts: &ActionProbeOptions) -> String {
       if (ps.display === 'none' || ps.visibility === 'hidden' || parseFloat(ps.opacity || '1') <= 0.01) continue;
       const txt = node.nodeValue.replace(/\s+/g, ' ');
       if (!txt.trim()) continue;
+      if (isCssPromptInjectionHidden(parent, ps, parent.getBoundingClientRect())) {{
+        if (txt.trim().length >= 4) redactedHiddenElements += 1;
+        continue;
+      }}
       let needSpace = false;
       try {{
         const range = document.createRange();
@@ -782,7 +931,7 @@ pub(crate) fn build_action_probe_js(opts: &ActionProbeOptions) -> String {
         const selCss = selectorFor(el);
         const selName = (el.getAttribute('aria-label') || el.getAttribute('name') || el.id || 'Select').replace(/\s+/g, ' ').trim().slice(0, 50);
         const rawOpts = Array.from(el.options || []).filter(o => !o.disabled && String(o.value || o.text || '').trim() !== '');
-        if (rawOpts.length > 0 && rawOpts.length <= 16) {{
+        if (rawOpts.length > 0 && rawOpts.length <= 60) {{
           for (const o of rawOpts) {{
             const oText = (o.text || o.value || '').replace(/\s+/g, ' ').trim();
             if (!oText || /^(select|choose|--)/i.test(oText)) continue;
@@ -871,15 +1020,19 @@ pub(crate) fn build_action_probe_js(opts: &ActionProbeOptions) -> String {
         document.documentElement ? document.documentElement.scrollHeight : vh,
         document.body ? document.body.scrollHeight : vh
       );
+  const hasPdfViewerEmbed = Boolean(document.querySelector('embed[type="application/pdf"]'));
+  const docContentType = hasPdfViewerEmbed ? 'application/pdf' : String(document.contentType || '');
 
   return {{
     url: location.href,
     title: document.title || '',
+    content_type: docContentType,
     scroll_y: sy,
     scroll_height: sh,
     viewport_height: vh,
     uses_inner_scroller: Boolean(sc),
     unlabeled_promo_images: unlabeledPromoImages,
+    redacted_hidden_elements: redactedHiddenElements,
     items
   }};
 }})()"#
@@ -1005,7 +1158,7 @@ pub(crate) fn assemble_action_snapshot(
             kind,
             ActionKind::Link | ActionKind::Iframe | ActionKind::Embed
         ) && !norm_u.is_empty()
-            && !seen_urls.insert(norm_u.clone())
+            && !seen_urls.insert(canonicalize_visit_url(&norm_u))
         {
             continue;
         }
@@ -1136,6 +1289,7 @@ pub(crate) fn assemble_action_snapshot(
     ActionSnapshot {
         url: raw.url,
         title: clean_title,
+        content_type: raw.content_type,
         scroll_y: raw.scroll_y,
         scroll_height: raw.scroll_height,
         viewport_height: raw.viewport_height,
@@ -1145,6 +1299,7 @@ pub(crate) fn assemble_action_snapshot(
         unlabeled_promo_images: raw.unlabeled_promo_images,
         canvas_count,
         stripped_invisible_chars: stripped_total,
+        redacted_hidden_elements: raw.redacted_hidden_elements,
         truncated_view,
         probe_ms,
         view,
@@ -1193,11 +1348,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compacts_tracking_params_and_normalizes_protocol_relative_urls() {
-        let raw = "//cdn.example.com/fees?utm_source=ads&__hstc=123&floor=2&fbclid=xyz";
+    fn compacts_tracking_params_and_canonicalizes_urls() {
+        let raw = "//cdn.example.com/fees?utm_source=ads&__hstc=123&floor=2&fbclid=xyz#section-2";
         assert_eq!(
             compact_url_for_view(raw, 200),
             "https://cdn.example.com/fees?floor=2"
+        );
+        // Bare origin trailing slash normalization & hash-route preservation
+        assert_eq!(
+            canonicalize_visit_url("https://example.com#"),
+            "https://example.com/"
+        );
+        assert_eq!(
+            canonicalize_visit_url("https://example.com/app?gclid=123#/pricing"),
+            "https://example.com/app#/pricing"
         );
     }
 
@@ -1223,16 +1387,19 @@ mod tests {
     }
 
     #[test]
-    fn extracts_deterministic_currency_percent_promo_and_pdf_signals() {
-        let text = "[H2] Limited Time Offer: 6 Weeks Free Rent!\n[P] Admin fee $150.00, Trash $20.00 - $39.00, Pet deposit waived, 50% off first month.";
+    fn extracts_multi_currency_percent_universal_promo_and_pdf_signals() {
+        let text = "[H2] Pro Plan: $29.00/mo billed annually (14-day free trial)\n[P] Book price £51.77, EU tier €20.00 - €39.00, processing fee waived, 20% off.";
         let urls = vec![
-            "https://example.com/fees.pdf".to_string(),
+            "https://example.com/pricing-guide.pdf".to_string(),
             "https://example.com/about".to_string(),
         ];
         let sig = extract_deterministic_signals(text, &urls);
-        assert_eq!(sig.currency_amounts, vec!["$150.00", "$20.00 - $39.00"]);
-        assert_eq!(sig.percentages, vec!["50%"]);
-        assert_eq!(sig.pdf_urls, vec!["https://example.com/fees.pdf"]);
+        assert_eq!(
+            sig.currency_amounts,
+            vec!["$29.00", "£51.77", "€20.00 - €39.00"]
+        );
+        assert_eq!(sig.percentages, vec!["20%"]);
+        assert_eq!(sig.pdf_urls, vec!["https://example.com/pricing-guide.pdf"]);
         assert_eq!(sig.promo_snippets.len(), 2);
     }
 
@@ -1241,6 +1408,12 @@ mod tests {
         assert!(requires_confirmation_action(
             &ActionKind::Button,
             "Pay Now",
+            false,
+            false
+        ));
+        assert!(requires_confirmation_action(
+            &ActionKind::Button,
+            "Unsubscribe",
             false,
             false
         ));
@@ -1271,20 +1444,22 @@ mod tests {
     }
 
     #[test]
-    fn strips_invisible_unicode_filters_junk_iframes_and_emits_select_options() {
+    fn strips_invisible_unicode_and_tags_filters_junk_iframes_and_emits_select_options() {
         let raw = RawProbePayload {
             url: "https://example.com/".into(),
-            title: "Home\u{200B} Page".into(),
+            title: "Home\u{200B}\u{E0041} Page".into(),
+            content_type: "text/html".into(),
             scroll_y: 0.0,
             scroll_height: 1080.0,
             viewport_height: 1080.0,
             uses_inner_scroller: false,
             unlabeled_promo_images: 1,
+            redacted_hidden_elements: 2,
             items: vec![
                 RawProbeItem {
                     item_type: "text".into(),
                     tag: "H1".into(),
-                    text: "Luxury\u{200D} Lofts".into(),
+                    text: "Cloud\u{200D} Platform".into(),
                     url: String::new(),
                     selector: String::new(),
                     select_value: String::new(),
@@ -1306,7 +1481,7 @@ mod tests {
                 RawProbeItem {
                     item_type: "embed".into(),
                     tag: "IFRAME".into(),
-                    text: "Fee Guide".into(),
+                    text: "Pricing Calculator".into(),
                     url: "//canva.com/embed/abc?utm_campaign=x".into(),
                     selector: "iframe:nth-of-type(2)".into(),
                     select_value: String::new(),
@@ -1317,10 +1492,10 @@ mod tests {
                 RawProbeItem {
                     item_type: "select_option".into(),
                     tag: "OPTION".into(),
-                    text: "Lease Term -> 12 Months".into(),
+                    text: "Billing Cycle -> Annual".into(),
                     url: String::new(),
-                    selector: "#lease-term".into(),
-                    select_value: "12".into(),
+                    selector: "#billing-cycle".into(),
+                    select_value: "annual".into(),
                     input_type: String::new(),
                     is_submit: false,
                     is_overlay_dismiss: false,
@@ -1328,9 +1503,9 @@ mod tests {
                 RawProbeItem {
                     item_type: "button".into(),
                     tag: "BUTTON".into(),
-                    text: "Amenities".into(),
+                    text: "Plan Limits".into(),
                     url: String::new(),
-                    selector: "#amenities-btn".into(),
+                    selector: "#limits-btn".into(),
                     select_value: String::new(),
                     input_type: String::new(),
                     is_submit: false,
@@ -1339,35 +1514,39 @@ mod tests {
             ],
         };
         let disc = vec![RawDisclosureEntry {
-            selector: "#amenities-btn".into(),
+            selector: "#limits-btn".into(),
             kind: "collapse".into(),
             panel_chars: 180,
             panel_items: 4,
-            panel_text: Some("Pool, Gym, Sauna".into()),
+            panel_text: Some("100k requests/mo, 99.9% SLA".into()),
         }];
         let snap = assemble_action_snapshot(raw, disc, &ActionProbeOptions::default(), 21.5);
-        assert_eq!(snap.stripped_invisible_chars, 2);
+        assert_eq!(snap.stripped_invisible_chars, 3);
+        assert_eq!(snap.redacted_hidden_elements, 2);
         assert_eq!(snap.title, "Home Page");
+        assert!(!snap.is_pdf_document());
         assert!(snap.has_visual_blindspot());
         assert!(!snap.view.contains("webchat.omni.cafe"));
         assert!(snap
             .view
-            .contains("@a_001 [IFR] Fee Guide (https://canva.com/embed/abc)"));
-        assert!(snap.view.contains("@a_002 [OPT] Lease Term -> 12 Months"));
-        assert!(snap.view.contains("@a_003 [DSC:collapse ~180ch] Amenities"));
+            .contains("@a_001 [IFR] Pricing Calculator (https://canva.com/embed/abc)"));
+        assert!(snap.view.contains("@a_002 [OPT] Billing Cycle -> Annual"));
+        assert!(snap
+            .view
+            .contains("@a_003 [DSC:collapse ~180ch] Plan Limits"));
         assert_eq!(snap.actions.len(), 3);
-        assert_eq!(snap.actions[1].select_value.as_deref(), Some("12"));
+        assert_eq!(snap.actions[1].select_value.as_deref(), Some("annual"));
     }
 
     #[test]
     fn merges_scrolled_views_without_duplicate_rows_or_shifted_handles() {
         let b1 =
-            "# title: Units\n# url: https://example.com\n@a_001 [BTN] Unit 101 $1,400\n[DIV] Row A"
+            "# title: Plans\n# url: https://example.com\n@a_001 [BTN] Tier Pro $49\n[DIV] Row A"
                 .to_string();
-        let b2 = "# title: Units\n# url: https://example.com\n@a_005 [BTN] Unit 101 $1,400\n@a_006 [BTN] Unit 204 $1,650\n[DIV] Row B".to_string();
+        let b2 = "# title: Plans\n# url: https://example.com\n@a_005 [BTN] Tier Pro $49\n@a_006 [BTN] Tier Enterprise $199\n[DIV] Row B".to_string();
         let merged = merge_scrolled_views(&[b1, b2], 10_000);
-        assert_eq!(merged.matches("Unit 101 $1,400").count(), 1);
-        assert!(merged.contains("Unit 204 $1,650"));
+        assert_eq!(merged.matches("Tier Pro $49").count(), 1);
+        assert!(merged.contains("Tier Enterprise $199"));
         assert!(merged.contains("[DIV] Row B"));
     }
 }

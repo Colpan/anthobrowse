@@ -108,6 +108,10 @@ pub struct SessionOptions {
     pub fail_fast_on_block: bool,
     /// Fail immediately in `goto_ready` on HTTP `404`/`410` responses instead of running extraction/screenshots (default `false`).
     pub fail_fast_on_not_found: bool,
+    /// Block navigations, redirects, and browser subresource requests to loopback (`localhost`, `127.0.0.0/8`),
+    /// RFC1918 private LANs, link-local / cloud metadata (`169.254.169.254`), and internal hostnames.
+    /// Enabled automatically by [`crate::decision::InvestigationOptions`] unless `allow_private_network` is set.
+    pub block_private_network: bool,
     /// Optional initial viewport width in CSS pixels (`None` uses `StealthProfile::viewport_width`, default `1920`).
     pub viewport_width: Option<u32>,
 }
@@ -135,6 +139,7 @@ impl Default for SessionOptions {
             dom_settle_ms: 0,
             fail_fast_on_block: true,
             fail_fast_on_not_found: false,
+            block_private_network: false,
             viewport_width: None,
         }
     }
@@ -424,6 +429,7 @@ pub struct CrawlSession {
     dom_settle_ms: u64,
     fail_fast_on_block: bool,
     fail_fast_on_not_found: bool,
+    block_private_network: bool,
     viewport_width: u32,
     viewport_height: u32,
     net_tracker: Arc<SessionNetworkTracker>,
@@ -560,6 +566,26 @@ impl CrawlSession {
             .cdp
             .call("Network.enable", json!({}), Some(&session_id))
             .await?;
+        // Deny drive-by file downloads so untrusted sites cannot drop files onto disk.
+        let mut dl_params = json!({ "behavior": "deny" });
+        if !browser_context_id.is_empty() {
+            dl_params["browserContextId"] = Value::String(browser_context_id.clone());
+        }
+        if worker
+            .cdp
+            .call("Browser.setDownloadBehavior", dl_params, None)
+            .await
+            .is_err()
+        {
+            let _ = worker
+                .cdp
+                .call(
+                    "Page.setDownloadBehavior",
+                    json!({ "behavior": "deny" }),
+                    Some(&session_id),
+                )
+                .await;
+        }
         if context_reused && opts.clear_cookies_on_reuse {
             let _ = worker
                 .cdp
@@ -587,6 +613,7 @@ impl CrawlSession {
             opts.block_video,
             opts.block_fonts,
             opts.block_trackers,
+            opts.block_private_network,
             &opts.extra_blocked_urls,
         );
         if !initial_blocked.is_empty() {
@@ -618,6 +645,7 @@ impl CrawlSession {
             dom_settle_ms: opts.dom_settle_ms,
             fail_fast_on_block: opts.fail_fast_on_block,
             fail_fast_on_not_found: opts.fail_fast_on_not_found,
+            block_private_network: opts.block_private_network,
             viewport_width: profile.viewport_width,
             viewport_height: profile.viewport_height,
             net_tracker,
@@ -646,6 +674,22 @@ impl CrawlSession {
         self._proxy_bridge
             .as_ref()
             .map(|b| b.browser_context_proxy_arg())
+    }
+
+    /// MIME type reported on the latest main-frame `Document` HTTP response (e.g. `"application/pdf"`).
+    pub fn main_mime_type(&self) -> Option<String> {
+        self.net_tracker.main_mime_type()
+    }
+
+    /// True when the latest main-frame HTTP response had `Content-Type: application/pdf`.
+    pub fn is_current_document_pdf(&self) -> bool {
+        self.net_tracker.main_mime_type().is_some_and(|m| {
+            m.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/pdf")
+        })
     }
 
     pub fn telemetry(&self) -> SessionTelemetry {
@@ -760,6 +804,14 @@ impl CrawlSession {
         ready_js_expr: Option<&str>,
         ready_selector: Option<&str>,
     ) -> Result<()> {
+        let resolve_dns = self._proxy_bridge.is_none();
+        crate::security::validate_navigation_url_async(
+            url,
+            !self.block_private_network,
+            resolve_dns,
+        )
+        .await?;
+
         let nav_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ticker = if self.worker.is_begin_frame_controlled {
             let nav_done_bg = nav_done.clone();
@@ -806,14 +858,40 @@ impl CrawlSession {
         if let Some(fid) = nav_val.get("frameId").and_then(|s| s.as_str()) {
             self.net_tracker.set_main_frame_id(fid);
         }
+        if let Some(ref final_u) = self.net_tracker.final_url() {
+            if let Err(err) = crate::security::validate_navigation_url_async(
+                final_u,
+                !self.block_private_network,
+                resolve_dns,
+            )
+            .await
+            {
+                let _ = self
+                    .worker
+                    .cdp
+                    .call_timeout(
+                        "Page.navigate",
+                        json!({ "url": "about:blank" }),
+                        Some(&self.session_id),
+                        Duration::from_secs(2),
+                    )
+                    .await;
+                return Err(anyhow!("Navigation redirected to blocked URL: {err:#}"));
+            }
+        }
         if let Some(err_text) = nav_val.get("errorText").and_then(|s| s.as_str()) {
-            if err_text != "net::ERR_ABORTED" {
+            if err_text != "net::ERR_ABORTED" && !self.is_current_document_pdf() {
                 return Err(anyhow!("Navigation failed for {url}: {err_text}"));
             }
         }
 
         // Check HTTP status immediately (zero CDP JS eval unless status is suspicious)
         self.check_fast_fail_block(url, false).await?;
+
+        // Direct PDF responses have no HTML DOM to stabilize; return immediately so callers can score raw PDF bytes.
+        if self.is_current_document_pdf() && ready_selector.is_none() && ready_js_expr.is_none() {
+            return Ok(());
+        }
 
         let custom_check_expr = if let Some(sel) = ready_selector {
             let custom_clause = ready_js_expr
@@ -1241,6 +1319,7 @@ impl CrawlSession {
                     self.block_video,
                     self.block_fonts,
                     self.block_trackers,
+                    self.block_private_network,
                     &self.extra_blocked_urls,
                 );
                 self.worker
@@ -1360,6 +1439,7 @@ impl CrawlSession {
                 self.block_video,
                 self.block_fonts,
                 self.block_trackers,
+                self.block_private_network,
                 &self.extra_blocked_urls,
             );
             let _ = self
@@ -2151,6 +2231,70 @@ impl CrawlSession {
         Ok(selected)
     }
 
+    /// Fill an `<input>` or `<textarea>` element matched by CSS selector (crossing open Shadow DOM
+    /// and same-origin iframes) using the native prototype setter so React/Vue controlled inputs
+    /// update, optionally dispatching `Enter` / submitting single-box search forms at 0 FPS.
+    pub async fn fill_input(
+        &self,
+        selector: &str,
+        value: &str,
+        submit_enter: bool,
+    ) -> Result<bool> {
+        let sel_json = serde_json::to_string(selector)?;
+        let val_json = serde_json::to_string(value)?;
+        let deep = crate::visibility::DEEP_QUERY_HELPERS_JS;
+        let js = format!(
+            r#"(() => {{
+                {deep}
+                const matches = deepQuerySelectorAll({sel_json}, document, 1);
+                const el = matches[0];
+                if (!el) return false;
+                try {{ el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); }} catch (_) {{}}
+                try {{ el.focus(); }} catch (_) {{}}
+                const proto = el.tagName === 'TEXTAREA'
+                    ? HTMLTextAreaElement.prototype
+                    : HTMLInputElement.prototype;
+                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                if (setter) setter.call(el, {val_json});
+                else el.value = {val_json};
+                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                if ({submit_enter}) {{
+                    const kd = new KeyboardEvent('keydown', {{
+                        key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true
+                    }});
+                    const notPrevented = el.dispatchEvent(kd);
+                    el.dispatchEvent(new KeyboardEvent('keyup', {{
+                        key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true
+                    }}));
+                    const form = el.form;
+                    if (notPrevented && form) {{
+                        if (form.getAttribute('target') === '_blank') form.setAttribute('target', '_self');
+                        const textBoxes = form.querySelectorAll(
+                            'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="checkbox"]):not([type="radio"])'
+                        );
+                        if (String(el.type || '').toLowerCase() === 'search' || textBoxes.length <= 1) {{
+                            try {{
+                                if (typeof form.requestSubmit === 'function') form.requestSubmit();
+                                else form.submit();
+                            }} catch (_) {{}}
+                        }}
+                    }}
+                }}
+                return true;
+            }})()"#
+        );
+        let filled = self.evaluate(&js).await?.as_bool().unwrap_or(false);
+        if filled {
+            let _ = self.tick_paintless(1).await;
+            self.net_tracker
+                .wait_quiescent(1, Duration::from_millis(200), Duration::from_millis(1400))
+                .await;
+            let _ = self.tick_paintless(1).await;
+        }
+        Ok(filled)
+    }
+
     /// Reset either the dominant inner scroll container or `window` back to `top: 0` at 0 FPS.
     pub async fn scroll_to_top(&self) -> Result<()> {
         let scroller_helper = crate::visibility::DOMINANT_SCROLLER_HELPER_JS;
@@ -2831,9 +2975,20 @@ fn build_blocked_urls(
     block_video: bool,
     block_fonts: bool,
     block_trackers: bool,
+    block_private_network: bool,
     extra: &[String],
 ) -> Vec<String> {
-    let mut urls = Vec::new();
+    let mut urls: Vec<String> = crate::security::UNSAFE_SCHEME_CDP_BLOCK_PATTERNS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    if block_private_network {
+        urls.extend(
+            crate::security::PRIVATE_NETWORK_CDP_BLOCK_PATTERNS
+                .iter()
+                .map(|s| (*s).to_string()),
+        );
+    }
     if block_images {
         urls.extend(BLOCKED_IMAGE_PATTERNS.iter().map(|s| (*s).to_string()));
     }

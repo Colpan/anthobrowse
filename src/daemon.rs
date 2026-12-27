@@ -125,6 +125,10 @@ pub struct DaemonInvestigateSpec {
     #[serde(default = "default_true")]
     pub capture_xhr_json: bool,
     #[serde(default)]
+    pub allow_private_network: bool,
+    #[serde(default)]
+    pub form_inputs: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
     pub max_input_tokens: Option<u64>,
     #[serde(default)]
     pub max_wall_time_ms: Option<u64>,
@@ -149,6 +153,8 @@ impl Default for DaemonInvestigateSpec {
             multimodal_fallback: true,
             max_visual_frames: default_visual_frames(),
             capture_xhr_json: true,
+            allow_private_network: false,
+            form_inputs: std::collections::BTreeMap::new(),
             max_input_tokens: None,
             max_wall_time_ms: None,
             model: None,
@@ -208,6 +214,8 @@ pub struct DaemonCrawlRequest {
     #[serde(default)]
     pub fail_fast_on_not_found: bool,
     #[serde(default)]
+    pub block_private_network: bool,
+    #[serde(default)]
     pub proxy: Option<String>,
     #[serde(default)]
     pub proxy_bypass_list: Option<String>,
@@ -258,6 +266,7 @@ impl Default for DaemonCrawlRequest {
             dom_settle_ms: None,
             fail_fast_on_block: true,
             fail_fast_on_not_found: false,
+            block_private_network: false,
             proxy: None,
             proxy_bypass_list: None,
             proxy_connect_timeout_ms: None,
@@ -458,6 +467,7 @@ async fn execute_crawl_request(
         dom_settle_ms: req.dom_settle_ms.unwrap_or(defaults.dom_settle_ms),
         fail_fast_on_block: req.fail_fast_on_block,
         fail_fast_on_not_found: req.fail_fast_on_not_found,
+        block_private_network: req.block_private_network,
         viewport_width: req.viewport_width,
         extra_blocked_urls: req.extra_blocked_urls,
         capture_url_patterns: req.capture_url_patterns,
@@ -526,6 +536,8 @@ async fn execute_crawl_request(
                 multimodal_fallback: inv_spec.multimodal_fallback,
                 max_visual_frames: inv_spec.max_visual_frames,
                 capture_xhr_json: inv_spec.capture_xhr_json,
+                allow_private_network: inv_spec.allow_private_network,
+                form_inputs: inv_spec.form_inputs,
                 max_input_tokens: inv_spec.max_input_tokens,
                 max_wall_time_ms: inv_spec.max_wall_time_ms,
                 checks,

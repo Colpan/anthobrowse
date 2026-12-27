@@ -46,6 +46,10 @@ pub struct EngineConfig {
     pub max_contexts_per_worker: usize,
     /// Maximum number of warm reusable `BrowserContext` entries cached for `context_key` reuse (default `64`).
     pub max_cached_contexts: usize,
+    /// Keep Chromium's full `site-per-process` cross-origin renderer isolation enabled instead of
+    /// coalescing cross-origin iframes for lower RAM (recommended when crawling untrusted sites
+    /// across shared workers).
+    pub strict_site_isolation: bool,
 }
 
 impl Default for EngineConfig {
@@ -58,6 +62,7 @@ impl Default for EngineConfig {
             js_max_old_space_mb: 256,
             max_contexts_per_worker: 4,
             max_cached_contexts: 64,
+            strict_site_isolation: false,
         }
     }
 }
@@ -153,6 +158,7 @@ pub struct AnthoEngine {
     max_crawls_per_worker: u64,
     max_contexts_per_worker: usize,
     max_cached_contexts: usize,
+    strict_site_isolation: bool,
     workers: RwLock<Vec<Arc<ShellWorker>>>,
     cached_contexts: Mutex<HashMap<String, CachedContext>>,
     slot_available: Arc<Notify>,
@@ -173,6 +179,7 @@ impl AnthoEngine {
 
         let js_max_old_space_mb = cfg.js_max_old_space_mb.max(64);
         let max_contexts_per_worker = cfg.max_contexts_per_worker;
+        let strict_site_isolation = cfg.strict_site_isolation;
         let count = cfg.worker_processes.max(1);
         let mut workers = Vec::with_capacity(count);
         for idx in 0..count {
@@ -182,6 +189,7 @@ impl AnthoEngine {
                 &cfg.browser_mode,
                 js_max_old_space_mb,
                 max_contexts_per_worker,
+                strict_site_isolation,
             )
             .await?;
             workers.push(Arc::new(w));
@@ -194,6 +202,7 @@ impl AnthoEngine {
             max_crawls_per_worker: cfg.max_crawls_per_worker,
             max_contexts_per_worker,
             max_cached_contexts: cfg.max_cached_contexts,
+            strict_site_isolation,
             workers: RwLock::new(workers.clone()),
             cached_contexts: Mutex::new(HashMap::new()),
             slot_available: Arc::new(Notify::new()),
@@ -567,6 +576,7 @@ impl AnthoEngine {
                 &self.browser_mode,
                 self.js_max_old_space_mb,
                 self.max_contexts_per_worker,
+                self.strict_site_isolation,
             )
             .await?,
         );
@@ -700,6 +710,7 @@ async fn spawn_worker(
     mode: &BrowserMode,
     js_max_old_space_mb: u32,
     max_contexts_per_worker: usize,
+    strict_site_isolation: bool,
 ) -> Result<ShellWorker> {
     let port = pick_free_port()?;
     let profile_dir = env::temp_dir().join(format!(
@@ -710,7 +721,11 @@ async fn spawn_worker(
     ));
     std::fs::create_dir_all(&profile_dir)?;
 
-    let is_begin_frame_controlled = matches!(mode, BrowserMode::HeadlessShell0Fps);
+    // Chromium's `headless/lib/browser/command_line_handler.cc` rejects combining
+    // `--enable-begin-frame-control` with `--site-per-process`, so `strict_site_isolation`
+    // runs headless OOPIF isolation without BeginFrame control.
+    let is_begin_frame_controlled =
+        matches!(mode, BrowserMode::HeadlessShell0Fps) && !strict_site_isolation;
     let mut cmd = Command::new(bin);
     if is_begin_frame_controlled {
         cmd.args([
@@ -724,6 +739,8 @@ async fn spawn_worker(
             "--disable-image-animation-resync",
             "--disable-gpu",
         ]);
+    } else if matches!(mode, BrowserMode::HeadlessShell0Fps) {
+        cmd.args(["--headless", "--disable-gpu", "--window-size=1920,1080"]);
     } else {
         cmd.arg("--window-size=1920,1080");
         if let BrowserMode::HeadedChrome {
@@ -738,9 +755,20 @@ async fn spawn_worker(
         &format!("--remote-debugging-port={port}"),
         "--remote-allow-origins=*",
         &format!("--user-data-dir={}", profile_dir.display()),
-        // --- Prevent Cross-Origin Iframe Renderer Process Explosion & Cap V8 Heap ---
-        "--disable-site-isolation-trials",
-        "--disable-features=IsolateOrigins,site-per-process,Translate,BackForwardCache,OptimizationHints,MediaRouter",
+    ]);
+    if strict_site_isolation {
+        cmd.args([
+            "--site-per-process",
+            "--disable-features=Translate,BackForwardCache,OptimizationHints,MediaRouter",
+        ]);
+    } else {
+        // Coalesce cross-origin iframe renderers when low-RAM throughput is prioritized over strict site isolation.
+        cmd.args([
+            "--disable-site-isolation-trials",
+            "--disable-features=IsolateOrigins,site-per-process,Translate,BackForwardCache,OptimizationHints,MediaRouter",
+        ]);
+    }
+    cmd.args([
         &format!("--js-flags=--max-old-space-size={js_max_old_space_mb}"),
         // --- Prevent WebRTC UDP IP Leaks Around Per-Session Proxies ---
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
