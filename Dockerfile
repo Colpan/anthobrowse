@@ -73,8 +73,13 @@ COPY --from=builder /src/target/release/anthobrowse /usr/local/bin/anthobrowse
 
 RUN groupadd --gid 10001 anthobrowse \
     && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin anthobrowse \
-    && mkdir -p /data \
+    && mkdir -p /data /tmp \
+    && chmod 1777 /tmp \
     && chown -R anthobrowse:anthobrowse /data /opt/anthobrowse
+
+# Declare /tmp as a volume so platforms like AWS Fargate preserve its 1777 permissions
+# instead of mounting a root-only volume where non-root Chrome cannot write profiles.
+VOLUME ["/tmp"]
 
 ENV CHROME_HEADLESS_SHELL=/opt/anthobrowse/chrome-headless-shell \
     CHROME_DISABLE_DEV_SHM_USAGE=1 \

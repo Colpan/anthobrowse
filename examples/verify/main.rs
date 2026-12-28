@@ -1265,11 +1265,13 @@ async fn verify_real_world_fixes(
         bail!("Expected hung-request page to exit early (<10s vs 15s ready_timeout_ms), took {hung_ms}ms");
     }
 
-    // 5) A page that redirects by script and then loads data slowly is still captured in full.
+    // 5) A page that sits at readyState=complete longer than fallback_after (3s), redirects by
+    // script, and then loads data after a timer + fetch is still captured in full (proves
+    // ready_complete_since resets on document transitions).
     let redir_sess = engine
         .new_session(SessionOptions {
-            dom_settle_ms: 500,
-            ready_timeout_ms: 10_000,
+            dom_settle_ms: 700,
+            ready_timeout_ms: 6_000,
             ..Default::default()
         })
         .await?;

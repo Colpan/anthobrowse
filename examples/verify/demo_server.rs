@@ -300,12 +300,29 @@ async fn serve_conn(
             )
             .await?;
         }
+        "/api/redirect-delay" => {
+            tokio::time::sleep(std::time::Duration::from_millis(3200)).await;
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                None,
+                br#"{"next":"/js-redirect-dest"}"#,
+            )
+            .await?;
+        }
         "/js-redirect-start" => {
-            let doc = b"<!DOCTYPE html><html><body><p>Redirecting...</p><script>window.location.replace('/js-redirect-dest');</script></body></html>";
+            // Sits at readyState === 'complete' for >3s (exceeding fallback_after=3000ms) with
+            // <100 DOM nodes and an in-flight fetch, then redirects to /js-redirect-dest.
+            let doc = b"<!DOCTYPE html><html><body><p>Checking session...</p><script>fetch('/api/redirect-delay').then(r=>r.json()).then(d=>{ window.location.replace(d.next); });</script></body></html>";
             write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", None, doc).await?;
         }
         "/js-redirect-dest" => {
-            let doc = b"<!DOCTYPE html><html><body><main id=\"dest-root\"><p>Loading...</p></main><script src=\"/slow-data.js\"></script><div id=\"hydrated-root\"></div></body></html>";
+            // Sleeps 200ms on the HTML response so readyState leaves 'complete' during navigation,
+            // then loads its data after a 550ms setTimeout (within max_timer_wait only when
+            // ready_complete_since was reset).
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let doc = b"<!DOCTYPE html><html><body><main id=\"dest-root\"><p>Loading...</p></main><div id=\"hydrated-root\"></div><script>setTimeout(() => { fetch('/api/slow-hydrate').then(r=>r.json()).then(d=>{ document.getElementById('hydrated-root').innerHTML = '<h2>' + d.headline + '</h2>'; }); }, 550);</script></body></html>";
             write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", None, doc).await?;
         }
         "/fixed-banner-loop" => {
