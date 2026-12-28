@@ -6,7 +6,6 @@ services:
         CARGO_FEATURES: decision
     image: ghcr.io/colpan/anthobrowse:latest
     restart: unless-stopped
-    init: true
     shm_size: "1gb"
     # Keeps Chromium's OS sandbox enabled inside Docker. On hosts that disallow SYS_ADMIN,
     # remove `cap_add` and set `CHROME_NO_SANDBOX: "1"` in `environment` instead.
@@ -29,5 +28,7 @@ services:
       - "4"
       - --recycle-every
       - "500"
+    # Container runs as non-root uid 10001 (anthobrowse); ensure ./data is writable:
+    #   mkdir -p data && sudo chown 10001:10001 data
     volumes:
       - ./data:/data
