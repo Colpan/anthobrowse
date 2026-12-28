@@ -796,6 +796,9 @@ async fn spawn_worker(
     if env::var("CHROME_NO_SANDBOX").as_deref() == Ok("1") {
         cmd.arg("--no-sandbox");
     }
+    if env::var("CHROME_DISABLE_DEV_SHM_USAGE").as_deref() == Ok("1") {
+        cmd.arg("--disable-dev-shm-usage");
+    }
 
     let mut child = cmd
         .spawn()

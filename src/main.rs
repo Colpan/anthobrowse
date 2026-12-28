@@ -484,7 +484,19 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
         println!("Note: --unix socket binding is enabled on Linux/macOS builds.");
     }
 
-    tokio::signal::ctrl_c().await?;
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+    }
     Ok(())
 }
 
