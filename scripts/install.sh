@@ -19,8 +19,31 @@ ARCH="$(uname -m)"
 case "$OS-$ARCH" in
   Linux-x86_64)   TARGET="x86_64-unknown-linux-gnu" ;;
   Linux-aarch64)  TARGET="aarch64-unknown-linux-gnu" ;;
-  Darwin-arm64)   TARGET="aarch64-apple-darwin" ;;
-  Darwin-x86_64)  TARGET="x86_64-apple-darwin" ;;
+  Darwin-arm64|Darwin-x86_64)
+    if command -v brew >/dev/null 2>&1; then
+      echo "On macOS, install Anthobrowse via Homebrew:"
+      echo "  brew tap colpan/anthobrowse https://github.com/${REPO}"
+      echo "  brew install anthobrowse"
+      echo "  anthobrowse setup"
+      exit 0
+    elif command -v cargo >/dev/null 2>&1; then
+      echo "Building Anthobrowse from source via cargo on macOS..."
+      if [ "$VERSION" = "latest" ]; then
+        cargo install --git "https://github.com/${REPO}" --features decision --locked
+      else
+        cargo install --git "https://github.com/${REPO}" --tag "$VERSION" --features decision --locked
+      fi
+      if [ "${ANTHOBROWSE_SKIP_BROWSER:-0}" != "1" ]; then
+        anthobrowse setup
+      fi
+      exit 0
+    else
+      echo "On macOS, install Anthobrowse via Homebrew (recommended) or Cargo:" >&2
+      echo "  brew tap colpan/anthobrowse https://github.com/${REPO} && brew install anthobrowse && anthobrowse setup" >&2
+      echo "  # or with Rust: cargo install --git https://github.com/${REPO} --features decision" >&2
+      exit 1
+    fi
+    ;;
   *)
     echo "Unsupported platform: $OS-$ARCH" >&2
     exit 1

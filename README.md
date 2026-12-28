@@ -64,14 +64,20 @@ docker run --rm --shm-size=1g --cap-add=SYS_ADMIN \
 
 > **Container sandbox & permissions note:** The image bundles `/usr/bin/tini` as its `ENTRYPOINT` (so `--init` / `init: true` is not needed, ensuring compatibility with Finch / `nerdctl` hosts) and runs as non-root `uid 10001` (`anthobrowse`)—make host bind mounts writable via `mkdir -p data && sudo chown 10001:10001 data`. `--cap-add=SYS_ADMIN` keeps Chromium's OS sandbox **enabled** inside Docker; on platforms that disallow `SYS_ADMIN` (e.g. Cloud Run, Fargate, locked-down Kubernetes), omit `--cap-add=SYS_ADMIN` and pass `-e CHROME_NO_SANDBOX=1` instead. To build a slim image without the `decision` feature, pass `--build-arg CARGO_FEATURES=""`.
 
-### 0b. Install Standalone Executable (Zero Rust Toolchain)
-Install the prebuilt binary (with `--features decision` included) from GitHub Releases and bootstrap `chrome-headless-shell` automatically into your user cache directory:
+### 0b. Install Standalone Executable
+Install the standalone CLI (with `--features decision` included) and bootstrap `chrome-headless-shell` automatically into your user cache directory:
 
-* **Linux / macOS:**
+* **macOS (Homebrew):**
+  ```bash
+  brew tap colpan/anthobrowse https://github.com/Colpan/anthobrowse
+  brew install anthobrowse
+  anthobrowse setup
+  ```
+* **Linux (`x86_64` / `arm64`, prebuilt binary):**
   ```bash
   curl -fsSL https://raw.githubusercontent.com/Colpan/anthobrowse/main/scripts/install.sh | sh
   ```
-* **Windows PowerShell:**
+* **Windows PowerShell (`x86_64`, prebuilt binary):**
   ```powershell
   irm https://raw.githubusercontent.com/Colpan/anthobrowse/main/scripts/install.ps1 | iex
   ```
