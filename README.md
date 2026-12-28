@@ -42,7 +42,29 @@ Anthobrowse eliminates Chromium's continuous 60 Hz pixel-rendering loop during n
 
 ## Quick Start
 
-### 1. Install `chrome-headless-shell`
+### 0. Run with Docker (Zero Local Setup)
+Run the pre-bundled non-root image (`anthobrowse` with `--features decision` + `chrome-headless-shell` for `linux/amd64` and `linux/arm64`):
+
+```bash
+# Start the persistent multiplexed daemon sidecar on 127.0.0.1:9876
+docker compose up -d --build
+
+# One-shot 0-FPS crawl with compact @a_NNN actions
+docker run --rm --init --shm-size=1g --cap-add=SYS_ADMIN \
+  ghcr.io/colpan/anthobrowse:latest \
+  crawl "https://example.com" --force-dynamic --actions
+
+# One-shot autonomous Decision 2 investigation (saves JSON/JSONL under ./data)
+docker run --rm --init --shm-size=1g --cap-add=SYS_ADMIN \
+  -e GEMINI_API_KEY \
+  -v "$PWD/data:/data" \
+  ghcr.io/colpan/anthobrowse:latest \
+  investigate "https://example.com" --goal "Find pricing and fee disclosures" --out /data/report.json
+```
+
+> **Container sandbox note:** `--cap-add=SYS_ADMIN` keeps Chromium's OS sandbox **enabled** inside Docker. On container platforms that disallow `SYS_ADMIN` (e.g. Cloud Run, Fargate, locked-down Kubernetes), omit `--cap-add=SYS_ADMIN` and pass `-e CHROME_NO_SANDBOX=1` instead. To build a slim image without the `decision` feature, pass `--build-arg CARGO_FEATURES=""`.
+
+### 1. Install `chrome-headless-shell` (Local Source Build)
 Download the standalone Chrome for Testing `chrome-headless-shell` binary (ignored from git via `.gitignore`):
 
 * **Linux / macOS:**

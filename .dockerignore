@@ -1,0 +1,13 @@
+.git
+.github
+target
+bin
+*.png
+*.jpg
+*.jpeg
+*.jsonl
+*.log
+.DS_Store
+__pycache__
+*.pyc
+.venv
