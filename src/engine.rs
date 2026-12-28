@@ -631,6 +631,67 @@ fn pick_free_port() -> Result<u16> {
     Ok(l.local_addr()?.port())
 }
 
+/// Returns the Chrome-for-Testing platform identifier for the current OS & CPU architecture.
+pub fn current_chrome_for_testing_platform() -> Result<&'static str> {
+    match (env::consts::OS, env::consts::ARCH) {
+        ("linux", "x86_64") => Ok("linux64"),
+        ("linux", "aarch64") => Ok("linux-arm64"),
+        ("macos", "aarch64") => Ok("mac-arm64"),
+        ("macos", "x86_64") => Ok("mac-x64"),
+        ("windows", "x86_64") => Ok("win64"),
+        ("windows", "x86") => Ok("win32"),
+        (os, arch) => bail!("Unsupported platform for chrome-headless-shell: {os}-{arch}"),
+    }
+}
+
+/// Default per-user cache directory where `anthobrowse setup` installs `chrome-headless-shell`.
+/// Override with `ANTHOBROWSE_CACHE_DIR`.
+pub fn default_browser_cache_dir() -> PathBuf {
+    if let Ok(dir) = env::var("ANTHOBROWSE_CACHE_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = env::var("LOCALAPPDATA") {
+            if !local.trim().is_empty() {
+                return PathBuf::from(local).join("anthobrowse");
+            }
+        }
+        if let Ok(profile) = env::var("USERPROFILE") {
+            if !profile.trim().is_empty() {
+                return PathBuf::from(profile).join(".cache").join("anthobrowse");
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = env::var("HOME") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home)
+                    .join("Library")
+                    .join("Caches")
+                    .join("anthobrowse");
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = env::var("XDG_CACHE_HOME") {
+            if !xdg.trim().is_empty() {
+                return PathBuf::from(xdg).join("anthobrowse");
+            }
+        }
+        if let Ok(home) = env::var("HOME") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home).join(".cache").join("anthobrowse");
+            }
+        }
+    }
+    env::temp_dir().join("anthobrowse")
+}
+
 pub fn locate_headless_shell_binary() -> Result<PathBuf> {
     if let Ok(p) = env::var("CHROME_HEADLESS_SHELL") {
         let pb = PathBuf::from(p);
@@ -643,8 +704,9 @@ pub fn locate_headless_shell_binary() -> Result<PathBuf> {
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()));
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cache_dir = default_browser_cache_dir();
 
-    let mut roots = vec![cwd];
+    let mut roots = vec![cwd, cache_dir];
     if let Some(ed) = exe_dir {
         roots.push(ed.clone());
         if let Some(p1) = ed.parent() {
@@ -656,7 +718,14 @@ pub fn locate_headless_shell_binary() -> Result<PathBuf> {
     }
 
     let rel_candidates = [
+        "chrome-headless-shell-win64/chrome-headless-shell.exe",
+        "chrome-headless-shell-win32/chrome-headless-shell.exe",
+        "chrome-headless-shell-linux64/chrome-headless-shell",
+        "chrome-headless-shell-linux-arm64/chrome-headless-shell",
+        "chrome-headless-shell-mac-arm64/chrome-headless-shell",
+        "chrome-headless-shell-mac-x64/chrome-headless-shell",
         "bin/chrome-headless-shell-win64/chrome-headless-shell.exe",
+        "bin/chrome-headless-shell-win32/chrome-headless-shell.exe",
         "bin/chrome-headless-shell-linux64/chrome-headless-shell",
         "bin/chrome-headless-shell-linux-arm64/chrome-headless-shell",
         "bin/chrome-headless-shell-mac-arm64/chrome-headless-shell",
@@ -673,7 +742,7 @@ pub fn locate_headless_shell_binary() -> Result<PathBuf> {
     }
 
     bail!(
-        "Could not find `chrome-headless-shell` binary. Run `./scripts/install-shell.sh` on Linux/macOS or set CHROME_HEADLESS_SHELL."
+        "Could not find `chrome-headless-shell` binary. Run `anthobrowse setup` (or set CHROME_HEADLESS_SHELL)."
     )
 }
 
