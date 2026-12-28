@@ -5,7 +5,7 @@ set -eu
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/Colpan/anthobrowse/main/scripts/install.sh | sh
 # Optional env vars:
-#   ANTHOBROWSE_VERSION=v0.3.0         Install a specific release tag (default: latest)
+#   ANTHOBROWSE_VERSION=v0.3.1         Install a specific release tag (default: latest)
 #   ANTHOBROWSE_INSTALL_DIR=~/.local/bin
 #   ANTHOBROWSE_SKIP_BROWSER=1         Skip downloading chrome-headless-shell
 

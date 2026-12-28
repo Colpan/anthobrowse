@@ -35,6 +35,7 @@ struct TrackerState {
 }
 
 pub struct SessionNetworkTracker {
+    document_pause: Mutex<Option<oneshot::Sender<Value>>>,
     state: Mutex<TrackerState>,
 }
 
@@ -42,6 +43,7 @@ impl SessionNetworkTracker {
     pub fn new(capture_patterns: Vec<String>) -> Self {
         let now = Instant::now();
         Self {
+            document_pause: Mutex::new(None),
             state: Mutex::new(TrackerState {
                 in_flight: HashSet::new(),
                 critical_in_flight: HashSet::new(),
@@ -57,6 +59,23 @@ impl SessionNetworkTracker {
                 request_count: 0,
                 encoded_bytes: 0,
             }),
+        }
+    }
+
+    pub(crate) fn expect_document(&self) -> Result<oneshot::Receiver<Value>> {
+        let mut slot = self
+            .document_pause
+            .lock()
+            .map_err(|_| anyhow!("Document listener poisoned"))?;
+        anyhow::ensure!(slot.is_none(), "Another document navigation is in progress");
+        let (tx, rx) = oneshot::channel();
+        *slot = Some(tx);
+        Ok(rx)
+    }
+
+    pub(crate) fn clear_document_listener(&self) {
+        if let Ok(mut slot) = self.document_pause.lock() {
+            slot.take();
         }
     }
 
@@ -430,6 +449,14 @@ fn dispatch_network_event(
     else {
         return;
     };
+    if method == "Fetch.requestPaused" {
+        if let Ok(mut slot) = tracker.document_pause.lock() {
+            if let Some(sender) = slot.take() {
+                let _ = sender.send(val["params"].clone());
+            }
+        }
+        return;
+    }
     let Some(req_id) = val.pointer("/params/requestId").and_then(|s| s.as_str()) else {
         return;
     };
