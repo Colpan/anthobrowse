@@ -28,6 +28,7 @@ struct TrackerState {
     finished_captures: Vec<CapturedResponseMeta>,
     main_frame_id: Option<String>,
     main_status_code: Option<u16>,
+    main_mime_type: Option<String>,
     final_url: Option<String>,
     request_count: u64,
     encoded_bytes: u64,
@@ -51,6 +52,7 @@ impl SessionNetworkTracker {
                 finished_captures: Vec::new(),
                 main_frame_id: None,
                 main_status_code: None,
+                main_mime_type: None,
                 final_url: None,
                 request_count: 0,
                 encoded_bytes: 0,
@@ -68,6 +70,7 @@ impl SessionNetworkTracker {
         let now = Instant::now();
         if let Ok(mut guard) = self.state.lock() {
             guard.main_status_code = None;
+            guard.main_mime_type = None;
             guard.final_url = None;
             guard.request_count = 0;
             guard.encoded_bytes = 0;
@@ -110,6 +113,17 @@ impl SessionNetworkTracker {
         self.state.lock().ok().and_then(|g| g.main_status_code)
     }
 
+    pub fn main_mime_type(&self) -> Option<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.main_mime_type.clone())
+    }
+
+    pub fn final_url(&self) -> Option<String> {
+        self.state.lock().ok().and_then(|g| g.final_url.clone())
+    }
+
     pub fn critical_inflight_and_quiet(&self) -> (usize, Duration) {
         self.state
             .lock()
@@ -139,6 +153,7 @@ impl SessionNetworkTracker {
                 };
                 if matches_main {
                     guard.main_status_code = Some(status);
+                    guard.main_mime_type = Some(mime_type.to_string());
                     guard.final_url = Some(url.to_string());
                 }
             }

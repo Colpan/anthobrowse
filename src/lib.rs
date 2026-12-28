@@ -1,19 +1,39 @@
+pub mod action_probe;
 pub mod cdp;
 pub mod daemon;
+#[cfg(feature = "decision")]
+pub mod decision;
 pub mod engine;
 pub mod proxy;
+pub mod security;
 pub mod session;
 pub mod stealth;
 pub mod visibility;
 
+pub use action_probe::{
+    canonicalize_visit_url, extract_deterministic_signals, is_junk_embed_url, is_pdf_url,
+    merge_scrolled_views, ActionItem, ActionKind, ActionProbeOptions, ActionSnapshot,
+    ExtractedSignals,
+};
 #[cfg(unix)]
 pub use daemon::serve_unix;
 pub use daemon::{
     serve_tcp, DaemonClient, DaemonCrawlMeta, DaemonCrawlRequest, DaemonCrawlResult,
-    DaemonScreenshotSlice, DaemonScreenshotSpec,
+    DaemonInvestigateSpec, DaemonScreenshotSlice, DaemonScreenshotSpec,
+};
+#[cfg(feature = "decision")]
+pub use decision::{
+    build_backend_from_env, investigate_batch, investigate_batch_with_sink, investigate_url,
+    load_completed_jsonl_keys, resolve_effective_goal, AuditCheck, AuditCheckResult,
+    CapturedApiEvidence, DecisionAnswer, DecisionBackend, DecisionCapabilities,
+    DecisionContentBlock, DecisionFuture, DecisionInput, DecisionQuestion, DecisionResponse,
+    DecisionUsage, DecisionsClient, EvidencePage, ExtractionResult, ExtractionSpec,
+    GeminiDecisionClient, InvestigationOptions, InvestigationReport, InvestigationStatus,
+    RateLimitGovernor, StepDecisionRecord, DEFAULT_DECISION_PROVIDER,
 };
 pub use engine::{AnthoEngine, BrowserMode, EngineConfig};
 pub use proxy::UpstreamProxy;
+pub use security::{is_non_public_ip, validate_navigation_url_async, validate_navigation_url_sync};
 pub use session::{
     CapturedNetworkResponse, CrawlSession, CrawlStep, DynamicLoadOptions, ImageFormat,
     ScreenshotOptions, ScrollTarget, SessionOptions, SessionTelemetry, StepOutput,

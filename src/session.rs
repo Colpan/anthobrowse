@@ -108,6 +108,10 @@ pub struct SessionOptions {
     pub fail_fast_on_block: bool,
     /// Fail immediately in `goto_ready` on HTTP `404`/`410` responses instead of running extraction/screenshots (default `false`).
     pub fail_fast_on_not_found: bool,
+    /// Block navigations, redirects, and browser subresource requests to loopback (`localhost`, `127.0.0.0/8`),
+    /// RFC1918 private LANs, link-local / cloud metadata (`169.254.169.254`), and internal hostnames.
+    /// Enabled automatically by [`crate::decision::InvestigationOptions`] unless `allow_private_network` is set.
+    pub block_private_network: bool,
     /// Optional initial viewport width in CSS pixels (`None` uses `StealthProfile::viewport_width`, default `1920`).
     pub viewport_width: Option<u32>,
 }
@@ -135,6 +139,7 @@ impl Default for SessionOptions {
             dom_settle_ms: 0,
             fail_fast_on_block: true,
             fail_fast_on_not_found: false,
+            block_private_network: false,
             viewport_width: None,
         }
     }
@@ -424,6 +429,7 @@ pub struct CrawlSession {
     dom_settle_ms: u64,
     fail_fast_on_block: bool,
     fail_fast_on_not_found: bool,
+    block_private_network: bool,
     viewport_width: u32,
     viewport_height: u32,
     net_tracker: Arc<SessionNetworkTracker>,
@@ -560,6 +566,26 @@ impl CrawlSession {
             .cdp
             .call("Network.enable", json!({}), Some(&session_id))
             .await?;
+        // Deny drive-by file downloads so untrusted sites cannot drop files onto disk.
+        let mut dl_params = json!({ "behavior": "deny" });
+        if !browser_context_id.is_empty() {
+            dl_params["browserContextId"] = Value::String(browser_context_id.clone());
+        }
+        if worker
+            .cdp
+            .call("Browser.setDownloadBehavior", dl_params, None)
+            .await
+            .is_err()
+        {
+            let _ = worker
+                .cdp
+                .call(
+                    "Page.setDownloadBehavior",
+                    json!({ "behavior": "deny" }),
+                    Some(&session_id),
+                )
+                .await;
+        }
         if context_reused && opts.clear_cookies_on_reuse {
             let _ = worker
                 .cdp
@@ -587,6 +613,7 @@ impl CrawlSession {
             opts.block_video,
             opts.block_fonts,
             opts.block_trackers,
+            opts.block_private_network,
             &opts.extra_blocked_urls,
         );
         if !initial_blocked.is_empty() {
@@ -618,6 +645,7 @@ impl CrawlSession {
             dom_settle_ms: opts.dom_settle_ms,
             fail_fast_on_block: opts.fail_fast_on_block,
             fail_fast_on_not_found: opts.fail_fast_on_not_found,
+            block_private_network: opts.block_private_network,
             viewport_width: profile.viewport_width,
             viewport_height: profile.viewport_height,
             net_tracker,
@@ -638,6 +666,30 @@ impl CrawlSession {
 
     pub(crate) fn attach_context_guard(&mut self, guard: Arc<CachedContextGuard>) {
         self._context_guard = Some(guard);
+    }
+
+    /// Local HTTP CONNECT bridge URL (`http://127.0.0.1:<port>`) when an upstream HTTP or SOCKS5
+    /// proxy is attached to this session.
+    pub fn local_proxy_url(&self) -> Option<String> {
+        self._proxy_bridge
+            .as_ref()
+            .map(|b| b.browser_context_proxy_arg())
+    }
+
+    /// MIME type reported on the latest main-frame `Document` HTTP response (e.g. `"application/pdf"`).
+    pub fn main_mime_type(&self) -> Option<String> {
+        self.net_tracker.main_mime_type()
+    }
+
+    /// True when the latest main-frame HTTP response had `Content-Type: application/pdf`.
+    pub fn is_current_document_pdf(&self) -> bool {
+        self.net_tracker.main_mime_type().is_some_and(|m| {
+            m.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/pdf")
+        })
     }
 
     pub fn telemetry(&self) -> SessionTelemetry {
@@ -752,6 +804,14 @@ impl CrawlSession {
         ready_js_expr: Option<&str>,
         ready_selector: Option<&str>,
     ) -> Result<()> {
+        let resolve_dns = self._proxy_bridge.is_none();
+        crate::security::validate_navigation_url_async(
+            url,
+            !self.block_private_network,
+            resolve_dns,
+        )
+        .await?;
+
         let nav_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ticker = if self.worker.is_begin_frame_controlled {
             let nav_done_bg = nav_done.clone();
@@ -798,14 +858,40 @@ impl CrawlSession {
         if let Some(fid) = nav_val.get("frameId").and_then(|s| s.as_str()) {
             self.net_tracker.set_main_frame_id(fid);
         }
+        if let Some(ref final_u) = self.net_tracker.final_url() {
+            if let Err(err) = crate::security::validate_navigation_url_async(
+                final_u,
+                !self.block_private_network,
+                resolve_dns,
+            )
+            .await
+            {
+                let _ = self
+                    .worker
+                    .cdp
+                    .call_timeout(
+                        "Page.navigate",
+                        json!({ "url": "about:blank" }),
+                        Some(&self.session_id),
+                        Duration::from_secs(2),
+                    )
+                    .await;
+                return Err(anyhow!("Navigation redirected to blocked URL: {err:#}"));
+            }
+        }
         if let Some(err_text) = nav_val.get("errorText").and_then(|s| s.as_str()) {
-            if err_text != "net::ERR_ABORTED" {
+            if err_text != "net::ERR_ABORTED" && !self.is_current_document_pdf() {
                 return Err(anyhow!("Navigation failed for {url}: {err_text}"));
             }
         }
 
         // Check HTTP status immediately (zero CDP JS eval unless status is suspicious)
         self.check_fast_fail_block(url, false).await?;
+
+        // Direct PDF responses have no HTML DOM to stabilize; return immediately so callers can score raw PDF bytes.
+        if self.is_current_document_pdf() && ready_selector.is_none() && ready_js_expr.is_none() {
+            return Ok(());
+        }
 
         let custom_check_expr = if let Some(sel) = ready_selector {
             let custom_clause = ready_js_expr
@@ -1084,31 +1170,27 @@ impl CrawlSession {
 
         if opts.snap_css_transitions {
             let _ = self
-                .evaluate(
-                    r#"(() => {
-                        if (!document.getElementById('__anthobrowse_instant_css')) {
-                            const st = document.createElement('style');
-                            st.id = '__anthobrowse_instant_css';
-                            st.textContent = '*, *::before, *::after { transition-duration: 0.001s !important; transition-delay: 0s !important; scroll-behavior: auto !important; }';
-                            (document.head || document.documentElement).appendChild(st);
-                        }
-                    })()"#,
-                )
+                .evaluate(crate::visibility::INSTANT_CSS_TRANSITIONS_JS)
                 .await;
         }
 
         if opts.scroll_sweep {
+            let scroller_helper = crate::visibility::DOMINANT_SCROLLER_HELPER_JS;
             let geom = self
-                .evaluate(
-                    r#"(() => {
-                        const sh = Math.max(
-                            document.documentElement ? document.documentElement.scrollHeight : 0,
-                            document.body ? document.body.scrollHeight : 0
-                        );
-                        const vh = window.innerHeight || 1080;
-                        return { sh, vh };
-                    })()"#,
-                )
+                .evaluate(&format!(
+                    r#"(() => {{
+                        {scroller_helper}
+                        const sc = findDominantScroller();
+                        const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 1080);
+                        const sh = sc
+                            ? sc.scrollHeight
+                            : Math.max(
+                                document.documentElement ? document.documentElement.scrollHeight : 0,
+                                document.body ? document.body.scrollHeight : 0
+                            );
+                        return {{ sh, vh, useInner: Boolean(sc) }};
+                    }})()"#
+                ))
                 .await?;
             let sh = geom.get("sh").and_then(|v| v.as_f64()).unwrap_or(1080.0);
             let vh = geom
@@ -1116,6 +1198,29 @@ impl CrawlSession {
                 .and_then(|v| v.as_f64())
                 .unwrap_or(1080.0)
                 .max(200.0);
+            let use_inner = geom
+                .get("useInner")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let scroll_js = |top: f64| {
+                if use_inner {
+                    format!(
+                        r#"(() => {{
+                            {scroller_helper}
+                            const sc = findDominantScroller();
+                            if (sc) {{
+                                sc.scrollTo({{ left: 0, top: {top}, behavior: 'instant' }});
+                                sc.dispatchEvent(new Event('scroll'));
+                            }}
+                        }})()"#
+                    )
+                } else {
+                    format!(
+                        "window.scrollTo({{ left: 0, top: {top}, behavior: 'instant' }}); window.dispatchEvent(new Event('scroll'));"
+                    )
+                }
+            };
 
             if sh > vh {
                 let max_steps = opts.max_scroll_steps.max(1);
@@ -1124,18 +1229,12 @@ impl CrawlSession {
                 let mut steps = 0usize;
                 while y <= sh + 1.0 && steps < max_steps {
                     let target_y = y.min(sh);
-                    let _ = self
-                        .evaluate(&format!(
-                            "window.scrollTo({{ left: 0, top: {target_y}, behavior: 'instant' }}); window.dispatchEvent(new Event('scroll'));"
-                        ))
-                        .await;
+                    let _ = self.evaluate(&scroll_js(target_y)).await;
                     let _ = self.tick_paintless(1).await;
                     y += step_px;
                     steps += 1;
                 }
-                let _ = self
-                    .evaluate("window.scrollTo({ left: 0, top: 0, behavior: 'instant' }); window.dispatchEvent(new Event('scroll'));")
-                    .await;
+                let _ = self.evaluate(&scroll_js(0.0)).await;
                 let _ = self.tick_paintless(1).await;
             }
         }
@@ -1220,6 +1319,7 @@ impl CrawlSession {
                     self.block_video,
                     self.block_fonts,
                     self.block_trackers,
+                    self.block_private_network,
                     &self.extra_blocked_urls,
                 );
                 self.worker
@@ -1339,6 +1439,7 @@ impl CrawlSession {
                 self.block_video,
                 self.block_fonts,
                 self.block_trackers,
+                self.block_private_network,
                 &self.extra_blocked_urls,
             );
             let _ = self
@@ -1955,6 +2056,359 @@ impl CrawlSession {
         Ok(out)
     }
 
+    /// Fast zero-ONNX single-pass DOM probe returning compact inline text, `@a_NNN` action handles,
+    /// embed URLs (`<iframe>`/`<embed>`/`<object>`/`<canvas>`), and collapsed disclosure hints.
+    pub async fn probe_actions(
+        &self,
+        opts: &crate::action_probe::ActionProbeOptions,
+    ) -> Result<crate::action_probe::ActionSnapshot> {
+        let started = Instant::now();
+        let probe_js = crate::action_probe::build_action_probe_js(opts);
+        let raw_val = self.evaluate(&probe_js).await?;
+        let raw: crate::action_probe::RawProbePayload =
+            serde_json::from_value(raw_val).context("failed to parse action probe JSON")?;
+
+        let disc_selectors: Vec<String> = raw
+            .items
+            .iter()
+            .filter(|i| {
+                !i.selector.is_empty()
+                    && !matches!(i.item_type.as_str(), "text" | "embed" | "canvas")
+            })
+            .map(|i| i.selector.clone())
+            .take(180)
+            .collect();
+
+        let disclosures: Vec<crate::action_probe::RawDisclosureEntry> =
+            if !disc_selectors.is_empty() {
+                let disc_js = crate::action_probe::build_probe_disclosures_js(
+                    &disc_selectors,
+                    opts.include_disclosures,
+                    opts.max_disclosure_text,
+                );
+                let disc_val = self.evaluate(&disc_js).await.unwrap_or_default();
+                serde_json::from_value(disc_val).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+        let probe_ms = started.elapsed().as_secs_f64() * 1000.0;
+        Ok(crate::action_probe::assemble_action_snapshot(
+            raw,
+            disclosures,
+            opts,
+            probe_ms,
+        ))
+    }
+
+    /// Install an in-tab `window.open` / `target="_blank"` trap on both future navigations and
+    /// the current document so popup links and JS `window.open('/fees.pdf')` handlers never
+    /// escape into detached background tabs during autonomous investigations.
+    pub async fn install_popup_trap(&self) -> Result<()> {
+        const TRAP_JS: &str = r#"(() => {
+            if (window.__anthobrowse_popup_trap_installed) return;
+            window.__anthobrowse_popup_trap_installed = true;
+            window.__anthobrowse_last_popup_url = null;
+            window.open = function(url) {
+                if (url && typeof url === 'string') {
+                    try {
+                        window.__anthobrowse_last_popup_url = new URL(url, location.href).href;
+                    } catch (_) {
+                        window.__anthobrowse_last_popup_url = url;
+                    }
+                }
+                return window;
+            };
+        })()"#;
+        let _ = self
+            .worker
+            .cdp
+            .call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": TRAP_JS }),
+                Some(&self.session_id),
+            )
+            .await;
+        let _ = self.evaluate(TRAP_JS).await;
+        Ok(())
+    }
+
+    /// Click an element matched by CSS selector (crossing open Shadow DOM and same-origin iframes)
+    /// while staying at 0 FPS, then settle briefly for DOM/network updates.
+    pub async fn click_selector(&self, selector: &str) -> Result<bool> {
+        let (clicked, _) = self.click_selector_capture_popup(selector).await?;
+        Ok(clicked)
+    }
+
+    /// Click an element by CSS selector, rewrite any `target="_blank"` on the element or enclosing
+    /// link/form so navigation stays in-tab, and return any URL intercepted from `window.open(...)`.
+    pub async fn click_selector_capture_popup(
+        &self,
+        selector: &str,
+    ) -> Result<(bool, Option<String>)> {
+        let sel_json = serde_json::to_string(selector)?;
+        let deep = crate::visibility::DEEP_QUERY_HELPERS_JS;
+        let js = format!(
+            r#"(() => {{
+                {deep}
+                window.__anthobrowse_last_popup_url = null;
+                const matches = deepQuerySelectorAll({sel_json}, document, 1);
+                const el = matches[0];
+                if (!el) return {{ clicked: false, popupUrl: null }};
+                let cur = el;
+                for (let i = 0; cur && i < 5; i++) {{
+                    if ((cur.tagName === 'A' || cur.tagName === 'FORM') && cur.getAttribute('target') === '_blank') {{
+                        cur.setAttribute('target', '_self');
+                    }}
+                    cur = cur.parentElement;
+                }}
+                try {{ el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); }} catch (_) {{}}
+                let ok = false;
+                try {{
+                    el.dispatchEvent(new PointerEvent('pointerdown', {{ bubbles: true, cancelable: true }}));
+                    el.dispatchEvent(new MouseEvent('mousedown', {{ bubbles: true, cancelable: true }}));
+                    el.click();
+                    el.dispatchEvent(new MouseEvent('mouseup', {{ bubbles: true, cancelable: true }}));
+                    ok = true;
+                }} catch (_) {{
+                    try {{ el.click(); ok = true; }} catch (__) {{ ok = false; }}
+                }}
+                return {{ clicked: ok, popupUrl: window.__anthobrowse_last_popup_url || null }};
+            }})()"#
+        );
+        let res = self.evaluate(&js).await?;
+        let clicked = res
+            .get("clicked")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mut popup_url = res
+            .get("popupUrl")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        if clicked {
+            let _ = self.tick_paintless(1).await;
+            self.net_tracker
+                .wait_quiescent(1, Duration::from_millis(200), Duration::from_millis(1200))
+                .await;
+            let _ = self.tick_paintless(1).await;
+            if popup_url.is_none() {
+                popup_url = self
+                    .evaluate("window.__anthobrowse_last_popup_url || null")
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string));
+            }
+        }
+        Ok((clicked, popup_url))
+    }
+
+    /// Select an `<option>` value on a `<select>` element (across light DOM, open Shadow DOM, or
+    /// same-origin iframes) at 0 FPS and wait briefly for triggered XHR/DOM updates.
+    pub async fn select_option(&self, selector: &str, value: &str) -> Result<bool> {
+        let sel_json = serde_json::to_string(selector)?;
+        let val_json = serde_json::to_string(value)?;
+        let deep = crate::visibility::DEEP_QUERY_HELPERS_JS;
+        let js = format!(
+            r#"(() => {{
+                {deep}
+                const matches = deepQuerySelectorAll({sel_json}, document, 1);
+                const el = matches[0];
+                if (!el) return false;
+                el.value = {val_json};
+                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                return true;
+            }})()"#
+        );
+        let selected = self.evaluate(&js).await?.as_bool().unwrap_or(false);
+        if selected {
+            let _ = self.tick_paintless(1).await;
+            self.net_tracker
+                .wait_quiescent(1, Duration::from_millis(200), Duration::from_millis(1200))
+                .await;
+            let _ = self.tick_paintless(1).await;
+        }
+        Ok(selected)
+    }
+
+    /// Fill an `<input>` or `<textarea>` element matched by CSS selector (crossing open Shadow DOM
+    /// and same-origin iframes) using the native prototype setter so React/Vue controlled inputs
+    /// update, optionally dispatching `Enter` / submitting single-box search forms at 0 FPS.
+    pub async fn fill_input(
+        &self,
+        selector: &str,
+        value: &str,
+        submit_enter: bool,
+    ) -> Result<bool> {
+        let sel_json = serde_json::to_string(selector)?;
+        let val_json = serde_json::to_string(value)?;
+        let deep = crate::visibility::DEEP_QUERY_HELPERS_JS;
+        let js = format!(
+            r#"(() => {{
+                {deep}
+                const matches = deepQuerySelectorAll({sel_json}, document, 1);
+                const el = matches[0];
+                if (!el) return false;
+                try {{ el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); }} catch (_) {{}}
+                try {{ el.focus(); }} catch (_) {{}}
+                const proto = el.tagName === 'TEXTAREA'
+                    ? HTMLTextAreaElement.prototype
+                    : HTMLInputElement.prototype;
+                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                if (setter) setter.call(el, {val_json});
+                else el.value = {val_json};
+                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                if ({submit_enter}) {{
+                    const kd = new KeyboardEvent('keydown', {{
+                        key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true
+                    }});
+                    const notPrevented = el.dispatchEvent(kd);
+                    el.dispatchEvent(new KeyboardEvent('keyup', {{
+                        key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true
+                    }}));
+                    const form = el.form;
+                    if (notPrevented && form) {{
+                        if (form.getAttribute('target') === '_blank') form.setAttribute('target', '_self');
+                        const textBoxes = form.querySelectorAll(
+                            'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="checkbox"]):not([type="radio"])'
+                        );
+                        if (String(el.type || '').toLowerCase() === 'search' || textBoxes.length <= 1) {{
+                            try {{
+                                if (typeof form.requestSubmit === 'function') form.requestSubmit();
+                                else form.submit();
+                            }} catch (_) {{}}
+                        }}
+                    }}
+                }}
+                return true;
+            }})()"#
+        );
+        let filled = self.evaluate(&js).await?.as_bool().unwrap_or(false);
+        if filled {
+            let _ = self.tick_paintless(1).await;
+            self.net_tracker
+                .wait_quiescent(1, Duration::from_millis(200), Duration::from_millis(1400))
+                .await;
+            let _ = self.tick_paintless(1).await;
+        }
+        Ok(filled)
+    }
+
+    /// Reset either the dominant inner scroll container or `window` back to `top: 0` at 0 FPS.
+    pub async fn scroll_to_top(&self) -> Result<()> {
+        let scroller_helper = crate::visibility::DOMINANT_SCROLLER_HELPER_JS;
+        let js = format!(
+            r#"(() => {{
+                {scroller_helper}
+                const sc = findDominantScroller();
+                if (sc) {{
+                    sc.scrollTo({{ left: 0, top: 0, behavior: 'instant' }});
+                    sc.dispatchEvent(new Event('scroll'));
+                }} else {{
+                    window.scrollTo({{ left: 0, top: 0, behavior: 'instant' }});
+                    window.dispatchEvent(new Event('scroll'));
+                }}
+            }})()"#
+        );
+        let _ = self.evaluate(&js).await;
+        let _ = self.tick_paintless(1).await;
+        Ok(())
+    }
+
+    /// Sweep a tall or virtualized scroll container across up to `max_bands` viewport steps,
+    /// probing each band as rows mount and merging unique lines in order, then restoring scroll.
+    pub async fn harvest_full_scroll_view(
+        &self,
+        opts: &crate::action_probe::ActionProbeOptions,
+        max_bands: usize,
+    ) -> Result<String> {
+        let bands = max_bands.clamp(1, 12);
+        let _ = self.scroll_to_top().await;
+        let first = self.probe_actions(opts).await?;
+        if bands <= 1 || first.scroll_height <= first.viewport_height * 1.25 {
+            return Ok(first.view);
+        }
+        let mut views = vec![first.view];
+        for _ in 1..bands {
+            if !self.scroll_next(0.82).await.unwrap_or(false) {
+                break;
+            }
+            if let Ok(next_snap) = self.probe_actions(opts).await {
+                let at_bottom = next_snap.at_bottom;
+                views.push(next_snap.view);
+                if at_bottom {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        let _ = self.scroll_to_top().await;
+        Ok(crate::action_probe::merge_scrolled_views(
+            &views,
+            opts.max_view_chars.max(24_000),
+        ))
+    }
+
+    /// Scroll either the dominant inner scroll container or `window` down by `fraction * vh`.
+    /// Returns `true` if the scroll position moved.
+    pub async fn scroll_next(&self, fraction: f64) -> Result<bool> {
+        let scroller_helper = crate::visibility::DOMINANT_SCROLLER_HELPER_JS;
+        let frac = fraction.clamp(0.2, 1.5);
+        let js = format!(
+            r#"(() => {{
+                {scroller_helper}
+                const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 1080);
+                const delta = Math.round(vh * {frac});
+                const sc = findDominantScroller();
+                if (sc) {{
+                    const before = sc.scrollTop || 0;
+                    const maxY = Math.max(0, sc.scrollHeight - sc.clientHeight);
+                    const next = Math.min(maxY, before + delta);
+                    sc.scrollTo({{ left: 0, top: next, behavior: 'instant' }});
+                    sc.dispatchEvent(new Event('scroll'));
+                    return next > before + 2;
+                }}
+                const before = window.scrollY || 0;
+                const sh = Math.max(
+                    document.documentElement ? document.documentElement.scrollHeight : vh,
+                    document.body ? document.body.scrollHeight : vh
+                );
+                const maxY = Math.max(0, sh - vh);
+                const next = Math.min(maxY, before + delta);
+                window.scrollTo({{ left: 0, top: next, behavior: 'instant' }});
+                window.dispatchEvent(new Event('scroll'));
+                return next > before + 2;
+            }})()"#
+        );
+        let moved = self.evaluate(&js).await?.as_bool().unwrap_or(false);
+        if moved {
+            let _ = self.tick_paintless(1).await;
+            self.net_tracker
+                .wait_quiescent(1, Duration::from_millis(150), Duration::from_millis(800))
+                .await;
+            let _ = self.tick_paintless(1).await;
+        }
+        Ok(moved)
+    }
+
+    /// Resolve a relative URL against the current document location using the browser's URL parser.
+    pub async fn resolve_href(&self, href: &str) -> Result<String> {
+        let href_json = serde_json::to_string(href)?;
+        let js = format!(
+            r#"(() => {{
+                try {{ return new URL({href_json}, location.href).href; }} catch (_) {{ return {href_json}; }}
+            }})()"#
+        );
+        Ok(self
+            .evaluate(&js)
+            .await?
+            .as_str()
+            .unwrap_or(href)
+            .to_string())
+    }
+
     pub async fn close(mut self) -> Result<()> {
         if self.closed {
             return Ok(());
@@ -2521,9 +2975,20 @@ fn build_blocked_urls(
     block_video: bool,
     block_fonts: bool,
     block_trackers: bool,
+    block_private_network: bool,
     extra: &[String],
 ) -> Vec<String> {
-    let mut urls = Vec::new();
+    let mut urls: Vec<String> = crate::security::UNSAFE_SCHEME_CDP_BLOCK_PATTERNS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    if block_private_network {
+        urls.extend(
+            crate::security::PRIVATE_NETWORK_CDP_BLOCK_PATTERNS
+                .iter()
+                .map(|s| (*s).to_string()),
+        );
+    }
     if block_images {
         urls.extend(BLOCKED_IMAGE_PATTERNS.iter().map(|s| (*s).to_string()));
     }

@@ -1,3 +1,4 @@
+use crate::action_probe::{ActionProbeOptions, ActionSnapshot};
 use crate::engine::AnthoEngine;
 use crate::proxy::UpstreamProxy;
 use crate::session::{
@@ -90,6 +91,81 @@ fn default_quality() -> u8 {
 fn default_true() -> bool {
     true
 }
+fn default_max_steps() -> usize {
+    6
+}
+fn default_harvest_bands() -> usize {
+    4
+}
+fn default_visual_frames() -> usize {
+    2
+}
+
+/// Wire specification for running an autonomous decision-driven investigation over the daemon.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DaemonInvestigateSpec {
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default = "default_max_steps")]
+    pub max_steps: usize,
+    #[serde(default = "default_true")]
+    pub follow_relevant_embeds: bool,
+    #[serde(default = "default_true")]
+    pub enable_backtracking: bool,
+    #[serde(default = "default_true")]
+    pub auto_dismiss_overlays: bool,
+    #[serde(default = "default_true")]
+    pub harvest_full_scroll: bool,
+    #[serde(default = "default_harvest_bands")]
+    pub max_harvest_bands: usize,
+    #[serde(default = "default_true")]
+    pub multimodal_fallback: bool,
+    #[serde(default = "default_visual_frames")]
+    pub max_visual_frames: usize,
+    #[serde(default = "default_true")]
+    pub capture_xhr_json: bool,
+    #[serde(default)]
+    pub allow_private_network: bool,
+    #[serde(default)]
+    pub form_inputs: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub max_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub max_wall_time_ms: Option<u64>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub checks: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub extract: Option<serde_json::Value>,
+}
+
+impl Default for DaemonInvestigateSpec {
+    fn default() -> Self {
+        Self {
+            goal: String::new(),
+            max_steps: default_max_steps(),
+            follow_relevant_embeds: true,
+            enable_backtracking: true,
+            auto_dismiss_overlays: true,
+            harvest_full_scroll: true,
+            max_harvest_bands: default_harvest_bands(),
+            multimodal_fallback: true,
+            max_visual_frames: default_visual_frames(),
+            capture_xhr_json: true,
+            allow_private_network: false,
+            form_inputs: std::collections::BTreeMap::new(),
+            max_input_tokens: None,
+            max_wall_time_ms: None,
+            provider: None,
+            model: None,
+            checks: Vec::new(),
+            extract: None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DaemonScreenshotSlice {
@@ -115,6 +191,10 @@ pub struct DaemonCrawlRequest {
     #[serde(default)]
     pub extract_html: Option<HtmlExtractOptions>,
     #[serde(default)]
+    pub probe_actions: Option<ActionProbeOptions>,
+    #[serde(default)]
+    pub investigate: Option<DaemonInvestigateSpec>,
+    #[serde(default)]
     pub force_dynamic: Option<DynamicLoadOptions>,
     #[serde(default)]
     pub accelerate_timers: bool,
@@ -136,6 +216,8 @@ pub struct DaemonCrawlRequest {
     pub fail_fast_on_block: bool,
     #[serde(default)]
     pub fail_fast_on_not_found: bool,
+    #[serde(default)]
+    pub block_private_network: bool,
     #[serde(default)]
     pub proxy: Option<String>,
     #[serde(default)]
@@ -174,6 +256,8 @@ impl Default for DaemonCrawlRequest {
             extract_js: None,
             extract_visible: None,
             extract_html: None,
+            probe_actions: None,
+            investigate: None,
             force_dynamic: None,
             accelerate_timers: false,
             block_media_during_crawl: true,
@@ -185,6 +269,7 @@ impl Default for DaemonCrawlRequest {
             dom_settle_ms: None,
             fail_fast_on_block: true,
             fail_fast_on_not_found: false,
+            block_private_network: false,
             proxy: None,
             proxy_bypass_list: None,
             proxy_connect_timeout_ms: None,
@@ -214,6 +299,11 @@ pub struct DaemonCrawlMeta {
     pub extracted: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible_page: Option<VisiblePageExtraction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_snapshot: Option<ActionSnapshot>,
+    #[cfg(feature = "decision")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub investigation: Option<crate::decision::InvestigationReport>,
     #[serde(default)]
     pub visibility: Vec<ElementVisibility>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -235,6 +325,9 @@ impl DaemonCrawlMeta {
             visible_html: None,
             extracted: None,
             visible_page: None,
+            action_snapshot: None,
+            #[cfg(feature = "decision")]
+            investigation: None,
             visibility: Vec::new(),
             captured_responses: Vec::new(),
             step_results: Vec::new(),
@@ -337,6 +430,18 @@ where
     Ok(())
 }
 
+#[cfg(feature = "decision")]
+fn shared_daemon_decisions_client() -> Result<crate::decision::DecisionsClient> {
+    static CLIENT: std::sync::OnceLock<crate::decision::DecisionsClient> =
+        std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let fresh = crate::decision::DecisionsClient::from_env()?;
+    let _ = CLIENT.set(fresh.clone());
+    Ok(fresh)
+}
+
 async fn execute_crawl_request(
     engine: &Arc<AnthoEngine>,
     req: DaemonCrawlRequest,
@@ -345,38 +450,158 @@ async fn execute_crawl_request(
         Ok(p) => p,
         Err(e) => return (DaemonCrawlMeta::err(e.to_string()), Vec::new()),
     };
-    let has_captures = !req.capture_url_patterns.is_empty();
     let defaults = SessionOptions::default();
-    let sess = match engine
-        .new_session(SessionOptions {
-            proxy,
-            stealth: None,
-            block_media_during_crawl: req.block_media_during_crawl,
-            block_video: req.block_video,
-            block_fonts: req.block_fonts,
-            block_trackers: req.block_trackers,
-            accelerate_timers: req.accelerate_timers,
-            proxy_bypass_list: req.proxy_bypass_list.unwrap_or_default(),
-            proxy_connect_timeout_ms: req
-                .proxy_connect_timeout_ms
-                .unwrap_or(defaults.proxy_connect_timeout_ms),
-            navigation_timeout_ms: req
-                .navigation_timeout_ms
-                .unwrap_or(defaults.navigation_timeout_ms),
-            ready_timeout_ms: req.ready_timeout_ms.unwrap_or(defaults.ready_timeout_ms),
-            dom_settle_ms: req.dom_settle_ms.unwrap_or(defaults.dom_settle_ms),
-            fail_fast_on_block: req.fail_fast_on_block,
-            fail_fast_on_not_found: req.fail_fast_on_not_found,
-            viewport_width: req.viewport_width,
-            extra_blocked_urls: req.extra_blocked_urls,
-            capture_url_patterns: req.capture_url_patterns,
-            context_key: req.context_key,
-            context_ttl_secs: req.context_ttl_secs.unwrap_or(defaults.context_ttl_secs),
-            clear_cookies_on_reuse: req.clear_cookies_on_reuse,
-            reset_context: req.reset_context,
-        })
-        .await
-    {
+    let sess_opts = SessionOptions {
+        proxy,
+        stealth: None,
+        block_media_during_crawl: req.block_media_during_crawl,
+        block_video: req.block_video,
+        block_fonts: req.block_fonts,
+        block_trackers: req.block_trackers,
+        accelerate_timers: req.accelerate_timers,
+        proxy_bypass_list: req.proxy_bypass_list.unwrap_or_default(),
+        proxy_connect_timeout_ms: req
+            .proxy_connect_timeout_ms
+            .unwrap_or(defaults.proxy_connect_timeout_ms),
+        navigation_timeout_ms: req
+            .navigation_timeout_ms
+            .unwrap_or(defaults.navigation_timeout_ms),
+        ready_timeout_ms: req.ready_timeout_ms.unwrap_or(defaults.ready_timeout_ms),
+        dom_settle_ms: req.dom_settle_ms.unwrap_or(defaults.dom_settle_ms),
+        fail_fast_on_block: req.fail_fast_on_block,
+        fail_fast_on_not_found: req.fail_fast_on_not_found,
+        block_private_network: req.block_private_network,
+        viewport_width: req.viewport_width,
+        extra_blocked_urls: req.extra_blocked_urls,
+        capture_url_patterns: req.capture_url_patterns,
+        context_key: req.context_key,
+        context_ttl_secs: req.context_ttl_secs.unwrap_or(defaults.context_ttl_secs),
+        clear_cookies_on_reuse: req.clear_cookies_on_reuse,
+        reset_context: req.reset_context,
+    };
+
+    if let Some(inv_spec) = req.investigate {
+        #[cfg(not(feature = "decision"))]
+        {
+            let _ = inv_spec;
+            return (
+                DaemonCrawlMeta::err(
+                    "Daemon was built without `--features decision`; rebuild with `cargo build --release --features decision`",
+                ),
+                Vec::new(),
+            );
+        }
+        #[cfg(feature = "decision")]
+        {
+            let prov = inv_spec
+                .provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(crate::decision::DEFAULT_DECISION_PROVIDER);
+            let backend: Arc<dyn crate::decision::DecisionBackend> = if prov
+                .eq_ignore_ascii_case("gemini")
+                || prov.eq_ignore_ascii_case("gemini-decision")
+            {
+                let mut client = match shared_daemon_decisions_client() {
+                    Ok(c) => c,
+                    Err(e) => return (DaemonCrawlMeta::err(format!("{e:#}")), Vec::new()),
+                };
+                if let Some(ref m) = inv_spec.model {
+                    if !m.trim().is_empty() {
+                        client = client.with_model(m.trim());
+                    }
+                }
+                Arc::new(client)
+            } else {
+                match crate::decision::build_backend_from_env(
+                    Some(prov),
+                    inv_spec.model.as_deref(),
+                    None,
+                    None,
+                ) {
+                    Ok(b) => b,
+                    Err(e) => return (DaemonCrawlMeta::err(format!("{e:#}")), Vec::new()),
+                }
+            };
+            let mut checks = Vec::with_capacity(inv_spec.checks.len());
+            for raw_chk in inv_spec.checks {
+                match serde_json::from_value::<crate::decision::AuditCheck>(raw_chk) {
+                    Ok(c) => checks.push(c),
+                    Err(e) => {
+                        return (
+                            DaemonCrawlMeta::err(format!("Invalid investigate.checks entry: {e}")),
+                            Vec::new(),
+                        )
+                    }
+                }
+            }
+            let extract = match inv_spec.extract {
+                Some(raw_ext) => {
+                    match serde_json::from_value::<crate::decision::ExtractionSpec>(raw_ext) {
+                        Ok(ext) => Some(ext),
+                        Err(e) => {
+                            return (
+                                DaemonCrawlMeta::err(format!("Invalid investigate.extract: {e}")),
+                                Vec::new(),
+                            )
+                        }
+                    }
+                }
+                None => None,
+            };
+
+            let opts = crate::decision::InvestigationOptions {
+                max_steps: inv_spec.max_steps,
+                follow_relevant_embeds: inv_spec.follow_relevant_embeds,
+                enable_backtracking: inv_spec.enable_backtracking,
+                auto_dismiss_overlays: inv_spec.auto_dismiss_overlays,
+                harvest_full_scroll: inv_spec.harvest_full_scroll,
+                max_harvest_bands: inv_spec.max_harvest_bands,
+                multimodal_fallback: inv_spec.multimodal_fallback,
+                max_visual_frames: inv_spec.max_visual_frames,
+                capture_xhr_json: inv_spec.capture_xhr_json,
+                allow_private_network: inv_spec.allow_private_network,
+                form_inputs: inv_spec.form_inputs,
+                max_input_tokens: inv_spec.max_input_tokens,
+                max_wall_time_ms: inv_spec.max_wall_time_ms,
+                checks,
+                extract,
+                probe: req.probe_actions.unwrap_or_default(),
+                dynamic_load: req.force_dynamic.unwrap_or_default(),
+                session: sess_opts,
+                ..Default::default()
+            };
+
+            let report =
+                crate::decision::investigate_url(engine, &backend, &req.url, &inv_spec.goal, &opts)
+                    .await;
+            let ok = report.status != crate::decision::InvestigationStatus::Error;
+            let err = if ok { None } else { report.error.clone() };
+            return (
+                DaemonCrawlMeta {
+                    ok,
+                    error: err,
+                    title: report.evidence.first().map(|e| e.title.clone()),
+                    html: None,
+                    visible_html: None,
+                    extracted: report.extraction.as_ref().map(|e| e.data.clone()),
+                    visible_page: None,
+                    action_snapshot: None,
+                    investigation: Some(report),
+                    visibility: Vec::new(),
+                    captured_responses: Vec::new(),
+                    step_results: Vec::new(),
+                    step_screenshots: Vec::new(),
+                    telemetry: None,
+                },
+                Vec::new(),
+            );
+        }
+    }
+
+    let has_captures = !sess_opts.capture_url_patterns.is_empty();
+    let sess = match engine.new_session(sess_opts).await {
         Ok(s) => s,
         Err(e) => return (DaemonCrawlMeta::err(e.to_string()), Vec::new()),
     };
@@ -387,6 +612,7 @@ async fn execute_crawl_request(
             visible_html,
             extracted,
             visible_page,
+            action_snapshot,
             visibility,
             step_results,
             step_screenshots,
@@ -420,6 +646,11 @@ async fn execute_crawl_request(
                 None => None,
             };
 
+            let action_snapshot = match req.probe_actions {
+                Some(ref opts) => Some(sess.probe_actions(opts).await?),
+                None => None,
+            };
+
             let visibility = if req.selectors.is_empty() {
                 Vec::new()
             } else {
@@ -437,6 +668,7 @@ async fn execute_crawl_request(
                 html_res.and_then(|r| r.visible_html),
                 extracted,
                 visible_page,
+                action_snapshot,
                 visibility,
                 Vec::new(),
                 Vec::new(),
@@ -464,11 +696,17 @@ async fn execute_crawl_request(
                 }
             }
 
+            let action_snapshot = match req.probe_actions {
+                Some(ref opts) => Some(sess.probe_actions(opts).await?),
+                None => None,
+            };
+
             (
                 None,
                 None,
                 None,
                 None,
+                action_snapshot,
                 Vec::new(),
                 steps_out,
                 slices,
@@ -494,6 +732,7 @@ async fn execute_crawl_request(
             visible_html,
             extracted,
             visible_page,
+            action_snapshot,
             visibility,
             captured_responses,
             step_results,
@@ -509,6 +748,7 @@ async fn execute_crawl_request(
             visible_html,
             extracted,
             visible_page,
+            action_snapshot,
             visibility,
             captured_responses,
             step_results,
@@ -534,6 +774,9 @@ async fn execute_crawl_request(
                     visible_html,
                     extracted,
                     visible_page,
+                    action_snapshot,
+                    #[cfg(feature = "decision")]
+                    investigation: None,
                     visibility,
                     captured_responses,
                     step_results,

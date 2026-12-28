@@ -59,6 +59,19 @@ class AnthobrowseClient:
                     fut.set_exception(ConnectionError("Anthobrowse daemon connection closed"))
             self._pending.clear()
 
+    async def _send_raw(self, req_dict: Dict[str, Any]) -> CrawlResponse:
+        self._next_id = (self._next_id + 1) & 0xFFFFFFFF
+        req_id = self._next_id
+        payload = json.dumps(req_dict).encode("utf-8")
+
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[CrawlResponse] = loop.create_future()
+        self._pending[req_id] = fut
+
+        self._writer.write(struct.pack(">II", req_id, len(payload)) + payload)
+        await self._writer.drain()
+        return await fut
+
     async def crawl(
         self,
         url: str = "",
@@ -68,6 +81,8 @@ class AnthobrowseClient:
         extract_js: Optional[str] = None,
         extract_visible: Optional[Dict[str, Any]] = None,
         extract_html: Optional[Dict[str, Any]] = None,
+        probe_actions: Optional[Dict[str, Any]] = None,
+        investigate: Optional[Dict[str, Any]] = None,
         force_dynamic: Optional[Dict[str, Any]] = None,
         accelerate_timers: bool = False,
         block_media_during_crawl: bool = True,
@@ -79,6 +94,7 @@ class AnthobrowseClient:
         dom_settle_ms: Optional[int] = None,
         fail_fast_on_block: bool = True,
         fail_fast_on_not_found: bool = False,
+        block_private_network: bool = False,
         proxy: Optional[str] = None,
         proxy_bypass_list: Optional[str] = None,
         proxy_connect_timeout_ms: Optional[int] = None,
@@ -93,9 +109,7 @@ class AnthobrowseClient:
         screenshot: Optional[Dict[str, Any]] = None,
         viewport_width: Optional[int] = None,
     ) -> CrawlResponse:
-        self._next_id = (self._next_id + 1) & 0xFFFFFFFF
-        req_id = self._next_id
-        payload = json.dumps(
+        return await self._send_raw(
             {
                 "url": url,
                 "selectors": selectors or [],
@@ -104,6 +118,8 @@ class AnthobrowseClient:
                 "extract_js": extract_js,
                 "extract_visible": extract_visible,
                 "extract_html": extract_html,
+                "probe_actions": probe_actions,
+                "investigate": investigate,
                 "force_dynamic": force_dynamic,
                 "accelerate_timers": accelerate_timers,
                 "block_media_during_crawl": block_media_during_crawl,
@@ -115,6 +131,7 @@ class AnthobrowseClient:
                 "dom_settle_ms": dom_settle_ms,
                 "fail_fast_on_block": fail_fast_on_block,
                 "fail_fast_on_not_found": fail_fast_on_not_found,
+                "block_private_network": block_private_network,
                 "proxy": proxy,
                 "proxy_bypass_list": proxy_bypass_list,
                 "proxy_connect_timeout_ms": proxy_connect_timeout_ms,
@@ -129,15 +146,54 @@ class AnthobrowseClient:
                 "viewport_width": viewport_width,
                 "screenshot": screenshot,
             }
-        ).encode("utf-8")
+        )
 
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[CrawlResponse] = loop.create_future()
-        self._pending[req_id] = fut
-
-        self._writer.write(struct.pack(">II", req_id, len(payload)) + payload)
-        await self._writer.drain()
-        return await fut
+    async def investigate(
+        self,
+        url: str,
+        goal: str = "",
+        checks: Optional[List[Dict[str, Any]]] = None,
+        extract: Optional[Dict[str, Any]] = None,
+        form_inputs: Optional[Dict[str, str]] = None,
+        max_steps: int = 6,
+        enable_backtracking: bool = True,
+        multimodal_fallback: bool = True,
+        capture_xhr_json: bool = True,
+        allow_private_network: bool = False,
+        max_input_tokens: Optional[int] = None,
+        max_wall_time_ms: Optional[int] = None,
+        model: Optional[str] = None,
+        proxy: Optional[str] = None,
+        context_key: Optional[str] = None,
+        clear_cookies_on_reuse: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Run an autonomous decision-driven investigation on a daemon compiled with `--features decision`.
+        Returns the `InvestigationReport` dict (or raises `RuntimeError` if `ok` is False).
+        """
+        resp = await self.crawl(
+            url=url,
+            proxy=proxy,
+            context_key=context_key,
+            clear_cookies_on_reuse=clear_cookies_on_reuse,
+            investigate={
+                "goal": goal,
+                "checks": checks or [],
+                "extract": extract,
+                "form_inputs": form_inputs or {},
+                "max_steps": max_steps,
+                "enable_backtracking": enable_backtracking,
+                "multimodal_fallback": multimodal_fallback,
+                "capture_xhr_json": capture_xhr_json,
+                "allow_private_network": allow_private_network,
+                "max_input_tokens": max_input_tokens,
+                "max_wall_time_ms": max_wall_time_ms,
+                "model": model,
+            },
+        )
+        if not resp.meta.get("ok"):
+            raise RuntimeError(resp.meta.get("error") or "Anthobrowse investigation failed")
+        return resp.meta.get("investigation") or resp.meta
 
     async def close(self) -> None:
         self._reader_task.cancel()
