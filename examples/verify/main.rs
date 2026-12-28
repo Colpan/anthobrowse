@@ -38,7 +38,7 @@ async fn run_verify_suite() -> Result<()> {
 
     let initial_pids = engine.worker_pids().await;
     println!(
-        "[1/7] Launched `chrome-headless-shell` ({}) — Initial PID: {:?}",
+        "[1/8] Launched `chrome-headless-shell` ({}) — Initial PID: {:?}",
         engine.chrome_version().await,
         initial_pids
     );
@@ -50,6 +50,7 @@ async fn run_verify_suite() -> Result<()> {
     verify_shadow_iframe_capture_and_steps(&engine, &server, &base_url).await?;
     verify_context_reuse_and_telemetry(&base_url, &proxy_url).await?;
     verify_block_fast_fail_and_adaptive_settle(&base_url).await?;
+    verify_real_world_fixes(&engine, &server, &base_url).await?;
 
     println!("\nALL CHECKS PASSED!");
     Ok(())
@@ -60,7 +61,7 @@ async fn verify_visible_extract_and_spot_shot(
     server: &VerifyServer,
     base_url: &str,
 ) -> Result<()> {
-    println!("\n[2/7] Verifying 0-FPS Visible-Only Extraction + Below-the-Fold Spot Screenshot...");
+    println!("\n[2/8] Verifying 0-FPS Visible-Only Extraction + Below-the-Fold Spot Screenshot...");
     let suite_url = format!("{base_url}/suite");
     let sess = engine.new_session(SessionOptions::default()).await?;
     sess.goto(&suite_url, Some("window.__HYDRATED__ === true"))
@@ -272,7 +273,7 @@ async fn verify_dual_proxy_and_cookies(
     engine: &Arc<AnthoEngine>,
     base_url: &str,
 ) -> Result<(String, Arc<std::sync::atomic::AtomicU64>)> {
-    println!("\n[3/7] Verifying Simultaneous HTTP + SOCKS5 Proxies & Cookie/Storage Isolation...");
+    println!("\n[3/8] Verifying Simultaneous HTTP + SOCKS5 Proxies & Cookie/Storage Isolation...");
     let (addr_a, hits_a) = start_mock_authenticated_proxy("user1:pass1").await?;
     let (addr_b, hits_b) = start_mock_socks5_proxy("user2", "pass2").await?;
     let proxy_a = format!("http://user1:pass1@127.0.0.1:{}", addr_a.port());
@@ -338,7 +339,7 @@ async fn verify_daemon_and_recycle(
     proxy_hits: &Arc<std::sync::atomic::AtomicU64>,
     initial_pids: &[u32],
 ) -> Result<()> {
-    println!("\n[4/7] Verifying Multiplexed Binary Daemon + Zero-Downtime Auto-Recycle...");
+    println!("\n[4/8] Verifying Multiplexed Binary Daemon + Zero-Downtime Auto-Recycle...");
     let daemon_addr = serve_tcp("127.0.0.1:0", engine.clone()).await?;
     let client = DaemonClient::connect_tcp(daemon_addr).await?;
     let suite_url = format!("{base_url}/suite");
@@ -418,7 +419,7 @@ async fn verify_shadow_iframe_capture_and_steps(
     base_url: &str,
 ) -> Result<()> {
     println!(
-        "\n[5/7] Verifying Shadow DOM / Same-Origin Iframe, Ready Selector, URL Blocking, XHR JSON Capture, and Multi-Step Pipeline..."
+        "\n[5/8] Verifying Shadow DOM / Same-Origin Iframe, Ready Selector, URL Blocking, XHR JSON Capture, and Multi-Step Pipeline..."
     );
     let bg_hits_before = server.deep_image_hits.load(Ordering::Relaxed);
     let daemon_addr = serve_tcp("127.0.0.1:0", engine.clone()).await?;
@@ -705,7 +706,7 @@ async fn verify_shadow_iframe_capture_and_steps(
 
 async fn verify_context_reuse_and_telemetry(base_url: &str, proxy_url: &str) -> Result<()> {
     println!(
-        "\n[6/7] Verifying Keyed BrowserContext Reuse, Cookie Clearing, and Proxy Telemetry..."
+        "\n[6/8] Verifying Keyed BrowserContext Reuse, Cookie Clearing, and Proxy Telemetry..."
     );
     let engine = AnthoEngine::launch(EngineConfig {
         worker_processes: 2,
@@ -881,7 +882,7 @@ async fn verify_context_reuse_and_telemetry(base_url: &str, proxy_url: &str) -> 
 
 async fn verify_block_fast_fail_and_adaptive_settle(base_url: &str) -> Result<()> {
     println!(
-        "\n[7/7] Verifying Fast-Fail Anti-Bot Block Detection, Context Eviction, and Adaptive DOM Settling..."
+        "\n[7/8] Verifying Fast-Fail Anti-Bot Block Detection, Context Eviction, and Adaptive DOM Settling..."
     );
     let engine = AnthoEngine::launch(EngineConfig {
         worker_processes: 1,
@@ -1152,6 +1153,161 @@ async fn verify_block_fast_fail_and_adaptive_settle(base_url: &str) -> Result<()
     println!(
         "      Fast-fail ok (cf={cf_ms}ms/evicted, akamai={ak_ms}ms, 404 opt-in ok) | slow-hydrate ({} chars) | carousel + disclosures ok",
         slow_html.len()
+    );
+    Ok(())
+}
+
+async fn verify_real_world_fixes(
+    engine: &Arc<AnthoEngine>,
+    server: &VerifyServer,
+    base_url: &str,
+) -> Result<()> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+
+    println!(
+        "\n[8/8] Verifying goto_document, Hung-Request Settle Exit, JS-Redirect Settle Reset, and Fixed-Popup Stripping..."
+    );
+
+    // 1 & 2) goto_document renders caller-supplied HTML with 0 main-document hits, while relative
+    // assets, iframes, and Set-Cookie headers still work through Chrome.
+    let hits_before = server.prefetched_page_hits.load(Ordering::Relaxed);
+    let supplied_html = r#"<!DOCTYPE html><html><head><title>Prefetched Floorplans</title></head><body>
+<h1>Prefetched Floorplans</h1>
+<script src="/prefetched-asset.js"></script>
+<iframe id="child-frame" src="/shadow-iframe"></iframe>
+</body></html>"#;
+    let body_b64 = B64.encode(supplied_html.as_bytes());
+    let sess = engine.new_session(SessionOptions::default()).await?;
+    let (step_outs, _) = sess
+        .run_steps_with_options(
+            &[CrawlStep::GotoDocument {
+                url: format!("{base_url}/prefetched-page#units"),
+                headers: vec![
+                    (
+                        "content-type".to_string(),
+                        "text/html; charset=utf-8".to_string(),
+                    ),
+                    (
+                        "set-cookie".to_string(),
+                        "prefetched_ck=YES; Path=/".to_string(),
+                    ),
+                ],
+                body_base64: body_b64.clone(),
+            }],
+            false,
+        )
+        .await?;
+    if step_outs.len() != 1 || step_outs[0].action != "goto_document" {
+        bail!("Unexpected goto_document step outputs: {step_outs:?}");
+    }
+    let hits_after = server.prefetched_page_hits.load(Ordering::Relaxed);
+    if hits_after != hits_before {
+        bail!(
+            "Expected 0 server requests for /prefetched-page, got {}",
+            hits_after - hits_before
+        );
+    }
+    let asset_ok = sess
+        .evaluate("window.__PREFETCH_ASSET_LOADED__ === true")
+        .await?;
+    let cookie_val = sess.evaluate("document.cookie").await?;
+    let iframe_text = sess
+        .evaluate("document.getElementById('child-frame').contentDocument.body.innerText")
+        .await?;
+    if asset_ok != Value::Bool(true)
+        || !cookie_val
+            .as_str()
+            .unwrap_or("")
+            .contains("prefetched_ck=YES")
+        || !iframe_text
+            .as_str()
+            .unwrap_or("")
+            .contains("Embedded Iframe Widget: Synced")
+    {
+        bail!("goto_document subresources/cookies/iframe check failed: asset={asset_ok}, cookie={cookie_val}, iframe={iframe_text}");
+    }
+    sess.close().await?;
+
+    // 3) goto_document to a private/loopback address is refused when block_private_network is on.
+    let ssrf_sess = engine
+        .new_session(SessionOptions {
+            block_private_network: true,
+            ..Default::default()
+        })
+        .await?;
+    let ssrf_res = ssrf_sess
+        .goto_document(
+            &format!("{base_url}/prefetched-page"),
+            &[("content-type".to_string(), "text/html".to_string())],
+            &body_b64,
+        )
+        .await;
+    let _ = ssrf_sess.close().await;
+    if ssrf_res.is_ok() {
+        bail!("Expected goto_document to loopback to be refused when block_private_network=true");
+    }
+
+    // 4) A page with a hung request that never returns finishes well before ready_timeout_ms.
+    let hung_sess = engine
+        .new_session(SessionOptions {
+            dom_settle_ms: 400,
+            ready_timeout_ms: 15_000,
+            ..Default::default()
+        })
+        .await?;
+    let t_hung = Instant::now();
+    hung_sess
+        .goto_ready(&format!("{base_url}/hung-request-page"), None, None)
+        .await?;
+    let hung_ms = t_hung.elapsed().as_millis();
+    hung_sess.close().await?;
+    if hung_ms >= 10_000 {
+        bail!("Expected hung-request page to exit early (<10s vs 15s ready_timeout_ms), took {hung_ms}ms");
+    }
+
+    // 5) A page that redirects by script and then loads data slowly is still captured in full.
+    let redir_sess = engine
+        .new_session(SessionOptions {
+            dom_settle_ms: 500,
+            ready_timeout_ms: 10_000,
+            ..Default::default()
+        })
+        .await?;
+    redir_sess
+        .goto_ready(&format!("{base_url}/js-redirect-start"), None, None)
+        .await?;
+    let redir_html = redir_sess
+        .extract_html(HtmlExtractOptions {
+            include_html: true,
+            ..Default::default()
+        })
+        .await?;
+    redir_sess.close().await?;
+    if !redir_html
+        .html
+        .as_deref()
+        .unwrap_or("")
+        .contains("Late Hydrated Floorplans")
+    {
+        bail!("Expected JS-redirected slow page to capture `Late Hydrated Floorplans`");
+    }
+
+    // 6) A position:fixed banner with a style-mutation loop on `display: none` strips cleanly without CDP timeout.
+    let banner_sess = engine.new_session(SessionOptions::default()).await?;
+    banner_sess
+        .goto(&format!("{base_url}/fixed-banner-loop"), None)
+        .await?;
+    let stripped_n = banner_sess.strip_transient_overlays().await?;
+    let banner_vis = banner_sess
+        .evaluate("getComputedStyle(document.getElementById('cookie-banner')).visibility")
+        .await?;
+    banner_sess.close().await?;
+    if stripped_n == 0 || banner_vis.as_str() != Some("hidden") {
+        bail!("Expected fixed banner to be stripped via visibility:hidden (count={stripped_n}, visibility={banner_vis})");
+    }
+
+    println!(
+        "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok"
     );
     Ok(())
 }

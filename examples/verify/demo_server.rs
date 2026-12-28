@@ -13,6 +13,7 @@ pub struct VerifyServer {
     pub addr: SocketAddr,
     pub top_image_hits: Arc<AtomicU64>,
     pub deep_image_hits: Arc<AtomicU64>,
+    pub prefetched_page_hits: Arc<AtomicU64>,
 }
 
 impl VerifyServer {
@@ -21,15 +22,18 @@ impl VerifyServer {
         let addr = listener.local_addr()?;
         let top_image_hits = Arc::new(AtomicU64::new(0));
         let deep_image_hits = Arc::new(AtomicU64::new(0));
+        let prefetched_page_hits = Arc::new(AtomicU64::new(0));
         let top_c = top_image_hits.clone();
         let deep_c = deep_image_hits.clone();
+        let pref_c = prefetched_page_hits.clone();
 
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let tc = top_c.clone();
                 let dc = deep_c.clone();
+                let pc = pref_c.clone();
                 tokio::spawn(async move {
-                    let _ = serve_conn(stream, tc, dc).await;
+                    let _ = serve_conn(stream, tc, dc, pc).await;
                 });
             }
         });
@@ -38,6 +42,7 @@ impl VerifyServer {
             addr,
             top_image_hits,
             deep_image_hits,
+            prefetched_page_hits,
         })
     }
 
@@ -230,6 +235,7 @@ async fn serve_conn(
     mut stream: TcpStream,
     top_img_counter: Arc<AtomicU64>,
     deep_img_counter: Arc<AtomicU64>,
+    prefetched_page_counter: Arc<AtomicU64>,
 ) -> Result<()> {
     let mut buf = [0u8; 8192];
     let n = stream.read(&mut buf).await?;
@@ -253,6 +259,73 @@ async fn serve_conn(
     }
 
     match path {
+        "/prefetched-page" => {
+            prefetched_page_counter.fetch_add(1, Ordering::Relaxed);
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                None,
+                b"<!DOCTYPE html><html><body>SERVER_FETCHED_NOT_PREFETCHED</body></html>",
+            )
+            .await?;
+        }
+        "/prefetched-asset.js" => {
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                None,
+                b"window.__PREFETCH_ASSET_LOADED__ = true;",
+            )
+            .await?;
+        }
+        "/api/hung-stream" => {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+        "/hung-request-page" => {
+            let mut items = String::new();
+            for idx in 0..120 {
+                items.push_str(&format!("<div class=\"row\">Row {idx}</div>"));
+            }
+            let doc = format!(
+                "<!DOCTYPE html><html><body><h1>Hung Request Page</h1><section>{items}</section><script>fetch('/api/hung-stream').catch(()=>{{}});</script></body></html>"
+            );
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                None,
+                doc.as_bytes(),
+            )
+            .await?;
+        }
+        "/js-redirect-start" => {
+            let doc = b"<!DOCTYPE html><html><body><p>Redirecting...</p><script>window.location.replace('/js-redirect-dest');</script></body></html>";
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", None, doc).await?;
+        }
+        "/js-redirect-dest" => {
+            let doc = b"<!DOCTYPE html><html><body><main id=\"dest-root\"><p>Loading...</p></main><script src=\"/slow-data.js\"></script><div id=\"hydrated-root\"></div></body></html>";
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", None, doc).await?;
+        }
+        "/fixed-banner-loop" => {
+            let doc = br#"<!DOCTYPE html><html><body>
+<main><h1>Main Content Under Cookie Banner</h1><p>Visible pricing: $1,950/mo</p></main>
+<div id="cookie-banner" role="dialog" style="position:fixed;left:0;right:0;bottom:0;height:140px;background:#111;color:#fff;z-index:9999;padding:16px;">
+  We use cookies to personalize content. <button>Accept</button>
+</div>
+<script>
+  // Mimics jQuery measuring a `display: none` element on every style mutation (causes infinite hang).
+  const banner = document.getElementById('cookie-banner');
+  new MutationObserver(() => {
+    if (getComputedStyle(banner).display === 'none') {
+      while (true) {}
+    }
+  }).observe(banner, { attributes: true, attributeFilter: ['style', 'class'] });
+</script>
+</body></html>"#;
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", None, doc).await?;
+        }
         "/product-thumb.png" | "/deep-spot-thumb.png" => {
             if path == "/product-thumb.png" {
                 top_img_counter.fetch_add(1, Ordering::Relaxed);

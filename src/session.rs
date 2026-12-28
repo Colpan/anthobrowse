@@ -166,6 +166,12 @@ pub enum CrawlStep {
         #[serde(default)]
         ready_selector: Option<String>,
     },
+    /// Render a successful HTTP GET already fetched by the trusted caller.
+    GotoDocument {
+        url: String,
+        headers: Vec<(String, String)>,
+        body_base64: String,
+    },
     Click {
         selector: String,
     },
@@ -796,6 +802,91 @@ impl CrawlSession {
         self.goto_ready(url, ready_js_expr, None).await
     }
 
+    /// Render a successful HTTP GET already fetched by the trusted caller without requesting
+    /// the main document a second time. Subresources, iframes, cookies, and CSP still run through Chrome.
+    pub async fn goto_document(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body_base64: &str,
+    ) -> Result<()> {
+        self.navigate_ready(url, None, None, Some((headers, body_base64)))
+            .await
+    }
+
+    async fn fulfill_document(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body: &str,
+        navigation: impl std::future::Future<Output = Result<Value>>,
+    ) -> Result<Value> {
+        anyhow::ensure!(
+            url.starts_with("https://") || url.starts_with("http://"),
+            "Expected HTTP(S) document"
+        );
+        let cdp = &self.worker.cdp;
+        let sid = Some(self.session_id.as_str());
+        let tree = cdp.call("Page.getFrameTree", json!({}), sid).await?;
+        let frame = tree
+            .pointer("/frameTree/frame/id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Missing top-level frame id"))?;
+        let paused = self.net_tracker.expect_document()?;
+        let result = async {
+            let patterns = json!({"patterns": [{
+                "resourceType": "Document",
+                "requestStage": "Request"
+            }]});
+            cdp.call("Fetch.enable", patterns, sid).await?;
+            tokio::pin!(navigation);
+            let event = tokio::select! {
+                event = paused => event.map_err(|_| anyhow!("Document listener closed"))?,
+                result = &mut navigation => {
+                    result?;
+                    anyhow::bail!("Navigation completed without intercepting document")
+                }
+                _ = tokio::time::sleep(Duration::from_millis(self.navigation_timeout_ms)) => {
+                    anyhow::bail!("Timed out waiting for document request")
+                }
+            };
+            let network_url = url.split('#').next().unwrap_or(url);
+            let req_url = event["request"]["url"].as_str().unwrap_or("");
+            let bare_origin = network_url
+                .find("://")
+                .map(|i| !network_url[i + 3..].contains('/'))
+                .unwrap_or(false);
+            let url_matches = req_url == network_url
+                || (bare_origin && req_url.strip_suffix('/') == Some(network_url));
+            anyhow::ensure!(
+                event["frameId"] == frame
+                    && event["resourceType"] == "Document"
+                    && url_matches
+                    && event["request"]["method"] == "GET",
+                "Prefetched document did not match main-frame GET"
+            );
+            let response_headers: Vec<_> = headers
+                .iter()
+                .map(|(name, value)| json!({ "name": name, "value": value }))
+                .collect();
+            let response = json!({
+                "requestId": event["requestId"],
+                "responseCode": 200,
+                "responseHeaders": response_headers,
+                "body": body,
+            });
+            cdp.call("Fetch.fulfillRequest", response, sid).await?;
+            navigation.await
+        }
+        .await;
+        self.net_tracker.clear_document_listener();
+        // Releases any subsequent document requests (e.g. iframes) normally.
+        let disabled = cdp.call("Fetch.disable", json!({}), sid).await;
+        let nav = result?;
+        disabled?;
+        Ok(nav)
+    }
+
     /// Navigates to `url` at 0 FPS (or `HeadedChrome`). Respects configured `navigation_timeout_ms`
     /// and `ready_timeout_ms`, returning early as soon as `ready_selector`, `ready_js_expr`, or DOM stabilization succeeds.
     pub async fn goto_ready(
@@ -803,6 +894,17 @@ impl CrawlSession {
         url: &str,
         ready_js_expr: Option<&str>,
         ready_selector: Option<&str>,
+    ) -> Result<()> {
+        self.navigate_ready(url, ready_js_expr, ready_selector, None)
+            .await
+    }
+
+    async fn navigate_ready(
+        &self,
+        url: &str,
+        ready_js_expr: Option<&str>,
+        ready_selector: Option<&str>,
+        document: Option<(&[(String, String)], &str)>,
     ) -> Result<()> {
         let resolve_dns = self._proxy_bridge.is_none();
         crate::security::validate_navigation_url_async(
@@ -840,16 +942,16 @@ impl CrawlSession {
         };
 
         self.net_tracker.reset_navigation_metrics();
-        let nav_res = self
-            .worker
-            .cdp
-            .call_timeout(
-                "Page.navigate",
-                json!({ "url": url }),
-                Some(&self.session_id),
-                Duration::from_millis(self.navigation_timeout_ms),
-            )
-            .await;
+        let navigation = self.worker.cdp.call_timeout(
+            "Page.navigate",
+            json!({ "url": url }),
+            Some(&self.session_id),
+            Duration::from_millis(self.navigation_timeout_ms),
+        );
+        let nav_res = match document {
+            Some((headers, body)) => self.fulfill_document(url, headers, body, navigation).await,
+            None => navigation.await,
+        };
         nav_done.store(true, Ordering::Relaxed);
         if let Some(t) = ticker {
             let _ = t.await;
@@ -1019,6 +1121,18 @@ impl CrawlSession {
                         {
                             break;
                         }
+                        // A long-poll, a stream or a hung request never drains. Stop waiting on
+                        // requests in flight once the page has been loaded for `fallback_after`
+                        // and in that time no node was added or removed and no critical request
+                        // started or finished.
+                        if crit_inflight > 0
+                            && dom_nodes >= 100
+                            && since.elapsed() >= fallback_after
+                            && crit_quiet >= fallback_after
+                            && u128::from(dom_quiet_ms) >= fallback_after.as_millis()
+                        {
+                            break;
+                        }
                         if since.elapsed() >= fallback_after && step.is_multiple_of(5) {
                             if dom_nodes >= 100 && dom_nodes == prev_dom_nodes && crit_inflight == 0
                             {
@@ -1031,6 +1145,9 @@ impl CrawlSession {
                             }
                             prev_dom_nodes = dom_nodes;
                         }
+                    } else {
+                        // A script moved the tab to another document: time its load afresh.
+                        ready_complete_since = None;
                     }
                 }
             }
@@ -1867,13 +1984,22 @@ impl CrawlSession {
                 .await
             {
                 Ok(out) => {
-                    if matches!(step, CrawlStep::Goto { .. }) {
+                    if matches!(
+                        step,
+                        CrawlStep::Goto { .. } | CrawlStep::GotoDocument { .. }
+                    ) {
                         has_navigated = true;
                     }
                     outputs.push(out);
                 }
                 Err(e) => {
-                    if strict || matches!(step, CrawlStep::Goto { .. }) || !has_navigated {
+                    if strict
+                        || matches!(
+                            step,
+                            CrawlStep::Goto { .. } | CrawlStep::GotoDocument { .. }
+                        )
+                        || !has_navigated
+                    {
                         return Err(e);
                     }
                     let mut out = StepOutput::new(step_index, step_action_name(step));
@@ -1901,6 +2027,13 @@ impl CrawlSession {
             } => {
                 self.goto_ready(url, ready_js.as_deref(), ready_selector.as_deref())
                     .await?;
+            }
+            CrawlStep::GotoDocument {
+                url,
+                headers,
+                body_base64,
+            } => {
+                self.goto_document(url, headers, body_base64).await?;
             }
             CrawlStep::Click { selector } => {
                 let clicked = self
@@ -2908,6 +3041,7 @@ fn stitch_image_tiles(
 fn step_action_name(step: &CrawlStep) -> &'static str {
     match step {
         CrawlStep::Goto { .. } => "goto",
+        CrawlStep::GotoDocument { .. } => "goto_document",
         CrawlStep::Click { .. } => "click",
         CrawlStep::Fill { .. } => "fill",
         CrawlStep::Select { .. } => "select",

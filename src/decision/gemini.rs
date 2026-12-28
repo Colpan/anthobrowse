@@ -29,6 +29,10 @@ pub fn estimate_extraction_cost_usd(prompt_tokens: u64, output_tokens: u64) -> f
     (prompt_tokens as f64 / 1_000_000.0) * 0.10 + (output_tokens as f64 / 1_000_000.0) * 0.40
 }
 
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
 #[derive(Serialize)]
 struct DecisionRequest<'a> {
     model: &'a str,
@@ -70,15 +74,11 @@ impl std::fmt::Debug for GeminiDecisionClient {
 impl GeminiDecisionClient {
     /// Reads `GEMINI_DECISION_API_KEY` first, falling back to `GEMINI_API_KEY`.
     /// Optional rate-limit env vars: `GEMINI_DECISION_RPM` and `GEMINI_DECISION_TPM`.
+    /// Optional gateway overrides: `GEMINI_DECISION_ENDPOINT` and `GEMINI_GENERATE_BASE_URL`
+    /// (for routing requests through LiteLLM or another compatible proxy instead of Google directly).
     pub fn from_env() -> Result<Self> {
-        let api_key = std::env::var("GEMINI_DECISION_API_KEY")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                std::env::var("GEMINI_API_KEY")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-            })
+        let api_key = non_empty_env("GEMINI_DECISION_API_KEY")
+            .or_else(|| non_empty_env("GEMINI_API_KEY"))
             .context("neither GEMINI_DECISION_API_KEY nor GEMINI_API_KEY is set")?;
         let rpm = std::env::var("GEMINI_DECISION_RPM")
             .ok()
@@ -86,7 +86,14 @@ impl GeminiDecisionClient {
         let tpm = std::env::var("GEMINI_DECISION_TPM")
             .ok()
             .and_then(|s| s.parse::<u64>().ok());
-        Ok(Self::new(api_key).with_rate_limits(rpm, tpm))
+        let mut client = Self::new(api_key).with_rate_limits(rpm, tpm);
+        if let Some(endpoint) = non_empty_env("GEMINI_DECISION_ENDPOINT") {
+            client = client.with_endpoint(endpoint);
+        }
+        if let Some(base_url) = non_empty_env("GEMINI_GENERATE_BASE_URL") {
+            client = client.with_generate_base_url(base_url);
+        }
+        Ok(client)
     }
 
     pub fn new(api_key: String) -> Self {

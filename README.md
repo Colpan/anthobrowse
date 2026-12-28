@@ -196,6 +196,9 @@ cargo run --release -- crawl "https://example.com" --force-dynamic --actions
 
 # Opt-in decision feature: multi-check audit + parameterized search input + structured JSON extraction
 export GEMINI_API_KEY="your-key" # or GEMINI_DECISION_API_KEY
+# Optional gateway overrides (e.g. LiteLLM):
+# export GEMINI_DECISION_ENDPOINT="https://<litellm-host>/gemini/v1beta/decisions"
+# export GEMINI_GENERATE_BASE_URL="https://<litellm-host>/gemini/v1beta/models"
 cargo run --release --features decision -- investigate "https://example.com" \
   --goal "Audit plan tiers, free-trial terms, SLA guarantees, and itemized fees." \
   --check "free_tier=Is a free tier or free trial explicitly offered?" \

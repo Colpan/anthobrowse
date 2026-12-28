@@ -1642,7 +1642,17 @@ pub const STRIP_TRANSIENT_OVERLAYS_JS: &str = r#"(() => {
 
   for (const el of toHide) {
     el.setAttribute('data-anthobrowse-stripped', el.style.display || '');
-    el.style.setProperty('display', 'none', 'important');
+    const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    if (win.getComputedStyle(el).position === 'fixed') {
+      // A fixed element is out of flow, so hiding it in place paints the same page as removing
+      // it. Removing it can hang the page: jQuery measures a `display: none` element by rewriting
+      // its style, and a site script that measures on every style change then never returns.
+      el.style.setProperty('visibility', 'hidden', 'important');
+      el.style.setProperty('opacity', '0', 'important');
+      el.style.setProperty('pointer-events', 'none', 'important');
+    } else {
+      el.style.setProperty('display', 'none', 'important');
+    }
   }
   document.documentElement.style.setProperty('overflow', 'visible', 'important');
   if (document.body) document.body.style.setProperty('overflow', 'visible', 'important');
