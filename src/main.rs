@@ -16,6 +16,16 @@ async fn main() -> Result<()> {
     let subcmd = args.first().map(String::as_str).unwrap_or("");
 
     match subcmd {
+        "setup" | "install-browser" => run_setup_cli(&args[1..]),
+        "--version" | "-V" | "version" => {
+            let features = if cfg!(feature = "decision") {
+                "decision"
+            } else {
+                "default"
+            };
+            println!("anthobrowse {} ({features})", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         "serve" => run_serve_cli(&args[1..]).await,
         "crawl" => run_crawl_cli(&args[1..]).await,
         "batch" => run_batch_cli(&args[1..]).await,
@@ -25,16 +35,54 @@ async fn main() -> Result<()> {
             bail!("The self-verification suite is an example target to keep CLI release builds fast.\nRun: cargo run --release --example verify");
         }
         _ => {
+            println!(
+                "anthobrowse {} — Zero-FPS headless browser engine",
+                env!("CARGO_PKG_VERSION")
+            );
             println!("Usage:");
+            println!("  anthobrowse setup [--dir <path>] [--force] [--check]");
+            println!("  anthobrowse --version");
             println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--workers 2] [--recycle-every 500] [--max-contexts-per-worker 4] [--js-max-heap-mb 256] [--strict-isolation] [--headed] [--display :99] [--chrome-bin <path>]");
             println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--actions] [--force-dynamic] [--accelerate-timers] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--block-private-net] [--strict-isolation] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--viewport-width <px>] [--output-width <px>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
             #[cfg(feature = "decision")]
-            println!("  anthobrowse investigate [<url> | --batch <urls.txt>] [--goal <text>] [--check <id=question>]... [--checks-file <checks.json>] [--input <key=value>]... [--extract <prompt>] [--extract-schema <schema.json>] [--extract-model gemini-flash-lite-latest] [--max-steps 6] [--concurrency 4] [--workers 2] [--max-contexts-per-worker 4] [--rpm <N>] [--tpm <N>] [--max-tokens <N>] [--timeout-ms <ms>] [--no-backtrack] [--no-multimodal] [--no-xhr] [--allow-private-net] [--strict-isolation] [--model gemini-decision-2] [--proxy <url>] [--out <report.json>] [--jsonl <out.jsonl>] [--resume] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse investigate [<url> | --batch <urls.txt>] [--goal <text>] [--check <id=question>]... [--checks-file <checks.json>] [--input <key=value>]... [--extract <prompt>] [--extract-schema <schema.json>] [--extract-model gemini-flash-lite-latest] [--max-steps 6] [--concurrency 4] [--workers 2] [--max-contexts-per-worker 4] [--rpm <N>] [--tpm <N>] [--max-tokens <N>] [--timeout-ms <ms>] [--no-backtrack] [--no-multimodal] [--no-xhr] [--allow-private-net] [--strict-isolation] [--provider gemini] [--model gemini-decision-2] [--proxy <url>] [--out <report.json>] [--jsonl <out.jsonl>] [--resume] [--headed] [--display :99] [--chrome-bin <path>]");
             println!("  anthobrowse batch [urls.txt] [--workers 2] [--concurrency 16] [--recycle-every 40] [--screenshots 4]");
             println!("  cargo run --release --example verify");
             Ok(())
         }
     }
+}
+
+fn run_setup_cli(args: &[String]) -> Result<()> {
+    let mut target_dir: Option<std::path::PathBuf> = None;
+    let mut force = false;
+    let mut check_only = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" if i + 1 < args.len() => {
+                target_dir = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--force" => force = true,
+            "--check" => check_only = true,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if check_only {
+        let bin = anthobrowse::locate_headless_shell_binary()?;
+        let ver = anthobrowse::probe_shell_version(&bin)?;
+        println!("chrome-headless-shell: {} ({ver})", bin.display());
+        return Ok(());
+    }
+
+    let bin = anthobrowse::install_headless_shell(target_dir.as_deref(), force)?;
+    let ver = anthobrowse::probe_shell_version(&bin)?;
+    println!("Ready: {} ({ver})", bin.display());
+    Ok(())
 }
 
 #[cfg(feature = "decision")]

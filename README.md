@@ -64,8 +64,22 @@ docker run --rm --shm-size=1g --cap-add=SYS_ADMIN \
 
 > **Container sandbox & permissions note:** The image bundles `/usr/bin/tini` as its `ENTRYPOINT` (so `--init` / `init: true` is not needed, ensuring compatibility with Finch / `nerdctl` hosts) and runs as non-root `uid 10001` (`anthobrowse`)—make host bind mounts writable via `mkdir -p data && sudo chown 10001:10001 data`. `--cap-add=SYS_ADMIN` keeps Chromium's OS sandbox **enabled** inside Docker; on platforms that disallow `SYS_ADMIN` (e.g. Cloud Run, Fargate, locked-down Kubernetes), omit `--cap-add=SYS_ADMIN` and pass `-e CHROME_NO_SANDBOX=1` instead. To build a slim image without the `decision` feature, pass `--build-arg CARGO_FEATURES=""`.
 
-### 1. Install `chrome-headless-shell` (Local Source Build)
-Download the standalone Chrome for Testing `chrome-headless-shell` binary (ignored from git via `.gitignore`):
+### 0b. Install Standalone Executable (Zero Rust Toolchain)
+Install the prebuilt binary (with `--features decision` included) from GitHub Releases and bootstrap `chrome-headless-shell` automatically into your user cache directory:
+
+* **Linux / macOS:**
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/Colpan/anthobrowse/main/scripts/install.sh | sh
+  ```
+* **Windows PowerShell:**
+  ```powershell
+  irm https://raw.githubusercontent.com/Colpan/anthobrowse/main/scripts/install.ps1 | iex
+  ```
+
+You can also run `anthobrowse setup` (or `anthobrowse setup --check` / `anthobrowse --version`) at any time—`anthobrowse` automatically discovers `chrome-headless-shell` in `~/.cache/anthobrowse` (Linux), `~/Library/Caches/anthobrowse` (macOS), or `%LOCALAPPDATA%\anthobrowse` (Windows), so it runs from any directory on `PATH`.
+
+### 1. Build from Source (Optional)
+If building from a local git clone, install `chrome-headless-shell` via `cargo run --release -- setup` (or the standalone scripts):
 
 * **Linux / macOS:**
   ```bash

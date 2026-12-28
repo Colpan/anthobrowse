@@ -7,6 +7,7 @@ pub mod engine;
 pub mod proxy;
 pub mod security;
 pub mod session;
+pub mod setup;
 pub mod stealth;
 pub mod visibility;
 
@@ -31,13 +32,17 @@ pub use decision::{
     GeminiDecisionClient, InvestigationOptions, InvestigationReport, InvestigationStatus,
     RateLimitGovernor, StepDecisionRecord, DEFAULT_DECISION_PROVIDER,
 };
-pub use engine::{AnthoEngine, BrowserMode, EngineConfig};
+pub use engine::{
+    current_chrome_for_testing_platform, default_browser_cache_dir, locate_headless_shell_binary,
+    AnthoEngine, BrowserMode, EngineConfig,
+};
 pub use proxy::UpstreamProxy;
 pub use security::{is_non_public_ip, validate_navigation_url_async, validate_navigation_url_sync};
 pub use session::{
     CapturedNetworkResponse, CrawlSession, CrawlStep, DynamicLoadOptions, ImageFormat,
     ScreenshotOptions, ScrollTarget, SessionOptions, SessionTelemetry, StepOutput,
 };
+pub use setup::{install_headless_shell, probe_shell_version};
 pub use stealth::{PlatformOs, StealthProfile};
 pub use visibility::{
     BoundingRect, ElementVisibility, HtmlExtractOptions, HtmlExtractionResult, VisibilityState,
