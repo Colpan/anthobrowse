@@ -4,7 +4,7 @@ $ErrorActionPreference = "Stop"
 # Usage:
 #   irm https://raw.githubusercontent.com/Colpan/anthobrowse/main/scripts/install.ps1 | iex
 # Optional env vars:
-#   $env:ANTHOBROWSE_VERSION = "v0.3.0"
+#   $env:ANTHOBROWSE_VERSION = "v0.3.1"
 #   $env:ANTHOBROWSE_INSTALL_DIR = "$env:LOCALAPPDATA\anthobrowse\bin"
 #   $env:ANTHOBROWSE_SKIP_BROWSER = "1"
 
