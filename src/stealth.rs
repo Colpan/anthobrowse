@@ -284,6 +284,7 @@ pub async fn install_runtime_observers(
   const now = () => (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
   const pageBootAt = now();
   window.__abLastMutationAt = pageBootAt;
+  window.__abLastAttrMutationAt = pageBootAt;
   window.__abMutationCount = 0;
   const pendingTimers = new Set();
   const deferredTimers = new Map();
@@ -321,7 +322,7 @@ pub async fn install_runtime_observers(
     const id = origSetTimeout.call(this, function(...cbArgs) {{
       pendingTimers.delete(id);
       deferredTimers.delete(id);
-      window.__abLastMutationAt = now();
+      if (trackShort) window.__abLastMutationAt = now();
       return fn.apply(this, cbArgs);
     }}, effective, ...args);
 
@@ -352,9 +353,16 @@ pub async fn install_runtime_observers(
   window.clearTimeout = wrappedClearTimeout;
 
   try {{
-    const mo = new MutationObserver(() => {{
-      window.__abLastMutationAt = now();
+    const mo = new MutationObserver((records) => {{
+      const t = now();
+      window.__abLastAttrMutationAt = t;
       window.__abMutationCount = (window.__abMutationCount || 0) + 1;
+      for (let i = 0; i < records.length; i++) {{
+        if (records[i].type === 'childList') {{
+          window.__abLastMutationAt = t;
+          break;
+        }}
+      }}
     }});
     mo.observe(document, {{
       childList: true,
@@ -377,7 +385,7 @@ pub async fn install_runtime_observers(
         deferredTimers.delete(entry.id);
         pendingTimers.delete(entry.id);
         try {{ origClearTimeout.call(window, entry.id); }} catch (_) {{}}
-        window.__abLastMutationAt = now();
+        window.__abLastAttrMutationAt = now();
         fired += 1;
         try {{
           entry.fn.apply(window, entry.args || []);
@@ -417,6 +425,7 @@ pub async fn install_runtime_observers(
       readyComplete: document.readyState === 'complete' && !!document.body && document.body.children.length > 0,
       domNodes: document.getElementsByTagName('*').length,
       domQuietMs: Math.round(nowMs - (window.__abLastMutationAt || 0)),
+      attrQuietMs: Math.round(nowMs - (window.__abLastAttrMutationAt || 0)),
       pendingTimers: pendingTimers.size,
       shortPendingTimers,
       deferredTimers: deferredTimers.size,

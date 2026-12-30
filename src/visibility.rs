@@ -412,6 +412,9 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
     if (z >= 100 && (onAreaRatio >= 0.14 || onH >= vh * 0.85 || spansEdge)) {
       return 'banner';
     }
+    if (pos === 'fixed' && onAreaRatio >= 0.85 && z >= 10) {
+      return 'banner';
+    }
     if (pos === 'fixed' && z >= 500 && onW >= 250 && onH >= 110) {
       return 'banner';
     }
@@ -438,6 +441,7 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
 
     const opaqueBoxes = [];
     const overlayRoots = [];
+    const hasFixedDescendant = new Set();
 
     for (const node of allElements) {
       if (node.tagName === 'HTML' || node.tagName === 'BODY') continue;
@@ -447,6 +451,15 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
       if (parseFloat(s.opacity || '1') <= 0.02) continue;
       const r = rectInViewport(node);
       if (r.width <= 0 || r.height <= 0) continue;
+
+      if (s.position === 'fixed' && r.width > 0.5 && r.height > 0.5) {
+        let p = parentVisual(node);
+        while (p && p.nodeType === 1 && p !== document.body && p !== document.documentElement) {
+          if (hasFixedDescendant.has(p)) break;
+          hasFixedDescendant.add(p);
+          p = parentVisual(p);
+        }
+      }
 
       if (!isTransparentBg(s.backgroundColor)) {
         opaqueBoxes.push({ node, rect: r });
@@ -480,7 +493,7 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
       });
     }
 
-    const partialScene = { allElements, domIndexMap, opaqueBoxes, overlayMap, disclosureMap: null };
+    const partialScene = { allElements, domIndexMap, opaqueBoxes, overlayMap, hasFixedDescendant, disclosureMap: null };
     if (includeDisclosures) {
       partialScene.disclosureMap = collectDisclosurePanels(partialScene);
     }
@@ -799,7 +812,7 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
       const r = cand.rect;
       if (px < r.left || px > r.right || py < r.top || py > r.bottom) continue;
       if (compareStacking(other, targetEl, scene.domIndexMap) > 0) {
-        if (!activeOverlayRoot && isTransientOverlay(other, targetEl)) {
+        if ((!activeOverlayRoot || !visualContains(activeOverlayRoot, other)) && isTransientOverlay(other, targetEl)) {
           overlayBlocked = true;
           overlayHints.push(other.id ? ('#' + other.id) : other.tagName.toLowerCase());
         } else {
@@ -816,7 +829,7 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
         const opaqueHit = !isTransparentBg(hs.backgroundColor)
           || ['IMG', 'CANVAS', 'VIDEO', 'IFRAME', 'SVG'].includes(hit.tagName);
         if (opaqueHit && compareStacking(hit, targetEl, scene.domIndexMap) >= 0) {
-          if (!activeOverlayRoot && isTransientOverlay(hit, targetEl)) {
+          if ((!activeOverlayRoot || !visualContains(activeOverlayRoot, hit)) && isTransientOverlay(hit, targetEl)) {
             overlayBlocked = true;
             overlayHints.push(hit.id ? ('#' + hit.id) : hit.tagName.toLowerCase());
           } else {
@@ -858,7 +871,7 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
     );
   }
 
-  function isElementSelfHidden(el, s, allowVisibilityOverride, carouselCtx, isDisclosureRoot) {
+  function isElementSelfHidden(el, s, allowVisibilityOverride, carouselCtx, isDisclosureRoot, hasFixedDesc) {
     const isSlideWrapper = !!(carouselCtx && carouselCtx.carouselEl && isCarouselSlideEl(el));
     const allowSelfHidden = isSlideWrapper || !!isDisclosureRoot;
     const inCollapsedSlide = !!(carouselCtx && carouselCtx.collapsedSlide);
@@ -873,6 +886,7 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
     if (parseFloat(s.opacity || '1') <= 0.01) {
       if (!allowSelfHidden) return true;
     }
+    if (hasFixedDesc) return false;
     if (s.clip === 'rect(0px, 0px, 0px, 0px)' || (s.clipPath && s.clipPath.includes('inset(50%)'))) return true;
     const ox = s.overflowX || s.overflow;
     const oy = s.overflowY || s.overflow;
@@ -892,9 +906,28 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
     return false;
   }
 
+  function createsFixedContainingBlock(s) {
+    if (!s) return false;
+    if (s.transform && s.transform !== 'none') return true;
+    if (s.perspective && s.perspective !== 'none') return true;
+    if (s.filter && s.filter !== 'none') return true;
+    if (s.backdropFilter && s.backdropFilter !== 'none') return true;
+    if (s.contain && /\b(?:paint|layout|strict|content)\b/.test(s.contain)) return true;
+    return false;
+  }
+
+  function fixedEscapesToViewport(node) {
+    let p = parentVisual(node);
+    while (p && p.nodeType === 1 && p !== document.body && p !== document.documentElement) {
+      if (createsFixedContainingBlock(getStyle(p))) return false;
+      p = parentVisual(p);
+    }
+    return true;
+  }
+
   function advanceClipAndCarousel(scene, node, s, clipBox, carouselCtx, activeOverlayRoot) {
     const tag = node.tagName;
-    let nextClip = clipBox;
+    let nextClip = (s.position === 'fixed' && fixedEscapesToViewport(node)) ? null : clipBox;
     let nextCtx = carouselCtx;
     const discEntry = scene.disclosureMap && scene.disclosureMap.get(node);
     if (discEntry) {
@@ -987,11 +1020,24 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
         const top = Math.max(nextClip.top, nr.top);
         const bottom = Math.min(nextClip.bottom, nr.bottom);
         const height = Math.max(0, bottom - top);
-        if (height <= 1) return null;
-        nextClip = { left: -1e9, right: 1e9, top, bottom, width: 2e9, height };
+        if (height <= 1) {
+          if (scene.hasFixedDescendant && scene.hasFixedDescendant.has(node)) {
+            nextClip = { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 };
+          } else {
+            return null;
+          }
+        } else {
+          nextClip = { left: -1e9, right: 1e9, top, bottom, width: 2e9, height };
+        }
       } else {
         nextClip = nextClip ? intersectRect(nextClip, nr) : nr;
-        if (nextClip.width <= 1 || nextClip.height <= 1) return null;
+        if (nextClip.width <= 1 || nextClip.height <= 1) {
+          if (scene.hasFixedDescendant && scene.hasFixedDescendant.has(node)) {
+            nextClip = { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 };
+          } else {
+            return null;
+          }
+        }
       }
     }
     return { nextClip, nextCtx };
@@ -1076,9 +1122,17 @@ pub fn build_visibility_query_js(selectors: &[&str]) -> String {
     }}
 
     let clipped = {{ ...raw }};
+    let escapedByFixed = getStyle(el).position === 'fixed';
     let parent = parentVisual(el);
     while (parent && parent.nodeType === 1 && parent !== document.body && parent !== document.documentElement) {{
       const ps = getStyle(parent);
+      if (escapedByFixed) {{
+        if (!createsFixedContainingBlock(ps)) {{
+          parent = parentVisual(parent);
+          continue;
+        }}
+        escapedByFixed = false;
+      }}
       const ox = ps.overflowX || ps.overflow;
       const oy = ps.overflowY || ps.overflow;
       if (parent.tagName === 'IFRAME' || ['hidden', 'clip', 'scroll', 'auto'].includes(ox) || ['hidden', 'clip', 'scroll', 'auto'].includes(oy)) {{
@@ -1087,6 +1141,7 @@ pub fn build_visibility_query_js(selectors: &[&str]) -> String {
           return {{ selector, state: 'hidden', reason: 'clipped_by_ancestor', rect: outRect, overlays: [], text_preview: textPreview }};
         }}
       }}
+      if (ps.position === 'fixed') escapedByFixed = true;
       parent = parentVisual(parent);
     }}
 
@@ -1191,7 +1246,7 @@ pub fn build_visible_extract_js(opts: &VisibleExtractOptions) -> String {
     if (node.nodeType === 1) {{
       if (SKIP_TAGS.has(node.tagName)) return;
       const s = getStyle(node);
-      if (isElementSelfHidden(node, s, false, carouselCtx, !!(scene.disclosureMap && (scene.disclosureMap.has(node) || isScrollRevealEl(node, s))))) {{
+      if (isElementSelfHidden(node, s, false, carouselCtx, !!(scene.disclosureMap && (scene.disclosureMap.has(node) || isScrollRevealEl(node, s))), !!(scene.hasFixedDescendant && scene.hasFixedDescendant.has(node)))) {{
         hiddenSkipped++;
         return;
       }}
@@ -1481,7 +1536,7 @@ pub fn build_html_extract_js(opts: &HtmlExtractOptions) -> String {
       if (VIS_SKIP_TAGS.has(tag)) return '';
       if (tag === 'INPUT' && (node.type || '').toLowerCase() === 'hidden') return '';
       const s = getStyle(node);
-      if (isElementSelfHidden(node, s, true, carouselCtx, !!(scene.disclosureMap && (scene.disclosureMap.has(node) || isScrollRevealEl(node, s))))) return '';
+      if (isElementSelfHidden(node, s, true, carouselCtx, !!(scene.disclosureMap && (scene.disclosureMap.has(node) || isScrollRevealEl(node, s))), !!(scene.hasFixedDescendant && scene.hasFixedDescendant.has(node)))) return '';
       if (STRIP_OVERLAYS && scene.overlayMap.has(node)) return '';
 
       const adv = advanceClipAndCarousel(scene, node, s, clipBox, carouselCtx, activeOverlayRoot);
