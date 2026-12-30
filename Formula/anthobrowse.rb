@@ -1,8 +1,8 @@
 class Anthobrowse < Formula
   desc "Zero-FPS headless browser engine with action probe and pluggable decision driver"
   homepage "https://github.com/Colpan/anthobrowse"
-  url "https://github.com/Colpan/anthobrowse/archive/refs/tags/v0.3.4.tar.gz"
-  sha256 "bfdde60ab1da8232e550bd6313c50479dfbd069918a7d2f5d2686805e95e3797"
+  url "https://github.com/Colpan/anthobrowse/archive/refs/tags/v0.3.5.tar.gz"
+  sha256 "91c33d257b2dbffff1eb51b938e7b1aa1632f2f6896d1550dd9bbea131b81995"
   license "MIT"
   head "https://github.com/Colpan/anthobrowse.git", branch: "main"
 
