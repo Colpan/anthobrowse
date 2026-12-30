@@ -250,6 +250,9 @@ pub enum CrawlStep {
         #[serde(default = "default_expand_clicks")]
         max_clicks: usize,
     },
+    /// Detect and dismiss/accept cookie-consent banners (OneTrust, Cookiebot, CookieYes, Didomi,
+    /// Osano, Usercentrics, or generic consent dialogs) without opening preferences/settings panels.
+    DismissCookies,
 }
 
 fn default_wait_ms() -> u64 {
@@ -326,6 +329,9 @@ pub struct DynamicLoadOptions {
     /// initial load & scroll sweep so 5–30s promo popovers/modals render without sleeping. Set `0` to disable.
     #[serde(default = "default_flush_deferred_timers_ms")]
     pub flush_deferred_timers_ms: u64,
+    /// Detect and dismiss/accept cookie-consent banners before expanding disclosures (default `true`).
+    #[serde(default = "default_true_dl")]
+    pub dismiss_cookies: bool,
     /// Opt-in: safely click up to `N` unbacked collapsed disclosures (tabs/accordions whose panel
     /// is missing or empty) and non-navigating in-page reveal/load-more buttons (default `0` = disabled).
     #[serde(default)]
@@ -350,6 +356,7 @@ impl Default for DynamicLoadOptions {
             max_scroll_steps: 14,
             network_settle_ms: 900,
             flush_deferred_timers_ms: default_flush_deferred_timers_ms(),
+            dismiss_cookies: true,
             max_expand_clicks: 0,
         }
     }
@@ -1543,6 +1550,10 @@ impl CrawlSession {
                 .await;
         }
 
+        if opts.dismiss_cookies {
+            let _ = self.dismiss_cookie_banners().await;
+        }
+
         if opts.max_expand_clicks > 0 {
             let _ = self
                 .expand_dynamic_disclosures(opts.max_expand_clicks)
@@ -1563,19 +1574,141 @@ impl CrawlSession {
         Ok(())
     }
 
+    /// Detects and dismisses/accepts visible cookie-consent banners (OneTrust, Cookiebot, CookieYes,
+    /// Didomi, Quantcast, Osano, Usercentrics, Complianz, TrustArc, Termly, or generic fixed/dialog
+    /// consent notices across light DOM, open Shadow DOM, and same-origin iframes) without clicking
+    /// preferences/settings/learn-more links. Returns `true` if a banner button was clicked.
+    pub async fn dismiss_cookie_banners(&self) -> Result<bool> {
+        const DISMISS_COOKIES_JS: &str = r##"(() => {
+            const CMP_BTN_SELECTORS = [
+                '#onetrust-accept-btn-handler',
+                '#onetrust-reject-all-handler',
+                '.onetrust-close-btn-handler',
+                '#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll',
+                '#CybotCookiebotDialogBodyButtonAccept',
+                '#CybotCookiebotDialogBodyButtonDecline',
+                '.cky-btn-accept',
+                '.cky-btn-reject',
+                '.cky-banner-element .cky-close-btn',
+                '#didomi-notice-agree-button',
+                '.didomi-continue-without-agreeing',
+                '.qc-cmp2-summary-buttons button[mode="primary"]',
+                '.osano-cm-accept-all',
+                '.osano-cm-accept',
+                '.osano-cm-dialog__close',
+                '.cmplz-accept',
+                '.cmplz-deny',
+                '.cmplz-close',
+                '#cn-accept-cookie',
+                '.cli_action_button',
+                '[data-tid="banner-accept"]',
+                'button[data-testid="uc-accept-all-button"]',
+                '#truste-consent-button'
+            ];
+            const CMP_CONTAINER_RE = /(?:cookie|consent|gdpr|ccpa|onetrust|cookiebot|cookieyes|usercentrics|osano|trustarc|termly|didomi|quantcast|privacy[-_ ]?(?:banner|notice|bar|modal|popup|dialog))/i;
+            const ACCEPT_CLOSE_RE = /^(?:accept(?:\s+all(?:\s+cookies)?)?|allow(?:\s+all(?:\s+cookies)?)?|agree(?:\s*(?:&|and)\s*close)?|i\s+agree|i\s+accept|i\s+understand|got\s+it|ok(?:ay)?|continue|reject(?:\s+all)?|decline(?:\s+all)?|deny|dismiss|close|×|✕|x)$/i;
+            const AVOID_RE = /\b(?:manage|settings|preferences|customize|customise|options|choices|learn\s+more|more\s+info|policy|details|vendor|partners?)\b/i;
+
+            const isVisible = (el) => {
+                if (!el || el.nodeType !== 1) return false;
+                const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+                const s = win.getComputedStyle(el);
+                if (s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse') return false;
+                if (parseFloat(s.opacity || '1') <= 0.02) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 4 && r.height > 4;
+            };
+            const collectRoots = (root, out, depth) => {
+                if (!root || depth > 3) return;
+                out.push(root);
+                try {
+                    const all = root.querySelectorAll('*');
+                    for (const el of all) {
+                        if (el.shadowRoot) collectRoots(el.shadowRoot, out, depth + 1);
+                        if (el.tagName === 'IFRAME') {
+                            try {
+                                if (el.contentDocument) collectRoots(el.contentDocument, out, depth + 1);
+                            } catch (_) {}
+                        }
+                    }
+                } catch (_) {}
+            };
+            const roots = [];
+            collectRoots(document, roots, 0);
+
+            // 1) Fast path: known CMP accept/close buttons.
+            for (const root of roots) {
+                for (const sel of CMP_BTN_SELECTORS) {
+                    let el = null;
+                    try { el = root.querySelector(sel); } catch (_) {}
+                    if (el && isVisible(el) && !el.disabled) {
+                        try { el.click(); return true; } catch (_) {}
+                    }
+                }
+            }
+
+            // 2) Generic cookie/consent container scan.
+            for (const root of roots) {
+                let candidates = [];
+                try { candidates = root.querySelectorAll('div, section, aside, footer, form, [role="dialog"], [role="alertdialog"], [role="region"]'); } catch (_) {}
+                for (const box of candidates) {
+                    if (!isVisible(box)) continue;
+                    const idCls = ((box.id || '') + ' ' + (typeof box.className === 'string' ? box.className : '') + ' ' + (box.getAttribute('aria-label') || '')).trim();
+                    const txt = (box.innerText || '').replace(/\s+/g, ' ').trim();
+                    if (!txt || txt.length > 2200) continue;
+                    const win = (box.ownerDocument && box.ownerDocument.defaultView) || window;
+                    const pos = win.getComputedStyle(box).position;
+                    const role = (box.getAttribute('role') || '').toLowerCase();
+                    const looksLikeConsentBox = CMP_CONTAINER_RE.test(idCls)
+                        || ((pos === 'fixed' || pos === 'sticky' || role === 'dialog' || role === 'alertdialog') && /\bcookies?\b/i.test(txt) && /\b(?:accept|agree|consent|privacy|use\s+cookies|personalize|experience)\b/i.test(txt));
+                    if (!looksLikeConsentBox) continue;
+
+                    const btns = box.querySelectorAll('button, [role="button"], input[type="button"], input[type="submit"], a');
+                    for (const btn of btns) {
+                        if (!isVisible(btn) || btn.disabled) continue;
+                        if (btn.tagName === 'A') {
+                            const href = (btn.getAttribute('href') || '').trim();
+                            if (href && !href.startsWith('#') && !href.toLowerCase().startsWith('javascript:')) continue;
+                        }
+                        const label = ((btn.innerText || btn.textContent || btn.value || '') + ' ' + (btn.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim();
+                        if (!label || label.length > 48) continue;
+                        if (AVOID_RE.test(label)) continue;
+                        if (ACCEPT_CLOSE_RE.test(label)) {
+                            try { btn.click(); return true; } catch (_) {}
+                        }
+                    }
+                }
+            }
+            return false;
+        })()"##;
+
+        let clicked = self
+            .evaluate(DISMISS_COOKIES_JS)
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if clicked {
+            self.wait_for_interaction_settle(900, false).await;
+        }
+        Ok(clicked)
+    }
+
     /// Opt-in, monotonic click-to-reveal pass ("capture anything visible at any point"):
-    /// 1. Before clicking the first candidate, snapshots the baseline visible page (`Snapshot 0`)
+    /// 1. Dismisses any visible cookie-consent banner first so consent dialogs and settings buttons
+    ///    are cleared out of the way.
+    /// 2. Before clicking the first candidate, snapshots the baseline visible page (`Snapshot 0`)
     ///    so clicking can **never** drop text that was visible on load.
-    /// 2. Clicks up to `max_clicks` domain-agnostic, non-navigating in-page disclosure triggers:
+    /// 3. Clicks up to `max_clicks` domain-agnostic, non-navigating in-page disclosure triggers:
     ///    - **Priority 1:** Collapsed disclosures (`aria-expanded="false"`, `[role="tab"][aria-selected="false"]`)
     ///      with an **explicit** `aria-controls` / `data-bs-target` pointing to an existing, currently
-    ///      empty DOM panel (skipping carousels, `aria-haspopup="menu|listbox"` dropdowns, and
-    ///      already-open toggles).
+    ///      empty DOM panel (skipping carousels, cookie/consent containers, `aria-haspopup="menu|listbox"`
+    ///      dropdowns, and already-open toggles).
     ///    - **Priority 2:** Generic in-page expansion/disclosure triggers (`Show More`, `Load More`,
     ///      `Read More`, `View Details`, `Expand`, `See Full Breakdown`, `Terms`, `FAQ`, `aria-haspopup="dialog"`,
     ///      or generic drawer/accordion toggle controls) that do not navigate, submit forms, or match
-    ///      non-content UI categories (auth, checkout, media galleries, maps, sort/filter/date controls).
-    /// 3. Settles after each click via [`Self::wait_for_interaction_settle`], snapshots the updated
+    ///      non-content UI categories (auth, checkout, media galleries, maps, sort/filter/date/cookie controls).
+    /// 4. Settles after each click via [`Self::wait_for_interaction_settle`], snapshots the updated
     ///    visible page, and re-scans for newly revealed nested triggers on the next round.
     ///
     /// Subsequent [`Self::extract_visible`] calls on this page automatically merge all snapshots
@@ -1584,6 +1717,7 @@ impl CrawlSession {
         if max_clicks == 0 {
             return Ok(0);
         }
+        let _ = self.dismiss_cookie_banners().await;
         let capped = max_clicks.min(12);
         let initial_loc = self
             .evaluate("(window.location.origin || '') + (window.location.pathname || '')")
@@ -1593,7 +1727,8 @@ impl CrawlSession {
             .unwrap_or_default();
 
         const PICK_CANDIDATE_JS: &str = r##"((doClick) => {
-            const BLOCK_RE = /\b(?:apply|login|log\s*in|sign\s*in|sign\s*up|register|submit|schedule|book|tour|call|contact|chat|buy|checkout|pay|cart|delete|remove|close|dismiss|accept|reject|cookie|privacy|unsubscribe|download|share|print|facebook|instagram|twitter|youtube|linkedin|tiktok|sorted\s+by|sort\s+by|filter|date|calendar|map|photos?|gallery|menu|hide|less|collapse|videos?|virtual\s+tour|3d\s+tour|directions)\b/i;
+            const BLOCK_RE = /\b(?:apply|login|log\s*in|sign\s*in|sign\s*up|register|submit|schedule|book|tour|call|contact|chat|buy|checkout|pay|cart|delete|remove|close|dismiss|accept|reject|cookie|cookies|consent|gdpr|ccpa|privacy|preferences|settings|customize|customise|unsubscribe|download|share|print|facebook|instagram|twitter|youtube|linkedin|tiktok|sorted\s+by|sort\s+by|filter|date|calendar|map|photos?|gallery|menu|hide|less|collapse|videos?|virtual\s+tour|3d\s+tour|directions)\b/i;
+            const COOKIE_ANCESTOR_RE = /(?:cookie|consent|gdpr|ccpa|onetrust|cookiebot|cookieyes|usercentrics|osano|trustarc|termly|didomi|quantcast|privacy[-_ ]?(?:banner|notice|bar|modal|popup|dialog|settings|preferences|choices))/i;
             const REVEAL_RE = /^(?:show|load|read|see|view|expand|reveal|open)\s+(?:more|all|full|details|info|information|breakdown|summary|terms|conditions|restrictions?|disclosures?|policies?|faq|specs?|specifications?)\b/i;
             const DRAWER_ID_CLS_RE = /(?:^|[\s_-])(?:drawer|slide[-_]?out|flyout|accordion|disclosure)[-_]?(?:tab|toggle|trigger|btn|button)(?:$|[\s_-])/i;
             const CAROUSEL_SEL = '.carousel, .swiper, .slick-slider, .slick-dots, .splide, .glide, .owl-carousel, .flickity-enabled, [aria-roledescription="carousel"]';
@@ -1605,6 +1740,17 @@ impl CrawlSession {
                 return r.width > 4 && r.height > 4;
             };
             const getLabel = (el) => ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim();
+            const inCookieContainer = (el) => {
+                let cur = el;
+                let hops = 0;
+                while (cur && cur.nodeType === 1 && cur !== document.body && hops < 8) {
+                    const idCls = ((cur.id || '') + ' ' + (typeof cur.className === 'string' ? cur.className : '') + ' ' + (cur.getAttribute('aria-label') || '')).trim();
+                    if (idCls && COOKIE_ANCESTOR_RE.test(idCls)) return true;
+                    cur = cur.parentElement;
+                    hops++;
+                }
+                return false;
+            };
             const isSafeCandidate = (el, allowUnlabeled) => {
                 if (!el || el.nodeType !== 1) return false;
                 if (el.getAttribute('data-ab-expanded') === '1') return false;
@@ -1614,6 +1760,7 @@ impl CrawlSession {
                 if (haspopup === 'menu' || haspopup === 'listbox' || haspopup === 'grid') return false;
                 if (el.closest('header, nav, footer')) return false;
                 if (el.closest(CAROUSEL_SEL)) return false;
+                if (inCookieContainer(el)) return false;
                 if (!isVisible(el)) return false;
                 const tag = el.tagName;
                 if (tag === 'BUTTON' || tag === 'INPUT') {
@@ -2561,6 +2708,10 @@ impl CrawlSession {
                 let expanded = self.expand_dynamic_disclosures(*max_clicks).await?;
                 out.extracted = Some(json!({ "expanded": expanded }));
             }
+            CrawlStep::DismissCookies => {
+                let dismissed = self.dismiss_cookie_banners().await?;
+                out.extracted = Some(json!({ "dismissed": dismissed }));
+            }
         }
         Ok(out)
     }
@@ -3478,6 +3629,7 @@ fn step_action_name(step: &CrawlStep) -> &'static str {
         CrawlStep::CaptureScreenshot { .. } => "capture_screenshot",
         CrawlStep::FlushTimers { .. } => "flush_timers",
         CrawlStep::ExpandDisclosures { .. } => "expand_disclosures",
+        CrawlStep::DismissCookies => "dismiss_cookies",
     }
 }
 

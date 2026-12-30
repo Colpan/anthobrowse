@@ -199,6 +199,8 @@ pub struct DaemonCrawlRequest {
     #[serde(default)]
     pub flush_deferred_timers_ms: Option<u64>,
     #[serde(default)]
+    pub dismiss_cookies: Option<bool>,
+    #[serde(default)]
     pub expand_disclosures_clicks: Option<usize>,
     #[serde(default)]
     pub accelerate_timers: bool,
@@ -264,6 +266,7 @@ impl Default for DaemonCrawlRequest {
             investigate: None,
             force_dynamic: None,
             flush_deferred_timers_ms: None,
+            dismiss_cookies: None,
             expand_disclosures_clicks: None,
             accelerate_timers: false,
             block_media_during_crawl: true,
@@ -636,6 +639,9 @@ async fn execute_crawl_request(
                 if let Some(ms) = req.flush_deferred_timers_ms {
                     opts.flush_deferred_timers_ms = ms;
                 }
+                if let Some(dc) = req.dismiss_cookies {
+                    opts.dismiss_cookies = dc;
+                }
                 if let Some(clicks) = req.expand_disclosures_clicks {
                     opts.max_expand_clicks = clicks;
                 }
@@ -645,6 +651,9 @@ async fn execute_crawl_request(
                     if ms > 0 {
                         sess.flush_deferred_timers(ms, 2_000).await?;
                     }
+                }
+                if req.dismiss_cookies == Some(true) {
+                    let _ = sess.dismiss_cookie_banners().await?;
                 }
                 if let Some(clicks) = req.expand_disclosures_clicks {
                     if clicks > 0 {

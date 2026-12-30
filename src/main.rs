@@ -43,7 +43,7 @@ async fn main() -> Result<()> {
             println!("  anthobrowse setup [--dir <path>] [--force] [--check]");
             println!("  anthobrowse --version");
             println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--workers 2] [--recycle-every 500] [--max-contexts-per-worker 4] [--js-max-heap-mb 256] [--strict-isolation] [--headed] [--display :99] [--chrome-bin <path>]");
-            println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--actions] [--force-dynamic] [--flush-timers-ms <ms>] [--expand-clicks <N>] [--accelerate-timers] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--block-private-net] [--strict-isolation] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--viewport-width <px>] [--output-width <px>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--actions] [--force-dynamic] [--flush-timers-ms <ms>] [--dismiss-cookies] [--no-dismiss-cookies] [--expand-clicks <N>] [--accelerate-timers] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--block-private-net] [--strict-isolation] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--viewport-width <px>] [--output-width <px>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
             #[cfg(feature = "decision")]
             println!("  anthobrowse investigate [<url> | --batch <urls.txt>] [--goal <text>] [--check <id=question>]... [--checks-file <checks.json>] [--input <key=value>]... [--extract <prompt>] [--extract-schema <schema.json>] [--extract-model gemini-flash-lite-latest] [--max-steps 6] [--concurrency 4] [--workers 2] [--max-contexts-per-worker 4] [--rpm <N>] [--tpm <N>] [--max-tokens <N>] [--timeout-ms <ms>] [--no-backtrack] [--no-multimodal] [--no-xhr] [--allow-private-net] [--strict-isolation] [--provider gemini] [--model gemini-decision-2] [--proxy <url>] [--out <report.json>] [--jsonl <out.jsonl>] [--resume] [--headed] [--display :99] [--chrome-bin <path>]");
             println!("  anthobrowse batch [urls.txt] [--workers 2] [--concurrency 16] [--recycle-every 40] [--screenshots 4]");
@@ -581,6 +581,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     let mut display: Option<String> = None;
     let mut chrome_bin: Option<std::path::PathBuf> = None;
     let mut flush_timers_ms: Option<u64> = None;
+    let mut dismiss_cookies: Option<bool> = None;
     let mut expand_clicks: Option<usize> = None;
 
     let mut i = 0;
@@ -613,6 +614,8 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
                 flush_timers_ms = args[i + 1].parse().ok();
                 i += 1;
             }
+            "--dismiss-cookies" => dismiss_cookies = Some(true),
+            "--no-dismiss-cookies" => dismiss_cookies = Some(false),
             "--expand-clicks" if i + 1 < args.len() => {
                 expand_clicks = args[i + 1].parse().ok();
                 i += 1;
@@ -714,6 +717,9 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
         if let Some(ms) = flush_timers_ms {
             dl.flush_deferred_timers_ms = ms;
         }
+        if let Some(dc) = dismiss_cookies {
+            dl.dismiss_cookies = dc;
+        }
         if let Some(clicks) = expand_clicks {
             dl.max_expand_clicks = clicks;
         }
@@ -721,6 +727,9 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     } else {
         if let Some(ms) = flush_timers_ms.filter(|&v| v > 0) {
             let _ = session.flush_deferred_timers(ms, 2_000).await?;
+        }
+        if dismiss_cookies == Some(true) {
+            let _ = session.dismiss_cookie_banners().await?;
         }
         if let Some(clicks) = expand_clicks.filter(|&v| v > 0) {
             let _ = session.expand_dynamic_disclosures(clicks).await?;
