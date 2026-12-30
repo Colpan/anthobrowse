@@ -1425,6 +1425,11 @@ async fn verify_real_world_fixes(
         .as_str()
         .unwrap_or("")
         .to_string();
+    let cookie_dismissed = exp_sess
+        .evaluate("!!window.__cookieDismissed")
+        .await?
+        .as_bool()
+        .unwrap_or(false);
     let stayed_path = exp_sess
         .evaluate("window.location.pathname")
         .await?
@@ -1432,6 +1437,9 @@ async fn verify_real_world_fixes(
         .unwrap_or("")
         .to_string();
     exp_sess.close().await?;
+    if !cookie_dismissed {
+        bail!("Expected dismiss_cookie_banners to accept/dismiss the cookie banner before expanding disclosures");
+    }
     if !exp_text.contains("Standard studio and 1BR apartments.") {
         bail!("Expected monotonic merge to preserve initial Overview panel after tab switch, got:\n{exp_text}");
     }
@@ -1448,7 +1456,7 @@ async fn verify_real_world_fixes(
     }
 
     println!(
-        "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok | deferred popovers + click settle ok ({def_ms}ms) | stacked-overlay + fixed-escape + anim-settle ok ({edge_ms}ms) | monotonic dynamic-disclosures ok"
+        "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok | deferred popovers + click settle ok ({def_ms}ms) | stacked-overlay + fixed-escape + anim-settle ok ({edge_ms}ms) | cookie-dismiss + monotonic dynamic-disclosures ok"
     );
     Ok(())
 }

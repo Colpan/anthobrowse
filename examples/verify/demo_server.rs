@@ -418,6 +418,11 @@ async fn serve_conn(
   <div class="carousel">
     <button id="carousel-dot" role="tab" aria-selected="false" onclick="window.__badClick = 'carousel-dot';"></button>
   </div>
+  <div id="cookie-consent-banner" role="dialog" style="position:fixed;left:0;right:0;bottom:0;background:#111;color:#fff;padding:12px;z-index:9999;">
+    <span>We use cookies to improve your experience.</span>
+    <button id="btn-cookie-prefs" type="button" aria-haspopup="dialog" onclick="window.__badClick = 'cookie-prefs';">Manage Preferences</button>
+    <button id="btn-cookie-accept" type="button" onclick="window.__cookieDismissed = true; document.getElementById('cookie-consent-banner').style.display='none';">Accept All</button>
+  </div>
   <div id="guards">
     <button id="btn-sort" aria-expanded="false" onclick="window.__badClick = 'sort';">Sorted by: Price</button>
     <button id="btn-beds" aria-expanded="false" onclick="window.__badClick = 'beds';">All Beds</button>
