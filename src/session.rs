@@ -481,6 +481,7 @@ pub struct CrawlSession {
     context_reused: bool,
     dispose_context_on_close: bool,
     blocked_by: Mutex<Option<String>>,
+    visible_snapshots: Mutex<Vec<VisiblePageExtraction>>,
     paintless_ticks: AtomicU64,
     painted_frames: AtomicU64,
     closed: bool,
@@ -697,6 +698,7 @@ impl CrawlSession {
             context_reused,
             dispose_context_on_close,
             blocked_by: Mutex::new(None),
+            visible_snapshots: Mutex::new(Vec::new()),
             paintless_ticks: AtomicU64::new(0),
             painted_frames: AtomicU64::new(0),
             closed: false,
@@ -975,6 +977,9 @@ impl CrawlSession {
         };
 
         self.net_tracker.reset_navigation_metrics();
+        if let Ok(mut snaps) = self.visible_snapshots.lock() {
+            snaps.clear();
+        }
         let navigation = self.worker.cdp.call_timeout(
             "Page.navigate",
             json!({ "url": url }),
@@ -1277,18 +1282,41 @@ impl CrawlSession {
         Ok(parsed)
     }
 
-    /// Extracts ONLY visibly rendered text blocks and separated modal/banner overlay text at 0 FPS,
-    /// pruning `display: none`, `visibility: hidden`, `opacity: 0`, `0x0`, `sr-only`/`clip`,
-    /// offscreen traps, ancestor `overflow: hidden` clips, and occluded honeypots.
-    pub async fn extract_visible(
+    async fn extract_visible_raw(
         &self,
-        opts: VisibleExtractOptions,
+        opts: &VisibleExtractOptions,
     ) -> Result<VisiblePageExtraction> {
-        let expr = build_visible_extract_js(&opts);
+        let expr = build_visible_extract_js(opts);
         let raw = self.evaluate(&expr).await?;
         let parsed: VisiblePageExtraction =
             serde_json::from_value(raw).context("Failed parsing visible extraction output")?;
         Ok(parsed)
+    }
+
+    /// Extracts ONLY visibly rendered text blocks and separated modal/banner overlay text at 0 FPS,
+    /// pruning `display: none`, `visibility: hidden`, `opacity: 0`, `0x0`, `sr-only`/`clip`,
+    /// offscreen traps, ancestor `overflow: hidden` clips, and occluded honeypots.
+    ///
+    /// When [`Self::expand_dynamic_disclosures`] ran on the current page, merges all pre-click and
+    /// post-click snapshots monotonically with the current view so content that was visible at any
+    /// point (before or after a click) is preserved without duplicates.
+    pub async fn extract_visible(
+        &self,
+        opts: VisibleExtractOptions,
+    ) -> Result<VisiblePageExtraction> {
+        let current = self.extract_visible_raw(&opts).await?;
+        let prior = self
+            .visible_snapshots
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if prior.is_empty() {
+            return Ok(current);
+        }
+        let mut all = prior;
+        all.push(current);
+        Ok(merge_visible_pages(&all, opts.max_blocks))
     }
 
     /// Serializes full DOM HTML and/or visible-only structural HTML (including open Shadow DOM
@@ -1535,16 +1563,23 @@ impl CrawlSession {
         Ok(())
     }
 
-    /// Opt-in, generalized safe click-to-reveal pass:
-    /// Clicks up to `max_clicks` high-signal, non-navigating in-page triggers that static
-    /// disclosure inspection cannot read without interaction:
-    /// 1. Unbacked collapsed disclosures (`aria-expanded="false"`, `[role="tab"][aria-selected="false"]`,
-    ///    Bootstrap collapse/tab toggles) whose target panel is missing or empty in the DOM.
-    /// 2. Safe in-page reveal / load-more buttons (`Show More`, `Load More`, `View Specials`, etc.)
-    ///    that do not navigate to another URL, submit forms, or match destructive/auth/cookie patterns.
+    /// Opt-in, monotonic click-to-reveal pass ("capture anything visible at any point"):
+    /// 1. Before clicking the first candidate, snapshots the baseline visible page (`Snapshot 0`)
+    ///    so clicking can **never** drop text that was visible on load.
+    /// 2. Clicks up to `max_clicks` domain-agnostic, non-navigating in-page disclosure triggers:
+    ///    - **Priority 1:** Collapsed disclosures (`aria-expanded="false"`, `[role="tab"][aria-selected="false"]`)
+    ///      with an **explicit** `aria-controls` / `data-bs-target` pointing to an existing, currently
+    ///      empty DOM panel (skipping carousels, `aria-haspopup="menu|listbox"` dropdowns, and
+    ///      already-open toggles).
+    ///    - **Priority 2:** Generic in-page expansion/disclosure triggers (`Show More`, `Load More`,
+    ///      `Read More`, `View Details`, `Expand`, `See Full Breakdown`, `Terms`, `FAQ`, `aria-haspopup="dialog"`,
+    ///      or generic drawer/accordion toggle controls) that do not navigate, submit forms, or match
+    ///      non-content UI categories (auth, checkout, media galleries, maps, sort/filter/date controls).
+    /// 3. Settles after each click via [`Self::wait_for_interaction_settle`], snapshots the updated
+    ///    visible page, and re-scans for newly revealed nested triggers on the next round.
     ///
-    /// Settles after each click via [`Self::wait_for_interaction_settle`] and stops immediately if
-    /// no candidates remain or if an unexpected page navigation occurs.
+    /// Subsequent [`Self::extract_visible`] calls on this page automatically merge all snapshots
+    /// monotonically (union of `main_blocks` and `overlays`, deduplicated by normalized text).
     pub async fn expand_dynamic_disclosures(&self, max_clicks: usize) -> Result<usize> {
         if max_clicks == 0 {
             return Ok(0);
@@ -1557,9 +1592,11 @@ impl CrawlSession {
             .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_default();
 
-        const PICK_AND_CLICK_JS: &str = r##"(() => {
-            const BLOCK_RE = /\b(?:apply|login|log\s*in|sign\s*in|sign\s*up|register|submit|schedule|book|tour|call|contact|chat|buy|checkout|pay|cart|delete|remove|close|dismiss|accept|reject|cookie|privacy|unsubscribe|download|share|print|facebook|instagram|twitter|youtube|linkedin|tiktok)\b/i;
-            const REVEAL_RE = /^(?:show|load|view|see|read|expand|reveal)\s+(?:more|all|details|full|specials?|offers?|deals?|concessions?|fees?|pricing|rates?|floor\s*plans?|policies?|faq)\b|\b(?:view|see|show|load)\s+(?:all\s+|more\s+)?(?:specials?|offers?|concessions?|fees?|pricing|details)\b/i;
+        const PICK_CANDIDATE_JS: &str = r##"((doClick) => {
+            const BLOCK_RE = /\b(?:apply|login|log\s*in|sign\s*in|sign\s*up|register|submit|schedule|book|tour|call|contact|chat|buy|checkout|pay|cart|delete|remove|close|dismiss|accept|reject|cookie|privacy|unsubscribe|download|share|print|facebook|instagram|twitter|youtube|linkedin|tiktok|sorted\s+by|sort\s+by|filter|date|calendar|map|photos?|gallery|menu|hide|less|collapse|videos?|virtual\s+tour|3d\s+tour|directions)\b/i;
+            const REVEAL_RE = /^(?:show|load|read|see|view|expand|reveal|open)\s+(?:more|all|full|details|info|information|breakdown|summary|terms|conditions|restrictions?|disclosures?|policies?|faq|specs?|specifications?)\b/i;
+            const DRAWER_ID_CLS_RE = /(?:^|[\s_-])(?:drawer|slide[-_]?out|flyout|accordion|disclosure)[-_]?(?:tab|toggle|trigger|btn|button)(?:$|[\s_-])/i;
+            const CAROUSEL_SEL = '.carousel, .swiper, .slick-slider, .slick-dots, .splide, .glide, .owl-carousel, .flickity-enabled, [aria-roledescription="carousel"]';
             const isVisible = (el) => {
                 const s = getComputedStyle(el);
                 if (s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse') return false;
@@ -1567,11 +1604,16 @@ impl CrawlSession {
                 const r = el.getBoundingClientRect();
                 return r.width > 4 && r.height > 4;
             };
-            const isSafeCandidate = (el) => {
+            const getLabel = (el) => ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim();
+            const isSafeCandidate = (el, allowUnlabeled) => {
                 if (!el || el.nodeType !== 1) return false;
                 if (el.getAttribute('data-ab-expanded') === '1') return false;
                 if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+                if (el.getAttribute('aria-expanded') === 'true') return false;
+                const haspopup = (el.getAttribute('aria-haspopup') || '').toLowerCase();
+                if (haspopup === 'menu' || haspopup === 'listbox' || haspopup === 'grid') return false;
                 if (el.closest('header, nav, footer')) return false;
+                if (el.closest(CAROUSEL_SEL)) return false;
                 if (!isVisible(el)) return false;
                 const tag = el.tagName;
                 if (tag === 'BUTTON' || tag === 'INPUT') {
@@ -1585,60 +1627,82 @@ impl CrawlSession {
                         return false;
                     }
                 }
-                const label = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim();
-                if (!label || label.length > 80) return false;
-                if (BLOCK_RE.test(label)) return false;
+                const label = getLabel(el);
+                if (!allowUnlabeled && (!label || label.length < 2 || label.length > 80)) return false;
+                if (label && BLOCK_RE.test(label)) return false;
                 return true;
             };
-            const panelIsMissingOrEmpty = (el) => {
+            const hasExplicitEmptyPanel = (el) => {
                 const ctrl = el.getAttribute('aria-controls');
                 if (ctrl) {
                     const p = document.getElementById(ctrl.trim().split(/\s+/)[0]);
-                    return !p || (p.innerText || p.textContent || '').trim().length === 0;
+                    return !!p && (p.innerText || p.textContent || '').trim().length === 0;
                 }
                 const targetSel = el.getAttribute('data-bs-target') || el.getAttribute('data-target') || '';
                 if (targetSel && targetSel.startsWith('#')) {
                     try {
                         const p = document.querySelector(targetSel);
-                        return !p || (p.innerText || p.textContent || '').trim().length === 0;
-                    } catch (_) { return true; }
+                        return !!p && (p.innerText || p.textContent || '').trim().length === 0;
+                    } catch (_) { return false; }
                 }
-                // No explicit target wired in DOM (common in React/Vue lazy tabs & accordions).
-                return true;
+                return false;
             };
 
             let chosen = null;
-            // Priority 1: Unbacked collapsed disclosures / inactive tabs whose panel is absent or empty.
-            const p1 = document.querySelectorAll('[aria-expanded="false"], [role="tab"][aria-selected="false"], [data-bs-toggle="collapse"], [data-bs-toggle="tab"], [data-toggle="collapse"], [data-toggle="tab"]');
+            // Priority 1: Collapsed disclosures / inactive tabs with an EXPLICIT empty DOM panel.
+            const p1 = document.querySelectorAll('[aria-expanded="false"], [role="tab"][aria-selected="false"], [data-bs-toggle="collapse"][aria-expanded="false"], [data-bs-toggle="tab"], [data-toggle="collapse"][aria-expanded="false"], [data-toggle="tab"]');
             for (const el of p1) {
-                if (isSafeCandidate(el) && panelIsMissingOrEmpty(el)) {
+                if (isSafeCandidate(el, false) && hasExplicitEmptyPanel(el)) {
                     chosen = el;
                     break;
                 }
             }
-            // Priority 2: Generalized safe in-page reveal / load-more buttons.
+            // Priority 2: Generic in-page expansion, disclosure, dialog, or drawer triggers.
             if (!chosen) {
-                const p2 = document.querySelectorAll('button, [role="button"], a[href="#"], a[href^="javascript:"]');
+                const p2 = document.querySelectorAll('button, [role="button"], a[href="#"], a[href^="javascript:"], [aria-haspopup="dialog"]');
                 for (const el of p2) {
-                    if (!isSafeCandidate(el)) continue;
-                    const label = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim();
-                    if (REVEAL_RE.test(label)) {
+                    const idCls = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).trim();
+                    const isDrawerTrigger = DRAWER_ID_CLS_RE.test(idCls);
+                    const isDialogTrigger = (el.getAttribute('aria-haspopup') || '').toLowerCase() === 'dialog';
+                    if (!isSafeCandidate(el, isDrawerTrigger)) continue;
+                    const label = getLabel(el);
+                    if (isDrawerTrigger || isDialogTrigger || REVEAL_RE.test(label)) {
                         chosen = el;
                         break;
                     }
                 }
             }
-            if (!chosen) return { clicked: false };
+            if (!chosen) return { found: false, clicked: false };
+            if (!doClick) return { found: true, clicked: false };
             chosen.setAttribute('data-ab-expanded', '1');
             try { chosen.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (_) {}
-            try { chosen.click(); } catch (_) { return { clicked: false }; }
-            return { clicked: true };
-        })()"##;
+            try { chosen.click(); } catch (_) { return { found: true, clicked: false }; }
+            return { found: true, clicked: true };
+        })"##;
+
+        // Zero-cost check: if no safe candidates exist on the page, skip taking any extra snapshots.
+        let probe = self
+            .evaluate(&format!("{PICK_CANDIDATE_JS}(false)"))
+            .await
+            .unwrap_or_else(|_| json!({ "found": false }));
+        if !probe.get("found").and_then(Value::as_bool).unwrap_or(false) {
+            return Ok(0);
+        }
+
+        // Snapshot 0: capture everything visible BEFORE any click so nothing on load can ever be lost.
+        if let Ok(base_snap) = self
+            .extract_visible_raw(&VisibleExtractOptions::default())
+            .await
+        {
+            if let Ok(mut snaps) = self.visible_snapshots.lock() {
+                snaps.push(base_snap);
+            }
+        }
 
         let mut clicked_count = 0usize;
         for _ in 0..capped {
             let res = self
-                .evaluate(PICK_AND_CLICK_JS)
+                .evaluate(&format!("{PICK_CANDIDATE_JS}(true)"))
                 .await
                 .unwrap_or_else(|_| json!({ "clicked": false }));
             if !res.get("clicked").and_then(Value::as_bool).unwrap_or(false) {
@@ -1657,6 +1721,15 @@ impl CrawlSession {
                     .unwrap_or_default();
                 if !now_loc.is_empty() && now_loc != initial_loc {
                     break;
+                }
+            }
+
+            if let Ok(post_snap) = self
+                .extract_visible_raw(&VisibleExtractOptions::default())
+                .await
+            {
+                if let Ok(mut snaps) = self.visible_snapshots.lock() {
+                    snaps.push(post_snap);
                 }
             }
         }
@@ -3327,6 +3400,64 @@ fn stitch_image_tiles(
     }
 
     encode_resized_image_bytes(&out_rows, width, total_height, format, output_width)
+}
+
+/// Monotonically merges a chronological sequence of [`VisiblePageExtraction`] snapshots into a
+/// single deduplicated view ("anything visible at any point"), preserving Snapshot 0's ordering
+/// and appending newly revealed `main_blocks` and `overlays` without losing prior content.
+pub fn merge_visible_pages(
+    snapshots: &[VisiblePageExtraction],
+    max_blocks: usize,
+) -> VisiblePageExtraction {
+    use std::collections::HashSet;
+
+    let norm = |s: &str| -> String {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase()
+    };
+
+    let mut main_blocks = Vec::new();
+    let mut overlays = Vec::new();
+    let mut seen_main: HashSet<String> = HashSet::new();
+    let mut seen_ov: HashSet<String> = HashSet::new();
+    let mut stats = snapshots.last().map(|s| s.stats.clone()).unwrap_or(
+        crate::visibility::VisibleExtractionStats {
+            total_dom_elements: 0,
+            hidden_elements_skipped: 0,
+            occluded_elements_skipped: 0,
+            main_blocks_count: 0,
+            overlays_count: 0,
+        },
+    );
+
+    for snap in snapshots {
+        stats.total_dom_elements = stats.total_dom_elements.max(snap.stats.total_dom_elements);
+        for b in &snap.main_blocks {
+            if max_blocks > 0 && main_blocks.len() >= max_blocks {
+                break;
+            }
+            let key = norm(&b.text);
+            if !key.is_empty() && seen_main.insert(key) {
+                main_blocks.push(b.clone());
+            }
+        }
+        for o in &snap.overlays {
+            let key = norm(&o.text);
+            if !key.is_empty() && seen_ov.insert(key) {
+                overlays.push(o.clone());
+            }
+        }
+    }
+
+    stats.main_blocks_count = main_blocks.len();
+    stats.overlays_count = overlays.len();
+    VisiblePageExtraction {
+        main_blocks,
+        overlays,
+        stats,
+    }
 }
 
 fn step_action_name(step: &CrawlStep) -> &'static str {

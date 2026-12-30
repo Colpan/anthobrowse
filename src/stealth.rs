@@ -323,6 +323,7 @@ pub async fn install_runtime_observers(
       pendingTimers.delete(id);
       deferredTimers.delete(id);
       if (trackShort) window.__abLastMutationAt = now();
+      if (num <= 1000) window.__abLastAttrMutationAt = now();
       return fn.apply(this, cbArgs);
     }}, effective, ...args);
 
