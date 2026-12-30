@@ -1397,8 +1397,9 @@ async fn verify_real_world_fixes(
         bail!("Expected position:fixed modal inside zero-height overflow ancestor in overlays, got:\n{edge_ov_text}");
     }
 
-    // 9) Opt-in expand_dynamic_disclosures: expands unbacked XHR tab + Load More Fees button
-    //    while skipping guarded Apply Now button and external/real <a href> navigation links.
+    // 9) Opt-in monotonic expand_dynamic_disclosures: preserves initial Overview panel even when
+    //    clicking Specials tab hides it, expands double-nested disclosures (Load More Fees -> View
+    //    Restrictions), and skips carousel dots, sort/bed dropdowns, Read less, View All Photos, Apply, and nav links.
     let exp_sess = engine.new_session(SessionOptions::default()).await?;
     exp_sess
         .goto_ready(&format!("{base_url}/dynamic-disclosures"), None, None)
@@ -1418,11 +1419,12 @@ async fn verify_real_world_fixes(
         .map(|b| b.text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    let apply_clicked = exp_sess
-        .evaluate("!!window.__applyClicked")
+    let bad_click = exp_sess
+        .evaluate("window.__badClick || ''")
         .await?
-        .as_bool()
-        .unwrap_or(false);
+        .as_str()
+        .unwrap_or("")
+        .to_string();
     let stayed_path = exp_sess
         .evaluate("window.location.pathname")
         .await?
@@ -1430,18 +1432,23 @@ async fn verify_real_world_fixes(
         .unwrap_or("")
         .to_string();
     exp_sess.close().await?;
+    if !exp_text.contains("Standard studio and 1BR apartments.") {
+        bail!("Expected monotonic merge to preserve initial Overview panel after tab switch, got:\n{exp_text}");
+    }
     if !exp_text.contains("Tab XHR Special: $500 Off First Month + 6 Weeks Free") {
         bail!("Expected expand_dynamic_disclosures to capture lazy XHR tab, got:\n{exp_text}");
     }
-    if !exp_text.contains("Monthly Trash Fee: $25/mo") {
-        bail!("Expected expand_dynamic_disclosures to capture Load More Fees button, got:\n{exp_text}");
+    if !exp_text.contains("Monthly Trash Fee: $25/mo")
+        || !exp_text.contains("Nested Restriction: 12-month lease minimum")
+    {
+        bail!("Expected expand_dynamic_disclosures to capture double-nested disclosures, got:\n{exp_text}");
     }
-    if apply_clicked || stayed_path != "/dynamic-disclosures" {
-        bail!("Expected expand_dynamic_disclosures to skip Apply/nav links (apply={apply_clicked}, path={stayed_path})");
+    if !bad_click.is_empty() || stayed_path != "/dynamic-disclosures" {
+        bail!("Expected expand_dynamic_disclosures to skip false-positive controls (bad_click={bad_click:?}, path={stayed_path})");
     }
 
     println!(
-        "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok | deferred popovers + click settle ok ({def_ms}ms) | stacked-overlay + fixed-escape + anim-settle ok ({edge_ms}ms) | dynamic-disclosures ok"
+        "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok | deferred popovers + click settle ok ({def_ms}ms) | stacked-overlay + fixed-escape + anim-settle ok ({edge_ms}ms) | monotonic dynamic-disclosures ok"
     );
     Ok(())
 }

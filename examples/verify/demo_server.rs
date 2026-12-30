@@ -415,22 +415,42 @@ async fn serve_conn(
   <div id="panel-overview"><p>Standard studio and 1BR apartments.</p></div>
   <div id="panel-specials"></div>
   <div id="fees-box"><button id="btn-load-fees" type="button">Load More Fees</button></div>
+  <div class="carousel">
+    <button id="carousel-dot" role="tab" aria-selected="false" onclick="window.__badClick = 'carousel-dot';"></button>
+  </div>
   <div id="guards">
-    <button id="btn-apply" type="button" onclick="window.__applyClicked = true;">Apply Now</button>
+    <button id="btn-sort" aria-expanded="false" onclick="window.__badClick = 'sort';">Sorted by: Price</button>
+    <button id="btn-beds" aria-expanded="false" onclick="window.__badClick = 'beds';">All Beds</button>
+    <button id="btn-less" data-bs-toggle="collapse" aria-expanded="true" onclick="window.__badClick = 'less';">Read less</button>
+    <button id="btn-photos" type="button" onclick="window.__badClick = 'photos';">View All Photos</button>
+    <button id="btn-apply" type="button" onclick="window.__badClick = 'apply';">Apply Now</button>
     <a id="link-nav" href="/suite">View All Specials</a>
   </div>
 </main>
 <script>
+  // Switching to Specials tab HIDES Overview panel (tests monotonic snapshot merging: Overview must NOT be lost!).
   document.getElementById('tab-specials').addEventListener('click', () => {
+    document.getElementById('panel-overview').style.display = 'none';
     fetch('/api/deferred-offer').then(r => r.json()).then(d => {
       document.getElementById('panel-specials').innerHTML = '<p>Tab XHR Special: ' + d.detail + '</p>';
     });
   });
+  // Double-nested reveal: Load More Fees mounts fees + a nested View Restrictions button.
   document.getElementById('btn-load-fees').addEventListener('click', () => {
     setTimeout(() => {
+      const box = document.getElementById('fees-box');
       const p = document.createElement('p');
       p.textContent = 'Monthly Trash Fee: $25/mo | Pest Control: $10/mo';
-      document.getElementById('fees-box').appendChild(p);
+      box.appendChild(p);
+      const nestedBtn = document.createElement('button');
+      nestedBtn.type = 'button';
+      nestedBtn.textContent = 'View Restrictions';
+      nestedBtn.addEventListener('click', () => {
+        const r = document.createElement('p');
+        r.textContent = 'Nested Restriction: 12-month lease minimum';
+        box.appendChild(r);
+      });
+      box.appendChild(nestedBtn);
     }, 150);
   });
 </script>
