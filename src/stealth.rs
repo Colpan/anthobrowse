@@ -265,27 +265,28 @@ pub async fn apply_stealth_to_session(
     Ok(())
 }
 
-/// Installs lightweight runtime DOM mutation & short-timer observers (plus optional timer
-/// delay clamping when `accelerate_timers` is true) so `goto_ready` can detect when SPA
-/// hydration and initial callbacks have genuinely settled without static JS text scanning.
+/// Installs lightweight runtime DOM mutation & timer observers (plus optional boot-time timer
+/// delay clamping when `accelerate_timers` is true) so `goto_ready`, `flush_deferred_timers`,
+/// and post-interaction settling can detect DOM/visibility changes and flush delayed popover
+/// timers without waiting 10+ real-world seconds.
 pub async fn install_runtime_observers(
     cdp: &CdpConnection,
     session_id: &str,
     observe_dom: bool,
     accelerate_timers: bool,
 ) -> Result<()> {
-    if !observe_dom && !accelerate_timers {
-        return Ok(());
-    }
     let accel_flag = if accelerate_timers { "true" } else { "false" };
     let observe_flag = if observe_dom { "true" } else { "false" };
     let shim = format!(
         r#"(() => {{
   const ACCELERATE = {accel_flag};
   const OBSERVE = {observe_flag};
-  const pageBootAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
+  const now = () => (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+  const pageBootAt = now();
   window.__abLastMutationAt = pageBootAt;
+  window.__abMutationCount = 0;
   const pendingTimers = new Set();
+  const deferredTimers = new Map();
 
   const origSetTimeout = window.setTimeout;
   const origClearTimeout = window.clearTimeout;
@@ -295,28 +296,50 @@ pub async fn install_runtime_observers(
     if (ACCELERATE && Number.isFinite(num) && num >= 100 && num <= 10000) {{
       effective = Math.min(num, 35);
     }}
-    const nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
-    // Only track short hydration/boot timers (<= 750ms) early in load; ignore 1-3s UI/chat/analytics timers
-    const track = OBSERVE
+    const nowMs = now();
+    const isFn = typeof fn === 'function';
+    // Track short hydration/boot timers (<= 750ms) early in load for settle readiness.
+    const trackShort = OBSERVE
+      && isFn
       && Number.isFinite(num)
       && num > 0
       && num <= 750
       && (document.readyState !== 'complete' || (nowMs - pageBootAt) < 1500)
-      && pendingTimers.size < 32
-      && typeof fn === 'function';
-    if (!track) {{
+      && pendingTimers.size < 32;
+    // Record deferred timers (<= 30s) so post-load `flush_deferred_timers` can fire delayed
+    // popovers/concession modals in chronological order without sleeping 10+ seconds.
+    const trackDeferred = isFn
+      && Number.isFinite(num)
+      && num > 0
+      && num <= 30000
+      && deferredTimers.size < 64;
+
+    if (!trackShort && !trackDeferred) {{
       return origSetTimeout.call(this, fn, effective, ...args);
     }}
+
     const id = origSetTimeout.call(this, function(...cbArgs) {{
       pendingTimers.delete(id);
-      window.__abLastMutationAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
+      deferredTimers.delete(id);
+      window.__abLastMutationAt = now();
       return fn.apply(this, cbArgs);
     }}, effective, ...args);
-    pendingTimers.add(id);
+
+    if (trackShort) pendingTimers.add(id);
+    if (trackDeferred) {{
+      deferredTimers.set(id, {{
+        id,
+        fn,
+        args,
+        delay: num,
+        dueAt: nowMs + num
+      }});
+    }}
     return id;
   }};
   const wrappedClearTimeout = function(id) {{
     pendingTimers.delete(id);
+    deferredTimers.delete(id);
     return origClearTimeout.call(this, id);
   }};
   try {{
@@ -328,22 +351,59 @@ pub async fn install_runtime_observers(
   window.setTimeout = wrappedSetTimeout;
   window.clearTimeout = wrappedClearTimeout;
 
-  if (OBSERVE) {{
-    try {{
-      const mo = new MutationObserver(() => {{
-        window.__abLastMutationAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
-      }});
-      mo.observe(document, {{ childList: true, subtree: true }});
-    }} catch (_) {{}}
-  }}
+  try {{
+    const mo = new MutationObserver(() => {{
+      window.__abLastMutationAt = now();
+      window.__abMutationCount = (window.__abMutationCount || 0) + 1;
+    }});
+    mo.observe(document, {{
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['style', 'class', 'hidden', 'aria-hidden', 'open', 'data-state']
+    }});
+  }} catch (_) {{}}
+
+  window.__abFlushDeferredTimers = (maxDelayMs = 15000, maxRun = 32) => {{
+    const limit = Number(maxDelayMs) || 0;
+    if (limit <= 0 || deferredTimers.size === 0) {{
+      return {{ fired: 0, remaining: deferredTimers.size }};
+    }}
+    const ready = Array.from(deferredTimers.values())
+      .filter(entry => entry.delay <= limit)
+      .sort((a, b) => a.dueAt - b.dueAt)
+      .slice(0, Math.max(1, Number(maxRun) || 32));
+    let fired = 0;
+    for (const entry of ready) {{
+      if (!deferredTimers.has(entry.id)) continue;
+      deferredTimers.delete(entry.id);
+      pendingTimers.delete(entry.id);
+      try {{ origClearTimeout.call(window, entry.id); }} catch (_) {{}}
+      window.__abLastMutationAt = now();
+      fired += 1;
+      try {{
+        entry.fn.apply(window, entry.args || []);
+      }} catch (_) {{}}
+    }}
+    return {{ fired, remaining: deferredTimers.size }};
+  }};
 
   window.__abSettleState = () => {{
-    const nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
+    const nowMs = now();
+    let shortPendingTimers = 0;
+    for (const entry of deferredTimers.values()) {{
+      if (entry.delay <= 1000 && entry.dueAt >= nowMs - 50) {{
+        shortPendingTimers += 1;
+      }}
+    }}
     return {{
       readyComplete: document.readyState === 'complete' && !!document.body && document.body.children.length > 0,
       domNodes: document.getElementsByTagName('*').length,
       domQuietMs: Math.round(nowMs - (window.__abLastMutationAt || 0)),
-      pendingTimers: pendingTimers.size
+      pendingTimers: pendingTimers.size,
+      shortPendingTimers,
+      deferredTimers: deferredTimers.size,
+      mutationCount: window.__abMutationCount || 0
     }};
   }};
 }})()"#
