@@ -197,6 +197,8 @@ pub struct DaemonCrawlRequest {
     #[serde(default)]
     pub force_dynamic: Option<DynamicLoadOptions>,
     #[serde(default)]
+    pub flush_deferred_timers_ms: Option<u64>,
+    #[serde(default)]
     pub accelerate_timers: bool,
     #[serde(default = "default_true")]
     pub block_media_during_crawl: bool,
@@ -259,6 +261,7 @@ impl Default for DaemonCrawlRequest {
             probe_actions: None,
             investigate: None,
             force_dynamic: None,
+            flush_deferred_timers_ms: None,
             accelerate_timers: false,
             block_media_during_crawl: true,
             block_video: true,
@@ -626,7 +629,15 @@ async fn execute_crawl_request(
             .await?;
 
             if let Some(ref dl_opts) = req.force_dynamic {
-                sess.force_dynamic_load(dl_opts).await?;
+                let mut opts = dl_opts.clone();
+                if let Some(ms) = req.flush_deferred_timers_ms {
+                    opts.flush_deferred_timers_ms = ms;
+                }
+                sess.force_dynamic_load(&opts).await?;
+            } else if let Some(ms) = req.flush_deferred_timers_ms {
+                if ms > 0 {
+                    sess.flush_deferred_timers(ms, 2_000).await?;
+                }
             }
 
             let html_res = match req.extract_html {

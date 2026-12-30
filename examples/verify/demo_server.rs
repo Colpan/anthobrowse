@@ -325,6 +325,53 @@ async fn serve_conn(
             let doc = b"<!DOCTYPE html><html><body><main id=\"dest-root\"><p>Loading...</p></main><div id=\"hydrated-root\"></div><script>setTimeout(() => { fetch('/api/slow-hydrate').then(r=>r.json()).then(d=>{ document.getElementById('hydrated-root').innerHTML = '<h2>' + d.headline + '</h2>'; }); }, 550);</script></body></html>";
             write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", None, doc).await?;
         }
+        "/api/deferred-offer" => {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                None,
+                br#"{"title":"Move-In Special","detail":"$500 Off First Month + 6 Weeks Free"}"#,
+            )
+            .await?;
+        }
+        "/deferred-popovers" => {
+            let doc = br#"<!DOCTYPE html><html><head><style>
+.hidden-pop { position:fixed; right:20px; bottom:20px; width:340px; padding:16px; background:#142; color:#fff; z-index:9000; visibility:hidden; opacity:0; }
+.hidden-pop.open { visibility:visible; opacity:1; }
+</style></head><body>
+<main><h1>Community Home</h1><p>Base rent from $1,800/mo.</p><button id="open-click-modal">View Click Deal</button></main>
+<div id="dom-delayed-pop" class="hidden-pop" role="dialog">
+  <h2>30s Hidden Offer</h2><p>Receive December rent free on 12-month leases!</p>
+</div>
+<div id="xhr-pop-host"></div>
+<div id="click-pop-host"></div>
+<script>
+  // Case A: Already in HTML, hidden until a 30s timer flips its class.
+  setTimeout(() => {
+    document.getElementById('dom-delayed-pop').classList.add('open');
+  }, 30000);
+  // Case B: Not in HTML until a 10s timer fetches from the network and injects a modal.
+  setTimeout(() => {
+    fetch('/api/deferred-offer').then(r => r.json()).then(d => {
+      document.getElementById('xhr-pop-host').innerHTML =
+        '<div role="dialog" style="position:fixed;left:20px;bottom:20px;width:360px;padding:16px;background:#222;color:#fff;z-index:9100;"><h2>' + d.title + '</h2><p>' + d.detail + '</p></div>';
+    });
+  }, 10000);
+  // Case C: Slow post-click modal (350ms timer + 250ms XHR).
+  document.getElementById('open-click-modal').addEventListener('click', () => {
+    setTimeout(() => {
+      fetch('/api/deferred-offer').then(r => r.json()).then(d => {
+        document.getElementById('click-pop-host').innerHTML =
+          '<section id="click-deal-card"><h3>Click Deal Unlocked</h3><p>' + d.detail + '</p></section>';
+      });
+    }, 350);
+  });
+</script>
+</body></html>"#;
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", None, doc).await?;
+        }
         "/fixed-banner-loop" => {
             let doc = br#"<!DOCTYPE html><html><body>
 <main><h1>Main Content Under Cookie Banner</h1><p>Visible pricing: $1,950/mo</p></main>

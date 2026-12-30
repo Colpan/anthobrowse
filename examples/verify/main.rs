@@ -1308,8 +1308,57 @@ async fn verify_real_world_fixes(
         bail!("Expected fixed banner to be stripped via visibility:hidden (count={stripped_n}, visibility={banner_vis})");
     }
 
+    // 7) Deferred 30s hidden-DOM popover + 10s timer->XHR popover + slow post-click modal settle.
+    let t_def = Instant::now();
+    let def_sess = engine.new_session(SessionOptions::default()).await?;
+    def_sess
+        .goto_ready(&format!("{base_url}/deferred-popovers"), None, None)
+        .await?;
+    def_sess
+        .force_dynamic_load(&DynamicLoadOptions::default())
+        .await?;
+    let def_vis = def_sess
+        .extract_visible(VisibleExtractOptions::default())
+        .await?;
+    let def_ms = t_def.elapsed().as_millis();
+    let def_all_text = def_vis
+        .main_blocks
+        .iter()
+        .map(|b| b.text.as_str())
+        .chain(def_vis.overlays.iter().map(|o| o.text.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !def_all_text.contains("Receive December rent free")
+        || !def_all_text.contains("$500 Off First Month + 6 Weeks Free")
+    {
+        bail!("Expected deferred 30s hidden-DOM and 10s timer->XHR popovers in visible text, got:\n{def_all_text}");
+    }
+    if def_ms >= 5_000 {
+        bail!("Expected deferred timer flush to finish well under 5s (not 30s), took {def_ms}ms");
+    }
+    // Now click the button that triggers a 350ms timer + 250ms XHR modal and verify post-click settle captures it.
+    def_sess
+        .run_steps_with_options(
+            &[CrawlStep::Click {
+                selector: "#open-click-modal".to_string(),
+            }],
+            true,
+        )
+        .await?;
+    let click_card = def_sess
+        .evaluate("document.getElementById('click-deal-card')?.innerText || ''")
+        .await?;
+    def_sess.close().await?;
+    if !click_card
+        .as_str()
+        .unwrap_or("")
+        .contains("Click Deal Unlocked")
+    {
+        bail!("Expected adaptive post-click settle to capture slow click modal, got: {click_card}");
+    }
+
     println!(
-        "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok"
+        "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok | deferred popovers + click settle ok ({def_ms}ms)"
     );
     Ok(())
 }

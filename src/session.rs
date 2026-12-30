@@ -236,10 +236,24 @@ pub enum CrawlStep {
         #[serde(default)]
         output_width: Option<u32>,
     },
+    /// Flush pending deferred `setTimeout` callbacks up to `max_delay_ms` (e.g. 5–12s promo
+    /// popovers) in chronological order and wait for any resulting DOM/network activity to settle.
+    FlushTimers {
+        #[serde(default = "default_flush_deferred_timers_ms")]
+        max_delay_ms: u64,
+        #[serde(default = "default_flush_settle_ms")]
+        settle_ms: u64,
+    },
 }
 
 fn default_wait_ms() -> u64 {
     5000
+}
+fn default_flush_deferred_timers_ms() -> u64 {
+    30_000
+}
+fn default_flush_settle_ms() -> u64 {
+    2_000
 }
 fn default_jpeg_str() -> String {
     "jpeg".to_string()
@@ -284,7 +298,7 @@ impl StepOutput {
     }
 }
 
-/// Controls how `force_dynamic_load` triggers scroll-gated, CSS-animated, and network-deferred content at 0 FPS.
+/// Controls how `force_dynamic_load` triggers scroll-gated, CSS-animated, deferred-timer, and network-deferred content at 0 FPS.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DynamicLoadOptions {
     /// Snaps CSS `transition-duration` to `0.001s` so scroll-reveal fades finish immediately without breaking animations.
@@ -299,6 +313,10 @@ pub struct DynamicLoadOptions {
     /// Maximum milliseconds to wait for newly triggered XHR/Fetch requests to settle after scroll forcing.
     #[serde(default = "default_settle_ms")]
     pub network_settle_ms: u64,
+    /// Flush pending deferred `setTimeout` callbacks up to this delay (default `12_000` ms) after
+    /// initial load & scroll sweep so 5–12s promo popovers/modals render without sleeping. Set `0` to disable.
+    #[serde(default = "default_flush_deferred_timers_ms")]
+    pub flush_deferred_timers_ms: u64,
 }
 
 fn default_true_dl() -> bool {
@@ -318,6 +336,7 @@ impl Default for DynamicLoadOptions {
             scroll_sweep: true,
             max_scroll_steps: 14,
             network_settle_ms: 900,
+            flush_deferred_timers_ms: default_flush_deferred_timers_ms(),
         }
     }
 }
@@ -1274,11 +1293,120 @@ impl CrawlSession {
         Ok(v.as_u64().unwrap_or(0))
     }
 
+    /// Flushes pending deferred `setTimeout` callbacks up to `max_delay_ms` (e.g. 5–12s promo
+    /// popovers and concession modals) in chronological order without sleeping, then waits up to
+    /// `settle_ms` for any triggered XHR/Fetch requests and DOM/visibility mutations to settle.
+    /// Runs up to 2 passes so timers chained after an XHR response also resolve.
+    pub async fn flush_deferred_timers(&self, max_delay_ms: u64, settle_ms: u64) -> Result<u64> {
+        if max_delay_ms == 0 {
+            return Ok(0);
+        }
+        let mut total_fired = 0u64;
+        for pass in 0..2 {
+            let cap_delay = if pass == 0 {
+                max_delay_ms
+            } else {
+                max_delay_ms.min(2_500)
+            };
+            let res = self
+                .evaluate(&format!(
+                    "typeof window.__abFlushDeferredTimers === 'function' ? window.__abFlushDeferredTimers({cap_delay}, 32) : {{ fired: 0, remaining: 0 }}"
+                ))
+                .await
+                .unwrap_or_else(|_| json!({ "fired": 0 }));
+            let fired = res.get("fired").and_then(Value::as_u64).unwrap_or(0);
+            if fired == 0 {
+                break;
+            }
+            total_fired += fired;
+            let _ = self.tick_paintless(1).await;
+            self.wait_for_interaction_settle(settle_ms.max(1_200), true)
+                .await;
+        }
+        Ok(total_fired)
+    }
+
+    /// Adaptive post-interaction settle for clicks, fills, selects, and flushed timers:
+    /// exits quickly (~100ms) when nothing happened, or waits up to `max_wait_ms` when critical
+    /// network requests (`XHR`/`Fetch`/`Script`), DOM/visibility mutations, or short timers fired.
+    pub async fn wait_for_interaction_settle(&self, max_wait_ms: u64, force_wait: bool) {
+        let max_wait = Duration::from_millis(max_wait_ms.max(150));
+        let start = Instant::now();
+        let deadline = start + max_wait;
+        let quiet_target = Duration::from_millis(250);
+
+        let before_muts = self
+            .evaluate("window.__abMutationCount || 0")
+            .await
+            .ok()
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let mut saw_activity = force_wait;
+
+        let mut step = 0usize;
+        while Instant::now() < deadline {
+            if step % 3 == 1 {
+                let _ = self.tick_paintless(1).await;
+            }
+            let (crit_inflight, crit_quiet) = self.net_tracker.critical_inflight_and_quiet();
+            let st = self
+                .evaluate("typeof window.__abSettleState === 'function' ? window.__abSettleState() : { domQuietMs: 9999, pendingTimers: 0, shortPendingTimers: 0, mutationCount: 0 }")
+                .await
+                .ok();
+            let dom_quiet_ms = st
+                .as_ref()
+                .and_then(|v| v.get("domQuietMs"))
+                .and_then(Value::as_u64)
+                .unwrap_or(9_999);
+            let pending_timers = st
+                .as_ref()
+                .and_then(|v| {
+                    v.get("shortPendingTimers")
+                        .and_then(Value::as_u64)
+                        .or_else(|| v.get("pendingTimers").and_then(Value::as_u64))
+                })
+                .unwrap_or(0);
+            let mut_count = st
+                .as_ref()
+                .and_then(|v| v.get("mutationCount"))
+                .and_then(Value::as_u64)
+                .unwrap_or(before_muts);
+
+            // Only treat in-flight network requests as *new* interaction activity when a critical
+            // request actually started or finished recently; ignore pre-existing hung/long-poll
+            // requests carried over from initial page load.
+            let recent_net = crit_inflight > 0 && crit_quiet < Duration::from_millis(300);
+            if recent_net || pending_timers > 0 || mut_count > before_muts {
+                saw_activity = true;
+            }
+
+            if !saw_activity && start.elapsed() >= Duration::from_millis(120) {
+                break;
+            }
+            // Network is settled either when all critical requests drained and stayed quiet,
+            // or when only a hung/long-poll request remains with no request starts/completions
+            // for >= 900ms (bounded overall by `max_wait`).
+            let net_settled = (crit_inflight == 0 && crit_quiet >= quiet_target)
+                || (crit_inflight > 0 && crit_quiet >= Duration::from_millis(900));
+            if saw_activity
+                && net_settled
+                && dom_quiet_ms >= quiet_target.as_millis() as u64
+                && (pending_timers == 0 || start.elapsed() >= Duration::from_millis(1200))
+            {
+                break;
+            }
+            step += 1;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let _ = self.tick_paintless(1).await;
+    }
+
     /// Forces scroll-triggered `IntersectionObserver` sections, delayed timers, CSS scroll-reveal
     /// fade-ins (`opacity: 0 -> 1`), and post-scroll `fetch()` calls to mount immediately at **0 FPS**:
     /// 1. Snaps CSS `transition-duration` / `animation-duration` to `0.001s` (if `snap_css_transitions`).
     /// 2. Sweeps viewport scroll from top to bottom in `~0.85 * vh` increments with paintless ticks (if `scroll_sweep`), then restores `(0, 0)`.
-    /// 3. Waits up to `network_settle_ms` for any newly fired XHR/Fetch calls to complete + final paintless tick.
+    /// 3. Flushes pending deferred `setTimeout` callbacks up to `flush_deferred_timers_ms` (e.g. 5–12s promo popovers) and settles any triggered XHR/DOM updates.
+    /// 4. Waits up to `network_settle_ms` for any remaining XHR/Fetch calls to complete + final paintless tick.
     pub async fn force_dynamic_load(&self, opts: &DynamicLoadOptions) -> Result<()> {
         if self.accelerate_timers {
             tokio::time::sleep(Duration::from_millis(45)).await;
@@ -1354,6 +1482,15 @@ impl CrawlSession {
                 let _ = self.evaluate(&scroll_js(0.0)).await;
                 let _ = self.tick_paintless(1).await;
             }
+        }
+
+        if opts.flush_deferred_timers_ms > 0 {
+            let _ = self
+                .flush_deferred_timers(
+                    opts.flush_deferred_timers_ms,
+                    opts.network_settle_ms.max(2_000),
+                )
+                .await;
         }
 
         if opts.network_settle_ms > 0 {
@@ -2052,10 +2189,7 @@ impl CrawlSession {
                     return Err(anyhow!("Click target not found: {selector}"));
                 }
                 let _ = self.tick_paintless(2).await;
-                self.net_tracker
-                    .wait_quiescent(1, Duration::from_millis(80), Duration::from_millis(500))
-                    .await;
-                let _ = self.tick_paintless(1).await;
+                self.wait_for_interaction_settle(2_500, false).await;
             }
             CrawlStep::Fill { selector, value } => {
                 let filled = self
@@ -2184,6 +2318,15 @@ impl CrawlSession {
                     screenshots.push(bytes);
                     out.screenshot_index = Some(idx);
                 }
+            }
+            CrawlStep::FlushTimers {
+                max_delay_ms,
+                settle_ms,
+            } => {
+                let fired = self
+                    .flush_deferred_timers(*max_delay_ms, *settle_ms)
+                    .await?;
+                out.extracted = Some(json!({ "fired": fired }));
             }
         }
         Ok(out)
@@ -2319,11 +2462,7 @@ impl CrawlSession {
             .and_then(|v| v.as_str())
             .map(str::to_string);
         if clicked {
-            let _ = self.tick_paintless(1).await;
-            self.net_tracker
-                .wait_quiescent(1, Duration::from_millis(200), Duration::from_millis(1200))
-                .await;
-            let _ = self.tick_paintless(1).await;
+            self.wait_for_interaction_settle(2_000, false).await;
             if popup_url.is_none() {
                 popup_url = self
                     .evaluate("window.__anthobrowse_last_popup_url || null")
@@ -2355,11 +2494,7 @@ impl CrawlSession {
         );
         let selected = self.evaluate(&js).await?.as_bool().unwrap_or(false);
         if selected {
-            let _ = self.tick_paintless(1).await;
-            self.net_tracker
-                .wait_quiescent(1, Duration::from_millis(200), Duration::from_millis(1200))
-                .await;
-            let _ = self.tick_paintless(1).await;
+            self.wait_for_interaction_settle(2_000, false).await;
         }
         Ok(selected)
     }
@@ -2419,11 +2554,7 @@ impl CrawlSession {
         );
         let filled = self.evaluate(&js).await?.as_bool().unwrap_or(false);
         if filled {
-            let _ = self.tick_paintless(1).await;
-            self.net_tracker
-                .wait_quiescent(1, Duration::from_millis(200), Duration::from_millis(1400))
-                .await;
-            let _ = self.tick_paintless(1).await;
+            self.wait_for_interaction_settle(2_000, false).await;
         }
         Ok(filled)
     }
@@ -3054,6 +3185,7 @@ fn step_action_name(step: &CrawlStep) -> &'static str {
         CrawlStep::QueryVisibility { .. } => "query_visibility",
         CrawlStep::Evaluate { .. } => "evaluate",
         CrawlStep::CaptureScreenshot { .. } => "capture_screenshot",
+        CrawlStep::FlushTimers { .. } => "flush_timers",
     }
 }
 
