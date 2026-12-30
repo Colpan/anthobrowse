@@ -1357,8 +1357,48 @@ async fn verify_real_world_fixes(
         bail!("Expected adaptive post-click settle to capture slow click modal, got: {click_card}");
     }
 
+    // 8) Stacked cookie-consent dimmer over promo banner + zero-height overflow ancestor with
+    //    position:fixed popup (Popup Maker) + continuous style/timer animation settle speed.
+    let t_edge = Instant::now();
+    let edge_sess = engine
+        .new_session(SessionOptions {
+            dom_settle_ms: 400,
+            ready_timeout_ms: 15_000,
+            ..Default::default()
+        })
+        .await?;
+    edge_sess
+        .goto_ready(
+            &format!("{base_url}/overlay-and-settle-edge-cases"),
+            None,
+            None,
+        )
+        .await?;
+    let edge_ms = t_edge.elapsed().as_millis();
+    if edge_ms >= 5_000 {
+        bail!("Expected continuous style/timer animation to settle quickly (< 5s, not 15s), took {edge_ms}ms");
+    }
+    let edge_vis = edge_sess
+        .extract_visible(VisibleExtractOptions::default())
+        .await?;
+    let edge_ov_text = edge_vis
+        .overlays
+        .iter()
+        .map(|o| o.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    edge_sess.close().await?;
+    if !edge_ov_text.contains("Receive 1/2 OFF Your First 4 Months of Rent!") {
+        bail!(
+            "Expected promo banner under cookie-consent dimmer in overlays, got:\n{edge_ov_text}"
+        );
+    }
+    if !edge_ov_text.contains("December Rent Special: Waived Admin Fee") {
+        bail!("Expected position:fixed modal inside zero-height overflow ancestor in overlays, got:\n{edge_ov_text}");
+    }
+
     println!(
-        "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok | deferred popovers + click settle ok ({def_ms}ms)"
+        "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok | deferred popovers + click settle ok ({def_ms}ms) | stacked-overlay + fixed-escape + anim-settle ok ({edge_ms}ms)"
     );
     Ok(())
 }

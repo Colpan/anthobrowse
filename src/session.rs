@@ -1350,7 +1350,7 @@ impl CrawlSession {
             }
             let (crit_inflight, crit_quiet) = self.net_tracker.critical_inflight_and_quiet();
             let st = self
-                .evaluate("typeof window.__abSettleState === 'function' ? window.__abSettleState() : { domQuietMs: 9999, pendingTimers: 0, shortPendingTimers: 0, mutationCount: 0 }")
+                .evaluate("typeof window.__abSettleState === 'function' ? window.__abSettleState() : { domQuietMs: 9999, attrQuietMs: 9999, pendingTimers: 0, shortPendingTimers: 0, mutationCount: 0 }")
                 .await
                 .ok();
             let dom_quiet_ms = st
@@ -1358,6 +1358,11 @@ impl CrawlSession {
                 .and_then(|v| v.get("domQuietMs"))
                 .and_then(Value::as_u64)
                 .unwrap_or(9_999);
+            let attr_quiet_ms = st
+                .as_ref()
+                .and_then(|v| v.get("attrQuietMs"))
+                .and_then(Value::as_u64)
+                .unwrap_or(dom_quiet_ms);
             let pending_timers = st
                 .as_ref()
                 .and_then(|v| {
@@ -1388,9 +1393,12 @@ impl CrawlSession {
             // for >= 900ms (bounded overall by `max_wait`).
             let net_settled = (crit_inflight == 0 && crit_quiet >= quiet_target)
                 || (crit_inflight > 0 && crit_quiet >= Duration::from_millis(900));
+            let attr_settled = attr_quiet_ms >= quiet_target.as_millis() as u64
+                || start.elapsed() >= Duration::from_millis(750);
             if saw_activity
                 && net_settled
                 && dom_quiet_ms >= quiet_target.as_millis() as u64
+                && attr_settled
                 && (pending_timers == 0 || start.elapsed() >= Duration::from_millis(1200))
             {
                 break;

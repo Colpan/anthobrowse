@@ -372,6 +372,38 @@ async fn serve_conn(
 </body></html>"#;
             write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", None, doc).await?;
         }
+        "/overlay-and-settle-edge-cases" => {
+            let doc = br#"<!DOCTYPE html><html><body>
+<main><h1>Property Home</h1><div id="ticker" style="opacity:1;">Featured Units</div></main>
+<!-- Case 1: Promo slide-up banner covered by a higher-z cookie-consent dimming layer -->
+<div id="promo-banner" style="position:fixed;left:0;right:0;bottom:0;height:110px;background:#0a3;color:#fff;z-index:900;padding:16px;">
+  Receive 1/2 OFF Your First 4 Months of Rent!
+</div>
+<div id="cookie-dimmer" style="position:fixed;inset:0;background:rgba(0,0,0,0.55);z-index:99999;"></div>
+<div id="cookie-dialog" role="dialog" style="position:fixed;left:40px;bottom:40px;width:420px;padding:16px;background:#222;color:#fff;z-index:100000;">
+  We use cookies. <button>Accept All</button>
+</div>
+<!-- Case 2: Zero-height overflow:hidden ancestor containing a position:fixed modal (WordPress Popup Maker pattern) -->
+<div id="pum-wrapper" style="height:0;overflow:hidden;">
+  <div id="pum-modal" style="position:fixed;top:120px;left:320px;width:540px;padding:24px;background:#fff;color:#111;z-index:9500;">
+    <h2>December Rent Special: Waived Admin Fee</h2>
+  </div>
+</div>
+<script>
+  // Case 3: Continuous style/class animation + repeating heartbeat timer must NOT stall goto_ready.
+  let tick = 0;
+  function pulse() {
+    tick++;
+    const el = document.getElementById('ticker');
+    el.style.transform = 'translateX(' + (tick % 5) + 'px)';
+    el.className = 'pulse-' + (tick % 2);
+    setTimeout(pulse, 120);
+  }
+  setTimeout(pulse, 120);
+</script>
+</body></html>"#;
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", None, doc).await?;
+        }
         "/fixed-banner-loop" => {
             let doc = br#"<!DOCTYPE html><html><body>
 <main><h1>Main Content Under Cookie Banner</h1><p>Visible pricing: $1,950/mo</p></main>
