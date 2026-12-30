@@ -364,28 +364,45 @@ pub async fn install_runtime_observers(
     }});
   }} catch (_) {{}}
 
-  window.__abFlushDeferredTimers = (maxDelayMs = 15000, maxRun = 32) => {{
+  window.__abFlushDeferredTimers = (maxDelayMs = 15000, maxRun = 32, depth = 0) => {{
     const limit = Number(maxDelayMs) || 0;
-    if (limit <= 0 || deferredTimers.size === 0) {{
-      return {{ fired: 0, remaining: deferredTimers.size }};
-    }}
-    const ready = Array.from(deferredTimers.values())
-      .filter(entry => entry.delay <= limit)
-      .sort((a, b) => a.dueAt - b.dueAt)
-      .slice(0, Math.max(1, Number(maxRun) || 32));
     let fired = 0;
-    for (const entry of ready) {{
-      if (!deferredTimers.has(entry.id)) continue;
-      deferredTimers.delete(entry.id);
-      pendingTimers.delete(entry.id);
-      try {{ origClearTimeout.call(window, entry.id); }} catch (_) {{}}
-      window.__abLastMutationAt = now();
-      fired += 1;
+    if (limit > 0 && deferredTimers.size > 0) {{
+      const ready = Array.from(deferredTimers.values())
+        .filter(entry => entry.delay <= limit)
+        .sort((a, b) => a.dueAt - b.dueAt)
+        .slice(0, Math.max(1, Number(maxRun) || 32));
+      for (const entry of ready) {{
+        if (!deferredTimers.has(entry.id)) continue;
+        deferredTimers.delete(entry.id);
+        pendingTimers.delete(entry.id);
+        try {{ origClearTimeout.call(window, entry.id); }} catch (_) {{}}
+        window.__abLastMutationAt = now();
+        fired += 1;
+        try {{
+          entry.fn.apply(window, entry.args || []);
+        }} catch (_) {{}}
+      }}
+    }}
+    let remaining = deferredTimers.size;
+    if (limit > 0 && depth < 3) {{
       try {{
-        entry.fn.apply(window, entry.args || []);
+        const frames = document.querySelectorAll('iframe');
+        for (const f of frames) {{
+          try {{
+            const cw = f.contentWindow;
+            if (cw && cw !== window && typeof cw.__abFlushDeferredTimers === 'function') {{
+              const sub = cw.__abFlushDeferredTimers(limit, maxRun, depth + 1);
+              if (sub) {{
+                fired += Number(sub.fired) || 0;
+                remaining += Number(sub.remaining) || 0;
+              }}
+            }}
+          }} catch (_) {{}}
+        }}
       }} catch (_) {{}}
     }}
-    return {{ fired, remaining: deferredTimers.size }};
+    return {{ fired, remaining }};
   }};
 
   window.__abSettleState = () => {{
