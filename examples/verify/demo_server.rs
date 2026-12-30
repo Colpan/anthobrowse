@@ -404,6 +404,39 @@ async fn serve_conn(
 </body></html>"#;
             write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", None, doc).await?;
         }
+        "/dynamic-disclosures" => {
+            let doc = br#"<!DOCTYPE html><html><body>
+<main>
+  <h1>Dynamic Disclosures Demo</h1>
+  <div role="tablist">
+    <button id="tab-overview" role="tab" aria-selected="true" aria-controls="panel-overview">Overview</button>
+    <button id="tab-specials" role="tab" aria-selected="false" aria-controls="panel-specials">Specials</button>
+  </div>
+  <div id="panel-overview"><p>Standard studio and 1BR apartments.</p></div>
+  <div id="panel-specials"></div>
+  <div id="fees-box"><button id="btn-load-fees" type="button">Load More Fees</button></div>
+  <div id="guards">
+    <button id="btn-apply" type="button" onclick="window.__applyClicked = true;">Apply Now</button>
+    <a id="link-nav" href="/suite">View All Specials</a>
+  </div>
+</main>
+<script>
+  document.getElementById('tab-specials').addEventListener('click', () => {
+    fetch('/api/deferred-offer').then(r => r.json()).then(d => {
+      document.getElementById('panel-specials').innerHTML = '<p>Tab XHR Special: ' + d.detail + '</p>';
+    });
+  });
+  document.getElementById('btn-load-fees').addEventListener('click', () => {
+    setTimeout(() => {
+      const p = document.createElement('p');
+      p.textContent = 'Monthly Trash Fee: $25/mo | Pest Control: $10/mo';
+      document.getElementById('fees-box').appendChild(p);
+    }, 150);
+  });
+</script>
+</body></html>"#;
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", None, doc).await?;
+        }
         "/fixed-banner-loop" => {
             let doc = br#"<!DOCTYPE html><html><body>
 <main><h1>Main Content Under Cookie Banner</h1><p>Visible pricing: $1,950/mo</p></main>
