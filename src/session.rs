@@ -236,13 +236,19 @@ pub enum CrawlStep {
         #[serde(default)]
         output_width: Option<u32>,
     },
-    /// Flush pending deferred `setTimeout` callbacks up to `max_delay_ms` (e.g. 5–12s promo
+    /// Flush pending deferred `setTimeout` callbacks up to `max_delay_ms` (e.g. 5–30s promo
     /// popovers) in chronological order and wait for any resulting DOM/network activity to settle.
     FlushTimers {
         #[serde(default = "default_flush_deferred_timers_ms")]
         max_delay_ms: u64,
         #[serde(default = "default_flush_settle_ms")]
         settle_ms: u64,
+    },
+    /// Safely click up to `max_clicks` unbacked collapsed disclosures (tabs/accordions whose panel
+    /// is missing or empty in the DOM) and in-page reveal/load-more buttons, settling after each.
+    ExpandDisclosures {
+        #[serde(default = "default_expand_clicks")]
+        max_clicks: usize,
     },
 }
 
@@ -254,6 +260,9 @@ fn default_flush_deferred_timers_ms() -> u64 {
 }
 fn default_flush_settle_ms() -> u64 {
     2_000
+}
+fn default_expand_clicks() -> usize {
+    5
 }
 fn default_jpeg_str() -> String {
     "jpeg".to_string()
@@ -313,10 +322,14 @@ pub struct DynamicLoadOptions {
     /// Maximum milliseconds to wait for newly triggered XHR/Fetch requests to settle after scroll forcing.
     #[serde(default = "default_settle_ms")]
     pub network_settle_ms: u64,
-    /// Flush pending deferred `setTimeout` callbacks up to this delay (default `12_000` ms) after
-    /// initial load & scroll sweep so 5–12s promo popovers/modals render without sleeping. Set `0` to disable.
+    /// Flush pending deferred `setTimeout` callbacks up to this delay (default `30_000` ms) after
+    /// initial load & scroll sweep so 5–30s promo popovers/modals render without sleeping. Set `0` to disable.
     #[serde(default = "default_flush_deferred_timers_ms")]
     pub flush_deferred_timers_ms: u64,
+    /// Opt-in: safely click up to `N` unbacked collapsed disclosures (tabs/accordions whose panel
+    /// is missing or empty) and non-navigating in-page reveal/load-more buttons (default `0` = disabled).
+    #[serde(default)]
+    pub max_expand_clicks: usize,
 }
 
 fn default_true_dl() -> bool {
@@ -337,6 +350,7 @@ impl Default for DynamicLoadOptions {
             max_scroll_steps: 14,
             network_settle_ms: 900,
             flush_deferred_timers_ms: default_flush_deferred_timers_ms(),
+            max_expand_clicks: 0,
         }
     }
 }
@@ -1501,6 +1515,12 @@ impl CrawlSession {
                 .await;
         }
 
+        if opts.max_expand_clicks > 0 {
+            let _ = self
+                .expand_dynamic_disclosures(opts.max_expand_clicks)
+                .await;
+        }
+
         if opts.network_settle_ms > 0 {
             self.net_tracker
                 .wait_quiescent(
@@ -1513,6 +1533,134 @@ impl CrawlSession {
         }
 
         Ok(())
+    }
+
+    /// Opt-in, generalized safe click-to-reveal pass:
+    /// Clicks up to `max_clicks` high-signal, non-navigating in-page triggers that static
+    /// disclosure inspection cannot read without interaction:
+    /// 1. Unbacked collapsed disclosures (`aria-expanded="false"`, `[role="tab"][aria-selected="false"]`,
+    ///    Bootstrap collapse/tab toggles) whose target panel is missing or empty in the DOM.
+    /// 2. Safe in-page reveal / load-more buttons (`Show More`, `Load More`, `View Specials`, etc.)
+    ///    that do not navigate to another URL, submit forms, or match destructive/auth/cookie patterns.
+    ///
+    /// Settles after each click via [`Self::wait_for_interaction_settle`] and stops immediately if
+    /// no candidates remain or if an unexpected page navigation occurs.
+    pub async fn expand_dynamic_disclosures(&self, max_clicks: usize) -> Result<usize> {
+        if max_clicks == 0 {
+            return Ok(0);
+        }
+        let capped = max_clicks.min(12);
+        let initial_loc = self
+            .evaluate("(window.location.origin || '') + (window.location.pathname || '')")
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+
+        const PICK_AND_CLICK_JS: &str = r##"(() => {
+            const BLOCK_RE = /\b(?:apply|login|log\s*in|sign\s*in|sign\s*up|register|submit|schedule|book|tour|call|contact|chat|buy|checkout|pay|cart|delete|remove|close|dismiss|accept|reject|cookie|privacy|unsubscribe|download|share|print|facebook|instagram|twitter|youtube|linkedin|tiktok)\b/i;
+            const REVEAL_RE = /^(?:show|load|view|see|read|expand|reveal)\s+(?:more|all|details|full|specials?|offers?|deals?|concessions?|fees?|pricing|rates?|floor\s*plans?|policies?|faq)\b|\b(?:view|see|show|load)\s+(?:all\s+|more\s+)?(?:specials?|offers?|concessions?|fees?|pricing|details)\b/i;
+            const isVisible = (el) => {
+                const s = getComputedStyle(el);
+                if (s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse') return false;
+                if (parseFloat(s.opacity || '1') <= 0.02) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 4 && r.height > 4;
+            };
+            const isSafeCandidate = (el) => {
+                if (!el || el.nodeType !== 1) return false;
+                if (el.getAttribute('data-ab-expanded') === '1') return false;
+                if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+                if (el.closest('header, nav, footer')) return false;
+                if (!isVisible(el)) return false;
+                const tag = el.tagName;
+                if (tag === 'BUTTON' || tag === 'INPUT') {
+                    const tp = (el.getAttribute('type') || '').toLowerCase();
+                    if (tp === 'submit' || tp === 'reset') return false;
+                }
+                if (tag === 'A') {
+                    if ((el.getAttribute('target') || '').toLowerCase() === '_blank') return false;
+                    const rawHref = (el.getAttribute('href') || '').trim();
+                    if (rawHref && !rawHref.startsWith('#') && !rawHref.toLowerCase().startsWith('javascript:')) {
+                        return false;
+                    }
+                }
+                const label = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim();
+                if (!label || label.length > 80) return false;
+                if (BLOCK_RE.test(label)) return false;
+                return true;
+            };
+            const panelIsMissingOrEmpty = (el) => {
+                const ctrl = el.getAttribute('aria-controls');
+                if (ctrl) {
+                    const p = document.getElementById(ctrl.trim().split(/\s+/)[0]);
+                    return !p || (p.innerText || p.textContent || '').trim().length === 0;
+                }
+                const targetSel = el.getAttribute('data-bs-target') || el.getAttribute('data-target') || '';
+                if (targetSel && targetSel.startsWith('#')) {
+                    try {
+                        const p = document.querySelector(targetSel);
+                        return !p || (p.innerText || p.textContent || '').trim().length === 0;
+                    } catch (_) { return true; }
+                }
+                // No explicit target wired in DOM (common in React/Vue lazy tabs & accordions).
+                return true;
+            };
+
+            let chosen = null;
+            // Priority 1: Unbacked collapsed disclosures / inactive tabs whose panel is absent or empty.
+            const p1 = document.querySelectorAll('[aria-expanded="false"], [role="tab"][aria-selected="false"], [data-bs-toggle="collapse"], [data-bs-toggle="tab"], [data-toggle="collapse"], [data-toggle="tab"]');
+            for (const el of p1) {
+                if (isSafeCandidate(el) && panelIsMissingOrEmpty(el)) {
+                    chosen = el;
+                    break;
+                }
+            }
+            // Priority 2: Generalized safe in-page reveal / load-more buttons.
+            if (!chosen) {
+                const p2 = document.querySelectorAll('button, [role="button"], a[href="#"], a[href^="javascript:"]');
+                for (const el of p2) {
+                    if (!isSafeCandidate(el)) continue;
+                    const label = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim();
+                    if (REVEAL_RE.test(label)) {
+                        chosen = el;
+                        break;
+                    }
+                }
+            }
+            if (!chosen) return { clicked: false };
+            chosen.setAttribute('data-ab-expanded', '1');
+            try { chosen.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (_) {}
+            try { chosen.click(); } catch (_) { return { clicked: false }; }
+            return { clicked: true };
+        })()"##;
+
+        let mut clicked_count = 0usize;
+        for _ in 0..capped {
+            let res = self
+                .evaluate(PICK_AND_CLICK_JS)
+                .await
+                .unwrap_or_else(|_| json!({ "clicked": false }));
+            if !res.get("clicked").and_then(Value::as_bool).unwrap_or(false) {
+                break;
+            }
+            clicked_count += 1;
+            self.wait_for_interaction_settle(1_800, false).await;
+
+            // Stop immediately if a JS click handler unexpectedly navigated away from this page.
+            if !initial_loc.is_empty() {
+                let now_loc = self
+                    .evaluate("(window.location.origin || '') + (window.location.pathname || '')")
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_default();
+                if !now_loc.is_empty() && now_loc != initial_loc {
+                    break;
+                }
+            }
+        }
+        Ok(clicked_count)
     }
 
     /// **On-Demand Viewport or Distortion-Free Full-Page Capture:**
@@ -2335,6 +2483,10 @@ impl CrawlSession {
                     .flush_deferred_timers(*max_delay_ms, *settle_ms)
                     .await?;
                 out.extracted = Some(json!({ "fired": fired }));
+            }
+            CrawlStep::ExpandDisclosures { max_clicks } => {
+                let expanded = self.expand_dynamic_disclosures(*max_clicks).await?;
+                out.extracted = Some(json!({ "expanded": expanded }));
             }
         }
         Ok(out)
@@ -3194,6 +3346,7 @@ fn step_action_name(step: &CrawlStep) -> &'static str {
         CrawlStep::Evaluate { .. } => "evaluate",
         CrawlStep::CaptureScreenshot { .. } => "capture_screenshot",
         CrawlStep::FlushTimers { .. } => "flush_timers",
+        CrawlStep::ExpandDisclosures { .. } => "expand_disclosures",
     }
 }
 
