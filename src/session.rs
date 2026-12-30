@@ -1372,16 +1372,24 @@ impl CrawlSession {
                 .and_then(Value::as_u64)
                 .unwrap_or(before_muts);
 
-            if crit_inflight > 0 || pending_timers > 0 || mut_count > before_muts {
+            // Only treat in-flight network requests as *new* interaction activity when a critical
+            // request actually started or finished recently; ignore pre-existing hung/long-poll
+            // requests carried over from initial page load.
+            let recent_net = crit_inflight > 0 && crit_quiet < Duration::from_millis(300);
+            if recent_net || pending_timers > 0 || mut_count > before_muts {
                 saw_activity = true;
             }
 
             if !saw_activity && start.elapsed() >= Duration::from_millis(120) {
                 break;
             }
+            // Network is settled either when all critical requests drained and stayed quiet,
+            // or when only a hung/long-poll request remains with no request starts/completions
+            // for >= 900ms (bounded overall by `max_wait`).
+            let net_settled = (crit_inflight == 0 && crit_quiet >= quiet_target)
+                || (crit_inflight > 0 && crit_quiet >= Duration::from_millis(900));
             if saw_activity
-                && crit_inflight == 0
-                && crit_quiet >= quiet_target
+                && net_settled
                 && dom_quiet_ms >= quiet_target.as_millis() as u64
                 && (pending_timers == 0 || start.elapsed() >= Duration::from_millis(1200))
             {
