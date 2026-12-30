@@ -1566,14 +1566,15 @@ impl CrawlSession {
     /// Opt-in, monotonic click-to-reveal pass ("capture anything visible at any point"):
     /// 1. Before clicking the first candidate, snapshots the baseline visible page (`Snapshot 0`)
     ///    so clicking can **never** drop text that was visible on load.
-    /// 2. Clicks up to `max_clicks` high-precision, non-navigating in-page triggers:
+    /// 2. Clicks up to `max_clicks` domain-agnostic, non-navigating in-page disclosure triggers:
     ///    - **Priority 1:** Collapsed disclosures (`aria-expanded="false"`, `[role="tab"][aria-selected="false"]`)
     ///      with an **explicit** `aria-controls` / `data-bs-target` pointing to an existing, currently
-    ///      empty DOM panel (never guessing when `aria-controls` is absent, avoiding carousel dots,
-    ///      sort/filter dropdowns, date pickers, map markers, and already-open "Hide / Read less" toggles).
-    ///    - **Priority 2:** Safe in-page text-expansion / promo-drawer triggers (`Load More`, `Show More`,
-    ///      `Read More`, `View Specials`, `#promo-tab`, etc.) that do not navigate, submit forms, or
-    ///      match blocked UI categories (photos/gallery, filters, sort, beds/price, dates, amenities, auth).
+    ///      empty DOM panel (skipping carousels, `aria-haspopup="menu|listbox"` dropdowns, and
+    ///      already-open toggles).
+    ///    - **Priority 2:** Generic in-page expansion/disclosure triggers (`Show More`, `Load More`,
+    ///      `Read More`, `View Details`, `Expand`, `See Full Breakdown`, `Terms`, `FAQ`, `aria-haspopup="dialog"`,
+    ///      or generic drawer/accordion toggle controls) that do not navigate, submit forms, or match
+    ///      non-content UI categories (auth, checkout, media galleries, maps, sort/filter/date controls).
     /// 3. Settles after each click via [`Self::wait_for_interaction_settle`], snapshots the updated
     ///    visible page, and re-scans for newly revealed nested triggers on the next round.
     ///
@@ -1592,9 +1593,9 @@ impl CrawlSession {
             .unwrap_or_default();
 
         const PICK_CANDIDATE_JS: &str = r##"((doClick) => {
-            const BLOCK_RE = /\b(?:apply|login|log\s*in|sign\s*in|sign\s*up|register|submit|schedule|book|tour|call|contact|chat|buy|checkout|pay|cart|delete|remove|close|dismiss|accept|reject|cookie|privacy|unsubscribe|download|share|print|facebook|instagram|twitter|youtube|linkedin|tiktok|sorted\s+by|sort\s+by|filter|any\s+price|all\s+beds|bedrooms?|bathrooms?|date|calendar|move-in\s+date|map|photos?|gallery|menu|hide|less|collapse|amenit(?:y|ies)|videos?|virtual\s+tour|3d\s+tour|directions)\b/i;
-            const REVEAL_RE = /^(?:show|load|read|see)\s+more\b|^(?:show|load|view|see|expand|reveal)\s+(?:all\s+|more\s+)?(?:details|full|specials?|offers?|deals?|concessions?|fees?|pricing|rates?|policies?|restrictions?|terms|faq)\b|\b(?:view|see|show)\s+(?:our\s+|all\s+)?(?:specials?|offers?|concessions?|move-in\s+specials?|fees?)\b/i;
-            const PROMO_ID_CLS_RE = /(?:^|[\s_-])(?:promo|specials?|offer|concession)[-_]?(?:tab|drawer|toggle|trigger|btn|button)(?:$|[\s_-])/i;
+            const BLOCK_RE = /\b(?:apply|login|log\s*in|sign\s*in|sign\s*up|register|submit|schedule|book|tour|call|contact|chat|buy|checkout|pay|cart|delete|remove|close|dismiss|accept|reject|cookie|privacy|unsubscribe|download|share|print|facebook|instagram|twitter|youtube|linkedin|tiktok|sorted\s+by|sort\s+by|filter|date|calendar|map|photos?|gallery|menu|hide|less|collapse|videos?|virtual\s+tour|3d\s+tour|directions)\b/i;
+            const REVEAL_RE = /^(?:show|load|read|see|view|expand|reveal|open)\s+(?:more|all|full|details|info|information|breakdown|summary|terms|conditions|restrictions?|disclosures?|policies?|faq|specs?|specifications?)\b/i;
+            const DRAWER_ID_CLS_RE = /(?:^|[\s_-])(?:drawer|slide[-_]?out|flyout|accordion|disclosure)[-_]?(?:tab|toggle|trigger|btn|button)(?:$|[\s_-])/i;
             const CAROUSEL_SEL = '.carousel, .swiper, .slick-slider, .slick-dots, .splide, .glide, .owl-carousel, .flickity-enabled, [aria-roledescription="carousel"]';
             const isVisible = (el) => {
                 const s = getComputedStyle(el);
@@ -1604,11 +1605,13 @@ impl CrawlSession {
                 return r.width > 4 && r.height > 4;
             };
             const getLabel = (el) => ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim();
-            const isSafeCandidate = (el, allowPromoId) => {
+            const isSafeCandidate = (el, allowUnlabeled) => {
                 if (!el || el.nodeType !== 1) return false;
                 if (el.getAttribute('data-ab-expanded') === '1') return false;
                 if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
                 if (el.getAttribute('aria-expanded') === 'true') return false;
+                const haspopup = (el.getAttribute('aria-haspopup') || '').toLowerCase();
+                if (haspopup === 'menu' || haspopup === 'listbox' || haspopup === 'grid') return false;
                 if (el.closest('header, nav, footer')) return false;
                 if (el.closest(CAROUSEL_SEL)) return false;
                 if (!isVisible(el)) return false;
@@ -1625,7 +1628,7 @@ impl CrawlSession {
                     }
                 }
                 const label = getLabel(el);
-                if (!allowPromoId && (!label || label.length < 2 || label.length > 80)) return false;
+                if (!allowUnlabeled && (!label || label.length < 2 || label.length > 80)) return false;
                 if (label && BLOCK_RE.test(label)) return false;
                 return true;
             };
@@ -1654,15 +1657,16 @@ impl CrawlSession {
                     break;
                 }
             }
-            // Priority 2: High-precision in-page reveal / load-more / promo-drawer triggers.
+            // Priority 2: Generic in-page expansion, disclosure, dialog, or drawer triggers.
             if (!chosen) {
-                const p2 = document.querySelectorAll('button, [role="button"], a[href="#"], a[href^="javascript:"], [id*="promo"], [class*="promo"]');
+                const p2 = document.querySelectorAll('button, [role="button"], a[href="#"], a[href^="javascript:"], [aria-haspopup="dialog"]');
                 for (const el of p2) {
                     const idCls = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).trim();
-                    const isPromoDrawer = PROMO_ID_CLS_RE.test(idCls);
-                    if (!isSafeCandidate(el, isPromoDrawer)) continue;
+                    const isDrawerTrigger = DRAWER_ID_CLS_RE.test(idCls);
+                    const isDialogTrigger = (el.getAttribute('aria-haspopup') || '').toLowerCase() === 'dialog';
+                    if (!isSafeCandidate(el, isDrawerTrigger)) continue;
                     const label = getLabel(el);
-                    if (isPromoDrawer || REVEAL_RE.test(label)) {
+                    if (isDrawerTrigger || isDialogTrigger || REVEAL_RE.test(label)) {
                         chosen = el;
                         break;
                     }
