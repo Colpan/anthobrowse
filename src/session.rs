@@ -1,3 +1,4 @@
+use crate::cache::{match_synthetic_stub, SharedAssetCache, StubPolicy};
 use crate::cdp::SessionNetworkTracker;
 use crate::engine::{CachedContextGuard, ShellWorker};
 use crate::proxy::{LocalProxyBridge, ProxyStatsSnapshot, UpstreamProxy};
@@ -13,10 +14,11 @@ use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, OwnedSemaphorePermit};
+use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit};
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
@@ -78,6 +80,21 @@ pub struct SessionOptions {
     /// Block common analytics/tag-manager scripts (`googletagmanager.com`, etc.). Default `false` so
     /// tag-manager-injected popups/widgets are preserved unless explicitly blocked.
     pub block_trackers: bool,
+    /// Block/stub pure analytics & session-replay beacons (GA `/collect`, Hotjar, FullStory,
+    /// Clarity, Segment, Sentry, Datadog, DoubleClick, etc.) while keeping `googletagmanager.com/gtm.js`
+    /// allowed so GTM-injected promos/modals continue to render. Default `false`.
+    pub block_analytics_keep_gtm: bool,
+    /// Block/stub social media pixels/embeds (Facebook, TikTok, Instagram, Twitter, LinkedIn,
+    /// YouTube/Vimeo) and heavy chat/3D-tour/map SDKs (Intercom, Drift, Zendesk, Matterport, Mapbox). Default `false`.
+    pub block_social_and_widgets: bool,
+    /// Fulfill blocked/unwanted requests (including extensionless CDN `Image` requests when
+    /// `block_media_during_crawl` is `true`) with instant synthetic `200 OK` stubs (1x1 GIF / empty JS / `{}`)
+    /// via CDP `Fetch` instead of hard-failing with `ERR_BLOCKED_BY_CLIENT`. Default `false`.
+    pub stub_blocked_resources: bool,
+    /// Serve & populate the engine's gzip-compressed cross-session [`SharedAssetCache`] for static
+    /// `Script`, `Stylesheet`, and `Font` GET responses (bypassing Chrome's per-context HTTP cache
+    /// partitioning across domains and worker recycles). Default `false`.
+    pub use_shared_cache: bool,
     pub accelerate_timers: bool,
     pub proxy_bypass_list: String,
     /// Upstream proxy CONNECT/handshake timeout in milliseconds (default `20_000`).
@@ -125,6 +142,10 @@ impl Default for SessionOptions {
             block_video: true,
             block_fonts: false,
             block_trackers: false,
+            block_analytics_keep_gtm: false,
+            block_social_and_widgets: false,
+            stub_blocked_resources: false,
+            use_shared_cache: false,
             accelerate_timers: false,
             proxy_bypass_list: String::new(),
             proxy_connect_timeout_ms: 20_000,
@@ -443,6 +464,16 @@ pub struct SessionTelemetry {
     pub network_requests: u64,
     #[serde(default)]
     pub network_encoded_bytes: u64,
+    #[serde(default)]
+    pub cache_hits: u64,
+    #[serde(default)]
+    pub cache_bytes_saved: u64,
+    #[serde(default)]
+    pub stubbed_requests: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bytes_by_type: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_hosts_by_bytes: Vec<(String, u64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_connect_ms: Option<u64>,
     #[serde(default)]
@@ -479,6 +510,11 @@ pub struct CrawlSession {
     viewport_width: u32,
     viewport_height: u32,
     net_tracker: Arc<SessionNetworkTracker>,
+    asset_cache: Option<Arc<SharedAssetCache>>,
+    use_shared_cache: bool,
+    use_fetch_stub: bool,
+    stub_policy: Arc<Mutex<StubPolicy>>,
+    fetch_task: Option<tokio::task::JoinHandle<()>>,
     _proxy_bridge: Option<Arc<LocalProxyBridge>>,
     proxy_stats_baseline: Option<ProxyStatsSnapshot>,
     _context_guard: Option<Arc<CachedContextGuard>>,
@@ -501,6 +537,7 @@ impl CrawlSession {
         dispose_context_on_close: bool,
         worker_permit: Option<OwnedSemaphorePermit>,
         slot_available: Option<Arc<Notify>>,
+        asset_cache: Option<Arc<SharedAssetCache>>,
     ) -> Result<(Self, String, Option<Arc<LocalProxyBridge>>)> {
         let proxy_bridge = match opts.proxy.clone() {
             Some(up) => Some(Arc::new(
@@ -540,6 +577,7 @@ impl CrawlSession {
             dispose_context_on_close,
             worker_permit,
             slot_available,
+            asset_cache,
         )
         .await?;
 
@@ -556,6 +594,7 @@ impl CrawlSession {
         dispose_context_on_close: bool,
         worker_permit: Option<OwnedSemaphorePermit>,
         slot_available: Option<Arc<Notify>>,
+        asset_cache: Option<Arc<SharedAssetCache>>,
     ) -> Result<Self> {
         let mut profile = opts
             .stealth
@@ -655,14 +694,38 @@ impl CrawlSession {
         )
         .await?;
 
-        let initial_blocked = build_blocked_urls(
-            opts.block_media_during_crawl,
-            opts.block_video,
-            opts.block_fonts,
-            opts.block_trackers,
-            opts.block_private_network,
-            &opts.extra_blocked_urls,
-        );
+        let use_fetch_stub = opts.stub_blocked_resources
+            || opts.block_analytics_keep_gtm
+            || opts.block_social_and_widgets;
+        let stub_policy = Arc::new(Mutex::new(StubPolicy {
+            stub_images: use_fetch_stub && opts.block_media_during_crawl,
+            stub_video: use_fetch_stub && opts.block_video,
+            stub_fonts: use_fetch_stub && opts.block_fonts,
+            block_analytics_keep_gtm: opts.block_analytics_keep_gtm,
+            block_social_and_widgets: opts.block_social_and_widgets,
+            block_trackers: use_fetch_stub && opts.block_trackers,
+            extra_blocked_urls: if use_fetch_stub {
+                opts.extra_blocked_urls.clone()
+            } else {
+                Vec::new()
+            },
+        }));
+
+        // When synthetic stubbing is active, keep only security/SSRF blocks in
+        // `Network.setBlockedURLs` so Chrome delivers blocked subresources to `Fetch.requestPaused`
+        // where we can answer with instant `200 OK` stubs instead of `ERR_BLOCKED_BY_CLIENT`.
+        let initial_blocked = if use_fetch_stub {
+            build_blocked_urls(false, false, false, false, opts.block_private_network, &[])
+        } else {
+            build_blocked_urls(
+                opts.block_media_during_crawl,
+                opts.block_video,
+                opts.block_fonts,
+                opts.block_trackers,
+                opts.block_private_network,
+                &opts.extra_blocked_urls,
+            )
+        };
         if !initial_blocked.is_empty() {
             worker
                 .cdp
@@ -674,9 +737,29 @@ impl CrawlSession {
                 .await?;
         }
 
+        let cache_active = opts.use_shared_cache && asset_cache.is_some();
+        let fetch_task = if cache_active || use_fetch_stub {
+            let (tx, rx) = mpsc::unbounded_channel();
+            net_tracker.set_fetch_pause_sender(tx);
+            Some(spawn_fetch_interceptor(
+                worker.cdp.clone(),
+                session_id.clone(),
+                net_tracker.clone(),
+                if cache_active {
+                    asset_cache.clone()
+                } else {
+                    None
+                },
+                stub_policy.clone(),
+                rx,
+            ))
+        } else {
+            None
+        };
+
         let proxy_stats_baseline = proxy_bridge.as_ref().map(|b| b.stats());
 
-        Ok(Self {
+        let sess = Self {
             worker,
             browser_context_id,
             target_id,
@@ -696,6 +779,11 @@ impl CrawlSession {
             viewport_width: profile.viewport_width,
             viewport_height: profile.viewport_height,
             net_tracker,
+            asset_cache,
+            use_shared_cache: opts.use_shared_cache,
+            use_fetch_stub,
+            stub_policy,
+            fetch_task,
             _proxy_bridge: proxy_bridge,
             proxy_stats_baseline,
             _context_guard: None,
@@ -709,7 +797,99 @@ impl CrawlSession {
             paintless_ticks: AtomicU64::new(0),
             painted_frames: AtomicU64::new(0),
             closed: false,
-        })
+        };
+        if cache_active || use_fetch_stub {
+            sess.sync_fetch_interception(false, true).await?;
+        }
+        Ok(sess)
+    }
+
+    async fn sync_fetch_interception(
+        &self,
+        include_document: bool,
+        allow_image_stub: bool,
+    ) -> Result<()> {
+        let (stub_any, has_url_rules, stub_images, stub_video, stub_fonts) = {
+            let mut g = self
+                .stub_policy
+                .lock()
+                .map_err(|_| anyhow!("StubPolicy lock poisoned"))?;
+            g.stub_images = allow_image_stub && self.use_fetch_stub && self.media_blocked;
+            let has_url_rules = g.block_analytics_keep_gtm
+                || g.block_social_and_widgets
+                || g.block_trackers
+                || !g.extra_blocked_urls.is_empty();
+            (
+                g.any_active(),
+                has_url_rules,
+                g.stub_images,
+                g.stub_video,
+                g.stub_fonts,
+            )
+        };
+        let cache_active = self.use_shared_cache && self.asset_cache.is_some();
+
+        let mut patterns: Vec<Value> = Vec::new();
+        if include_document {
+            patterns.push(json!({
+                "resourceType": "Document",
+                "requestStage": "Request"
+            }));
+        }
+
+        if cache_active {
+            for rtype in ["Script", "Stylesheet", "Font"] {
+                patterns.push(json!({ "resourceType": rtype, "requestStage": "Request" }));
+            }
+        }
+
+        if stub_any {
+            let req_types: Vec<&str> = if has_url_rules {
+                vec![
+                    "Script",
+                    "Stylesheet",
+                    "Font",
+                    "Image",
+                    "Media",
+                    "XHR",
+                    "Fetch",
+                    "Ping",
+                    "Other",
+                ]
+            } else {
+                let mut v = Vec::new();
+                if stub_images {
+                    v.push("Image");
+                }
+                if stub_video {
+                    v.push("Media");
+                }
+                if stub_fonts {
+                    v.push("Font");
+                }
+                v
+            };
+            for rtype in req_types {
+                if cache_active && matches!(rtype, "Script" | "Stylesheet" | "Font") {
+                    continue;
+                }
+                patterns.push(json!({ "resourceType": rtype, "requestStage": "Request" }));
+            }
+        }
+
+        let sid = Some(self.session_id.as_str());
+        if patterns.is_empty() {
+            self.worker
+                .cdp
+                .call("Fetch.disable", json!({}), sid)
+                .await?;
+        } else {
+            self.worker
+                .cdp
+                .call("Fetch.enable", json!({ "patterns": patterns }), sid)
+                .await?;
+        }
+        Ok(())
     }
 
     pub(crate) fn attach_context_guard(&mut self, guard: Arc<CachedContextGuard>) {
@@ -743,6 +923,8 @@ impl CrawlSession {
     pub fn telemetry(&self) -> SessionTelemetry {
         let (network_requests, network_encoded_bytes, main_status_code, final_url) =
             self.net_tracker.summary();
+        let (bytes_by_type, top_hosts_by_bytes, cache_hits, cache_bytes_saved, stubbed_requests) =
+            self.net_tracker.bandwidth_breakdown();
         let proxy_stats = self._proxy_bridge.as_ref().map(|b| b.stats());
         let proxy_errors = match (&proxy_stats, &self.proxy_stats_baseline) {
             (Some(cur), Some(base)) => cur.tunnel_failures.saturating_sub(base.tunnel_failures),
@@ -774,6 +956,11 @@ impl CrawlSession {
             final_url,
             network_requests,
             network_encoded_bytes,
+            cache_hits,
+            cache_bytes_saved,
+            stubbed_requests,
+            bytes_by_type,
+            top_hosts_by_bytes,
             proxy_connect_ms,
             proxy_errors,
             proxy_last_error,
@@ -876,11 +1063,7 @@ impl CrawlSession {
             .ok_or_else(|| anyhow!("Missing top-level frame id"))?;
         let paused = self.net_tracker.expect_document()?;
         let result = async {
-            let patterns = json!({"patterns": [{
-                "resourceType": "Document",
-                "requestStage": "Request"
-            }]});
-            cdp.call("Fetch.enable", patterns, sid).await?;
+            self.sync_fetch_interception(true, true).await?;
             tokio::pin!(navigation);
             let event = tokio::select! {
                 event = paused => event.map_err(|_| anyhow!("Document listener closed"))?,
@@ -922,8 +1105,9 @@ impl CrawlSession {
         }
         .await;
         self.net_tracker.clear_document_listener();
-        // Releases any subsequent document requests (e.g. iframes) normally.
-        let disabled = cdp.call("Fetch.disable", json!({}), sid).await;
+        // Releases any subsequent document requests (e.g. iframes) normally while preserving
+        // any active shared-cache or synthetic-stubbing Fetch patterns.
+        let disabled = self.sync_fetch_interception(false, true).await;
         let nav = result?;
         disabled?;
         Ok(nav)
@@ -1944,22 +2128,26 @@ impl CrawlSession {
             }
 
             if self.media_blocked && opts.hydrate_blocked_images {
-                let unblocked_media = build_blocked_urls(
-                    false,
-                    self.block_video,
-                    self.block_fonts,
-                    self.block_trackers,
-                    self.block_private_network,
-                    &self.extra_blocked_urls,
-                );
-                self.worker
-                    .cdp
-                    .call(
-                        "Network.setBlockedURLs",
-                        json!({ "urls": unblocked_media }),
-                        Some(&self.session_id),
-                    )
-                    .await?;
+                if self.use_fetch_stub {
+                    self.sync_fetch_interception(false, false).await?;
+                } else {
+                    let unblocked_media = build_blocked_urls(
+                        false,
+                        self.block_video,
+                        self.block_fonts,
+                        self.block_trackers,
+                        self.block_private_network,
+                        &self.extra_blocked_urls,
+                    );
+                    self.worker
+                        .cdp
+                        .call(
+                            "Network.setBlockedURLs",
+                            json!({ "urls": unblocked_media }),
+                            Some(&self.session_id),
+                        )
+                        .await?;
+                }
 
                 self.hydrate_images_and_css_bg(opts.full_page).await;
             }
@@ -2064,23 +2252,27 @@ impl CrawlSession {
         }
 
         if self.media_blocked && opts.hydrate_blocked_images {
-            let restored = build_blocked_urls(
-                true,
-                self.block_video,
-                self.block_fonts,
-                self.block_trackers,
-                self.block_private_network,
-                &self.extra_blocked_urls,
-            );
-            let _ = self
-                .worker
-                .cdp
-                .call(
-                    "Network.setBlockedURLs",
-                    json!({ "urls": restored }),
-                    Some(&self.session_id),
-                )
-                .await;
+            if self.use_fetch_stub {
+                let _ = self.sync_fetch_interception(false, true).await;
+            } else {
+                let restored = build_blocked_urls(
+                    true,
+                    self.block_video,
+                    self.block_fonts,
+                    self.block_trackers,
+                    self.block_private_network,
+                    &self.extra_blocked_urls,
+                );
+                let _ = self
+                    .worker
+                    .cdp
+                    .call(
+                        "Network.setBlockedURLs",
+                        json!({ "urls": restored }),
+                        Some(&self.session_id),
+                    )
+                    .await;
+            }
         }
 
         final_bytes
@@ -2104,7 +2296,7 @@ impl CrawlSession {
                 for (const img of deepQuerySelectorAll('img', document, 0)) {{
                     const src = img.getAttribute('src') || img.currentSrc;
                     if (!src || !inBand(img)) continue;
-                    if (img.complete && img.naturalWidth > 0) {{
+                    if (img.complete && img.naturalWidth > 1) {{
                         if (typeof img.decode === 'function') tasks.push(img.decode().catch(() => {{}}));
                         continue;
                     }}
@@ -3062,6 +3254,10 @@ impl CrawlSession {
             return Ok(());
         }
         self.closed = true;
+        self.net_tracker.clear_fetch_pause_sender();
+        if let Some(handle) = self.fetch_task.take() {
+            handle.abort();
+        }
         dispose_cdp_session(
             &self.worker,
             &self.session_id,
@@ -3081,6 +3277,10 @@ impl Drop for CrawlSession {
     fn drop(&mut self) {
         if !self.closed {
             self.closed = true;
+            self.net_tracker.clear_fetch_pause_sender();
+            if let Some(handle) = self.fetch_task.take() {
+                handle.abort();
+            }
             let worker = self.worker.clone();
             let sid = self.session_id.clone();
             let tid = self.target_id.clone();
@@ -3104,6 +3304,194 @@ impl Drop for CrawlSession {
             });
         }
     }
+}
+
+fn spawn_fetch_interceptor(
+    cdp: Arc<crate::cdp::CdpConnection>,
+    session_id: String,
+    net_tracker: Arc<SessionNetworkTracker>,
+    cache: Option<Arc<SharedAssetCache>>,
+    stub_policy: Arc<Mutex<StubPolicy>>,
+    mut rx: mpsc::UnboundedReceiver<Value>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(params) = rx.recv().await {
+            let cdp = cdp.clone();
+            let sid = session_id.clone();
+            let net_tracker = net_tracker.clone();
+            let cache = cache.clone();
+            let stub_policy = stub_policy.clone();
+            tokio::spawn(async move {
+                let Some(request_id) = params.get("requestId").and_then(Value::as_str) else {
+                    return;
+                };
+                let url = params
+                    .pointer("/request/url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let method = params
+                    .pointer("/request/method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("GET");
+                let resource_type = params
+                    .get("resourceType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let is_response_stage = params.get("responseStatusCode").is_some()
+                    || params.get("responseErrorReason").is_some();
+
+                if is_response_stage {
+                    if let Some(ref shared) = cache {
+                        if method.eq_ignore_ascii_case("GET")
+                            && params.get("responseErrorReason").is_none()
+                        {
+                            let status = params
+                                .get("responseStatusCode")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0) as u16;
+                            let headers: Vec<(String, String)> = params
+                                .get("responseHeaders")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|h| {
+                                            let k = h.get("name")?.as_str()?;
+                                            let v = h.get("value")?.as_str()?;
+                                            Some((k.to_string(), v.to_string()))
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if SharedAssetCache::is_cacheable(resource_type, status, &headers, 1) {
+                                if let Ok(body_res) = cdp
+                                    .call_timeout(
+                                        "Fetch.getResponseBody",
+                                        json!({ "requestId": request_id }),
+                                        Some(&sid),
+                                        Duration::from_secs(4),
+                                    )
+                                    .await
+                                {
+                                    let raw_str =
+                                        body_res.get("body").and_then(Value::as_str).unwrap_or("");
+                                    let is_b64 = body_res
+                                        .get("base64Encoded")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                    let decoded: Option<Vec<u8>> = if is_b64 {
+                                        B64.decode(raw_str).ok()
+                                    } else {
+                                        Some(raw_str.as_bytes().to_vec())
+                                    };
+                                    if let Some(raw_bytes) = decoded {
+                                        shared.put(
+                                            url,
+                                            resource_type,
+                                            status,
+                                            &headers,
+                                            &raw_bytes,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = cdp
+                        .call_timeout(
+                            "Fetch.continueResponse",
+                            json!({ "requestId": request_id }),
+                            Some(&sid),
+                            Duration::from_secs(5),
+                        )
+                        .await;
+                    return;
+                }
+
+                // Request stage: 1) Check synthetic 200 OK stubbing first.
+                let stub = stub_policy
+                    .lock()
+                    .ok()
+                    .and_then(|p| match_synthetic_stub(&p, resource_type, url));
+                if let Some(stub) = stub {
+                    let resp = json!({
+                        "requestId": request_id,
+                        "responseCode": stub.status,
+                        "responseHeaders": [
+                            { "name": "content-type", "value": stub.content_type },
+                            { "name": "access-control-allow-origin", "value": "*" },
+                            { "name": "cache-control", "value": "public, max-age=3600" }
+                        ],
+                        "body": stub.body_base64,
+                    });
+                    if cdp
+                        .call_timeout(
+                            "Fetch.fulfillRequest",
+                            resp,
+                            Some(&sid),
+                            Duration::from_secs(5),
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        net_tracker.record_stubbed();
+                    }
+                    return;
+                }
+
+                // Request stage: 2) Check compressed cross-session SharedAssetCache.
+                if method.eq_ignore_ascii_case("GET")
+                    && matches!(resource_type, "Script" | "Stylesheet" | "Font")
+                {
+                    if let Some(ref shared) = cache {
+                        if let Some(hit) = shared.get(url) {
+                            let response_headers: Vec<Value> = hit
+                                .headers
+                                .iter()
+                                .map(|(name, value)| json!({ "name": name, "value": value }))
+                                .collect();
+                            let resp = json!({
+                                "requestId": request_id,
+                                "responseCode": hit.status,
+                                "responseHeaders": response_headers,
+                                "body": hit.body_base64,
+                            });
+                            if cdp
+                                .call_timeout(
+                                    "Fetch.fulfillRequest",
+                                    resp,
+                                    Some(&sid),
+                                    Duration::from_secs(5),
+                                )
+                                .await
+                                .is_ok()
+                            {
+                                net_tracker.record_cache_hit(hit.uncompressed_len as u64);
+                            }
+                            return;
+                        }
+                    }
+                }
+
+                // Request stage: 3) Pass through to network (requesting a Response-stage pause
+                // only on cacheable static-asset misses so we can compress & cache the body).
+                let want_response_capture = cache.is_some()
+                    && method.eq_ignore_ascii_case("GET")
+                    && matches!(resource_type, "Script" | "Stylesheet" | "Font");
+                let mut cont_params = json!({ "requestId": request_id });
+                if want_response_capture {
+                    cont_params["interceptResponse"] = Value::Bool(true);
+                }
+                let _ = cdp
+                    .call_timeout(
+                        "Fetch.continueRequest",
+                        cont_params,
+                        Some(&sid),
+                        Duration::from_secs(5),
+                    )
+                    .await;
+            });
+        }
+    })
 }
 
 async fn dispose_cdp_session(

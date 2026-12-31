@@ -14,6 +14,9 @@ pub struct VerifyServer {
     pub top_image_hits: Arc<AtomicU64>,
     pub deep_image_hits: Arc<AtomicU64>,
     pub prefetched_page_hits: Arc<AtomicU64>,
+    pub shared_bundle_hits: Arc<AtomicU64>,
+    pub cdn_img_hits: Arc<AtomicU64>,
+    pub analytics_stub_hits: Arc<AtomicU64>,
 }
 
 impl VerifyServer {
@@ -23,17 +26,26 @@ impl VerifyServer {
         let top_image_hits = Arc::new(AtomicU64::new(0));
         let deep_image_hits = Arc::new(AtomicU64::new(0));
         let prefetched_page_hits = Arc::new(AtomicU64::new(0));
+        let shared_bundle_hits = Arc::new(AtomicU64::new(0));
+        let cdn_img_hits = Arc::new(AtomicU64::new(0));
+        let analytics_stub_hits = Arc::new(AtomicU64::new(0));
         let top_c = top_image_hits.clone();
         let deep_c = deep_image_hits.clone();
         let pref_c = prefetched_page_hits.clone();
+        let bundle_c = shared_bundle_hits.clone();
+        let img_c = cdn_img_hits.clone();
+        let ana_c = analytics_stub_hits.clone();
 
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let tc = top_c.clone();
                 let dc = deep_c.clone();
                 let pc = pref_c.clone();
+                let bc = bundle_c.clone();
+                let ic = img_c.clone();
+                let ac = ana_c.clone();
                 tokio::spawn(async move {
-                    let _ = serve_conn(stream, tc, dc, pc).await;
+                    let _ = serve_conn(stream, tc, dc, pc, bc, ic, ac).await;
                 });
             }
         });
@@ -43,6 +55,9 @@ impl VerifyServer {
             top_image_hits,
             deep_image_hits,
             prefetched_page_hits,
+            shared_bundle_hits,
+            cdn_img_hits,
+            analytics_stub_hits,
         })
     }
 
@@ -236,6 +251,9 @@ async fn serve_conn(
     top_img_counter: Arc<AtomicU64>,
     deep_img_counter: Arc<AtomicU64>,
     prefetched_page_counter: Arc<AtomicU64>,
+    shared_bundle_counter: Arc<AtomicU64>,
+    cdn_img_counter: Arc<AtomicU64>,
+    analytics_stub_counter: Arc<AtomicU64>,
 ) -> Result<()> {
     let mut buf = [0u8; 8192];
     let n = stream.read(&mut buf).await?;
@@ -259,6 +277,55 @@ async fn serve_conn(
     }
 
     match path {
+        "/bandwidth-demo" => {
+            let doc = br#"<!DOCTYPE html><html><head>
+                <script src="/shared-bundle.js"></script>
+                <script src="/analytics-stub.js"></script>
+            </head><body>
+                <h1>Bandwidth Saver Demo</h1>
+                <div id="bundle-out">pending</div>
+                <img id="cdn-hero" src="/img-cdn?id=hero" width="200" height="120" alt="hero"/>
+                <script>
+                    if (window.__SHARED_BUNDLE_READY__) {
+                        document.getElementById('bundle-out').textContent = 'BUNDLE_OK:' + window.__SHARED_BUNDLE_VERSION__;
+                    }
+                </script>
+            </body></html>"#;
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", None, doc).await?;
+        }
+        "/shared-bundle.js" => {
+            shared_bundle_counter.fetch_add(1, Ordering::Relaxed);
+            let mut body = String::from(
+                "window.__SHARED_BUNDLE_READY__ = true; window.__SHARED_BUNDLE_VERSION__ = 'v1';\n",
+            );
+            for idx in 0..400 {
+                body.push_str(&format!(
+                    "// shared vendor chunk padding line {idx} — highly compressible JS payload\n"
+                ));
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/javascript; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: public, max-age=3600\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await?;
+            stream.write_all(body.as_bytes()).await?;
+        }
+        "/img-cdn" => {
+            cdn_img_counter.fetch_add(1, Ordering::Relaxed);
+            let png = B64.decode(TINY_BLUE_PNG_B64)?;
+            write_resp(&mut stream, "200 OK", "image/png", None, &png).await?;
+        }
+        "/analytics-stub.js" => {
+            analytics_stub_counter.fetch_add(1, Ordering::Relaxed);
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                None,
+                b"window.__ANALYTICS_RAN__ = true;",
+            )
+            .await?;
+        }
         "/prefetched-page" => {
             prefetched_page_counter.fetch_add(1, Ordering::Relaxed);
             write_resp(

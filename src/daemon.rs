@@ -213,6 +213,18 @@ pub struct DaemonCrawlRequest {
     #[serde(default)]
     pub block_trackers: bool,
     #[serde(default)]
+    pub block_analytics_keep_gtm: bool,
+    #[serde(default)]
+    pub block_social_and_widgets: bool,
+    #[serde(default)]
+    pub stub_blocked_resources: bool,
+    #[serde(default)]
+    pub use_shared_cache: bool,
+    /// Convenience preset enabling `use_shared_cache`, `stub_blocked_resources`,
+    /// `block_analytics_keep_gtm`, `block_social_and_widgets`, and `block_fonts`.
+    #[serde(default)]
+    pub bandwidth_saver: bool,
+    #[serde(default)]
     pub navigation_timeout_ms: Option<u64>,
     #[serde(default)]
     pub ready_timeout_ms: Option<u64>,
@@ -273,6 +285,11 @@ impl Default for DaemonCrawlRequest {
             block_video: true,
             block_fonts: false,
             block_trackers: false,
+            block_analytics_keep_gtm: false,
+            block_social_and_widgets: false,
+            stub_blocked_resources: false,
+            use_shared_cache: false,
+            bandwidth_saver: false,
             navigation_timeout_ms: None,
             ready_timeout_ms: None,
             dom_settle_ms: None,
@@ -465,8 +482,12 @@ async fn execute_crawl_request(
         stealth: None,
         block_media_during_crawl: req.block_media_during_crawl,
         block_video: req.block_video,
-        block_fonts: req.block_fonts,
+        block_fonts: req.block_fonts || req.bandwidth_saver,
         block_trackers: req.block_trackers,
+        block_analytics_keep_gtm: req.block_analytics_keep_gtm || req.bandwidth_saver,
+        block_social_and_widgets: req.block_social_and_widgets || req.bandwidth_saver,
+        stub_blocked_resources: req.stub_blocked_resources || req.bandwidth_saver,
+        use_shared_cache: req.use_shared_cache || req.bandwidth_saver,
         accelerate_timers: req.accelerate_timers,
         proxy_bypass_list: req.proxy_bypass_list.unwrap_or_default(),
         proxy_connect_timeout_ms: req

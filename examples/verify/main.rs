@@ -1455,8 +1455,92 @@ async fn verify_real_world_fixes(
         bail!("Expected expand_dynamic_disclosures to skip false-positive controls (bad_click={bad_click:?}, path={stayed_path})");
     }
 
+    // 10) Compressed cross-session SharedAssetCache + synthetic 200 OK stubbing + bandwidth telemetry:
+    //     Two completely separate isolated BrowserContexts crawl `/bandwidth-demo`.
+    //     - `/img-cdn?id=hero` (extensionless Image) and `/analytics-stub.js` are synthetically
+    //       stubbed with 200 OK (0 server hits!).
+    //     - `/shared-bundle.js` is fetched once in session 1, gzip-compressed in SharedAssetCache,
+    //       and served from cache in session 2 (server hit count == 1 across 2 isolated contexts).
+    let bw_opts = || SessionOptions {
+        use_shared_cache: true,
+        stub_blocked_resources: true,
+        block_analytics_keep_gtm: true,
+        block_social_and_widgets: true,
+        extra_blocked_urls: vec!["*analytics-stub.js*".to_string()],
+        ..Default::default()
+    };
+    let bw1 = engine.new_session(bw_opts()).await?;
+    bw1.goto_ready(&format!("{base_url}/bandwidth-demo"), None, None)
+        .await?;
+    let bw1_out = bw1
+        .evaluate("document.getElementById('bundle-out').textContent")
+        .await?
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let bw1_img_w = bw1
+        .evaluate("document.getElementById('cdn-hero').naturalWidth")
+        .await?
+        .as_u64()
+        .unwrap_or(0);
+    let bw1_tel = bw1.telemetry();
+    bw1.close().await?;
+
+    let bw2 = engine.new_session(bw_opts()).await?;
+    bw2.goto_ready(&format!("{base_url}/bandwidth-demo"), None, None)
+        .await?;
+    let bw2_out = bw2
+        .evaluate("document.getElementById('bundle-out').textContent")
+        .await?
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let bw2_analytics = bw2
+        .evaluate("!!window.__ANALYTICS_RAN__")
+        .await?
+        .as_bool()
+        .unwrap_or(true);
+    let bw2_tel = bw2.telemetry();
+    bw2.close().await?;
+
+    let bundle_hits = server.shared_bundle_hits.load(Ordering::Relaxed);
+    let cdn_img_hits = server.cdn_img_hits.load(Ordering::Relaxed);
+    let ana_hits = server.analytics_stub_hits.load(Ordering::Relaxed);
+    let cache_stats = engine
+        .asset_cache_stats()
+        .context("Expected SharedAssetCache to be active on engine")?;
+
+    if bw1_out != "BUNDLE_OK:v1" || bw2_out != "BUNDLE_OK:v1" {
+        bail!("Expected shared bundle to execute on both sessions, got {bw1_out:?} / {bw2_out:?}");
+    }
+    if bw1_img_w != 1 {
+        bail!("Expected extensionless /img-cdn to be fulfilled with 1x1 GIF stub, got naturalWidth={bw1_img_w}");
+    }
+    if bw2_analytics {
+        bail!("Expected /analytics-stub.js to be stubbed without running real analytics code");
+    }
+    if cdn_img_hits != 0 || ana_hits != 0 {
+        bail!("Expected 0 server hits for stubbed image & analytics, got img={cdn_img_hits}, analytics={ana_hits}");
+    }
+    if bundle_hits != 1 {
+        bail!("Expected /shared-bundle.js to hit server exactly once across 2 isolated sessions, got {bundle_hits}");
+    }
+    if bw2_tel.cache_hits < 1 || bw2_tel.cache_bytes_saved == 0 || bw2_tel.stubbed_requests < 2 {
+        bail!("Unexpected session 2 cache/stub telemetry: {bw2_tel:?}");
+    }
+    if bw1_tel.bytes_by_type.is_empty() || bw1_tel.top_hosts_by_bytes.is_empty() {
+        bail!("Expected per-type and top-host bandwidth telemetry to be populated: {bw1_tel:?}");
+    }
+    if cache_stats.compressed_bytes == 0
+        || cache_stats.compressed_bytes >= cache_stats.uncompressed_bytes
+    {
+        bail!("Expected gzip compression in SharedAssetCache: {cache_stats:?}");
+    }
+
     println!(
-        "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok | deferred popovers + click settle ok ({def_ms}ms) | stacked-overlay + fixed-escape + anim-settle ok ({edge_ms}ms) | cookie-dismiss + monotonic dynamic-disclosures ok"
+        "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok | deferred popovers + click settle ok ({def_ms}ms) | stacked-overlay + fixed-escape + anim-settle ok ({edge_ms}ms) | cookie-dismiss + monotonic dynamic-disclosures ok | shared-cache + 200-stubbing ok (1/2 bundle hits, 0 img/analytics hits, {}B -> {}B gzip)",
+        cache_stats.uncompressed_bytes,
+        cache_stats.compressed_bytes
     );
     Ok(())
 }

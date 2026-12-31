@@ -42,8 +42,8 @@ async fn main() -> Result<()> {
             println!("Usage:");
             println!("  anthobrowse setup [--dir <path>] [--force] [--check]");
             println!("  anthobrowse --version");
-            println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--workers 2] [--recycle-every 500] [--max-contexts-per-worker 4] [--js-max-heap-mb 256] [--strict-isolation] [--headed] [--display :99] [--chrome-bin <path>]");
-            println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--actions] [--force-dynamic] [--flush-timers-ms <ms>] [--dismiss-cookies] [--no-dismiss-cookies] [--expand-clicks <N>] [--accelerate-timers] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--block-private-net] [--strict-isolation] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--viewport-width <px>] [--output-width <px>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--workers 2] [--recycle-every 500] [--max-contexts-per-worker 4] [--js-max-heap-mb 256] [--asset-cache-mb 64] [--asset-cache-dir <path>] [--strict-isolation] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--actions] [--force-dynamic] [--flush-timers-ms <ms>] [--dismiss-cookies] [--no-dismiss-cookies] [--expand-clicks <N>] [--accelerate-timers] [--bandwidth-saver] [--asset-cache] [--asset-cache-dir <path>] [--stub-blocked] [--block-analytics] [--block-social-widgets] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--block-private-net] [--strict-isolation] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--viewport-width <px>] [--output-width <px>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
             #[cfg(feature = "decision")]
             println!("  anthobrowse investigate [<url> | --batch <urls.txt>] [--goal <text>] [--check <id=question>]... [--checks-file <checks.json>] [--input <key=value>]... [--extract <prompt>] [--extract-schema <schema.json>] [--extract-model gemini-flash-lite-latest] [--max-steps 6] [--concurrency 4] [--workers 2] [--max-contexts-per-worker 4] [--rpm <N>] [--tpm <N>] [--max-tokens <N>] [--timeout-ms <ms>] [--no-backtrack] [--no-multimodal] [--no-xhr] [--allow-private-net] [--strict-isolation] [--provider gemini] [--model gemini-decision-2] [--proxy <url>] [--out <report.json>] [--jsonl <out.jsonl>] [--resume] [--headed] [--display :99] [--chrome-bin <path>]");
             println!("  anthobrowse batch [urls.txt] [--workers 2] [--concurrency 16] [--recycle-every 40] [--screenshots 4]");
@@ -453,6 +453,8 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
     let mut recycle_every = 500u64;
     let mut max_contexts_per_worker = 4usize;
     let mut js_max_old_space_mb = 256u32;
+    let mut asset_cache_mb = 64usize;
+    let mut asset_cache_dir: Option<std::path::PathBuf> = None;
     let mut strict_site_isolation = false;
     let mut headed = false;
     let mut display: Option<String> = None;
@@ -485,6 +487,14 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
                 js_max_old_space_mb = args[i + 1].parse().unwrap_or(256);
                 i += 1;
             }
+            "--asset-cache-mb" if i + 1 < args.len() => {
+                asset_cache_mb = args[i + 1].parse().unwrap_or(64);
+                i += 1;
+            }
+            "--asset-cache-dir" if i + 1 < args.len() => {
+                asset_cache_dir = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
             "--strict-isolation" => strict_site_isolation = true,
             "--headed" => headed = true,
             "--display" if i + 1 < args.len() => {
@@ -513,13 +523,15 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
         js_max_old_space_mb,
         max_contexts_per_worker,
         strict_site_isolation,
+        asset_cache_mb,
+        asset_cache_dir,
         ..Default::default()
     })
     .await?;
 
     let bound = serve_tcp(&tcp_bind, engine.clone()).await?;
     println!(
-        "Anthobrowse Binary Multiplexed Daemon listening on tcp://{bound} (workers={workers}, max_contexts_per_worker={max_contexts_per_worker}, recycle_every={recycle_every})"
+        "Anthobrowse Binary Multiplexed Daemon listening on tcp://{bound} (workers={workers}, max_contexts_per_worker={max_contexts_per_worker}, recycle_every={recycle_every}, asset_cache_mb={asset_cache_mb})"
     );
 
     #[cfg(unix)]
@@ -573,6 +585,11 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     let mut block_video = true;
     let mut block_fonts = false;
     let mut block_trackers = false;
+    let mut block_analytics_keep_gtm = false;
+    let mut block_social_and_widgets = false;
+    let mut stub_blocked_resources = false;
+    let mut use_shared_cache = false;
+    let mut asset_cache_dir: Option<std::path::PathBuf> = None;
     let mut block_private_network = false;
     let mut strict_site_isolation = false;
     let mut nav_timeout_ms: Option<u64> = None;
@@ -618,6 +635,22 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
             "--no-dismiss-cookies" => dismiss_cookies = Some(false),
             "--expand-clicks" if i + 1 < args.len() => {
                 expand_clicks = args[i + 1].parse().ok();
+                i += 1;
+            }
+            "--bandwidth-saver" => {
+                block_fonts = true;
+                block_analytics_keep_gtm = true;
+                block_social_and_widgets = true;
+                stub_blocked_resources = true;
+                use_shared_cache = true;
+            }
+            "--block-analytics" => block_analytics_keep_gtm = true,
+            "--block-social-widgets" => block_social_and_widgets = true,
+            "--stub-blocked" => stub_blocked_resources = true,
+            "--asset-cache" => use_shared_cache = true,
+            "--asset-cache-dir" if i + 1 < args.len() => {
+                asset_cache_dir = Some(std::path::PathBuf::from(&args[i + 1]));
+                use_shared_cache = true;
                 i += 1;
             }
             "--no-block-media" => block_media_during_crawl = false,
@@ -679,6 +712,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     let engine = AnthoEngine::launch(EngineConfig {
         binary_path: chrome_bin,
         strict_site_isolation,
+        asset_cache_dir,
         browser_mode: if headed {
             BrowserMode::HeadedChrome { display }
         } else {
@@ -699,6 +733,10 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
             block_video,
             block_fonts,
             block_trackers,
+            block_analytics_keep_gtm,
+            block_social_and_widgets,
+            stub_blocked_resources,
+            use_shared_cache,
             block_private_network,
             navigation_timeout_ms: nav_timeout_ms.unwrap_or(defaults.navigation_timeout_ms),
             ready_timeout_ms: ready_timeout_ms.unwrap_or(defaults.ready_timeout_ms),

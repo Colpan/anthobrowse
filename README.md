@@ -182,6 +182,27 @@ asyncio.run(main())
 
 ---
 
+## Bandwidth & Computation Savings
+
+For high-volume or proxy-metered crawls, Anthobrowse ships an opt-in bandwidth-saving layer (`--bandwidth-saver` in CLI, `bandwidth_saver: true` in daemon requests) with zero extra external dependencies:
+
+* **Gzip-Compressed Shared Asset Cache (`--asset-cache`, `--asset-cache-mb 64`, `--asset-cache-dir <path>`):** Caches `200 OK` `Script`, `Stylesheet`, and `Font` responses across isolated `BrowserContext`s, domains, and worker recycles in a thread-safe LRU (`SharedAssetCache`). Text assets are stored gzip-compressed in RAM (and optionally persisted to disk as `.abcache` files); already-compressed `woff`/`woff2` fonts are stored raw, and `no-store`/`private`/`Set-Cookie` responses are never cached.
+* **Synthetic `200 OK` Stubbing ("Fake from Cache", `--stub-blocked`):** Intercepts blocked subresources via CDP `Fetch` and answers immediately with static `200 OK` stubs (1×1 transparent GIF for images—including extensionless CDN URLs like `/_next/image?...`—safe no-op JS SDK shims for `fbq`/`hj`/`Intercom`/`clarity`, `{}` JSON for analytics beacons, and empty CSS/font/media) instead of hard-failing with `ERR_BLOCKED_BY_CLIENT`. Automatically lifts image stubbing during on-demand screenshot hydration.
+* **Tiered Analytics, Social & Heavy Widget Blocking:**
+  * `--block-analytics` (`block_analytics_keep_gtm: true`): Stubs pure analytics, ad, and session-replay hosts (Google Analytics, DoubleClick, Hotjar, FullStory, Clarity, Segment, Sentry, Datadog, etc.) while keeping `googletagmanager.com/gtm.js` intact so GTM-injected promos still render.
+  * `--block-social-widgets` (`block_social_and_widgets: true`): Stubs social pixels/embeds (Facebook, TikTok, Instagram, Twitter/X, LinkedIn, Pinterest, YouTube/Vimeo) and heavy chat/3D-tour/map SDKs (Intercom, Drift, Zendesk, Crisp, LiveChat, Tawk, Matterport, Mapbox, Google Maps tiles).
+* **Per-Type & Top-Host Bandwidth Telemetry:** `SessionTelemetry` reports `cache_hits`, `cache_bytes_saved`, `stubbed_requests`, `bytes_by_type`, and `top_hosts_by_bytes` on every crawl so you can see exactly where proxy bytes go.
+
+```bash
+# CLI: enable all bandwidth savers + optional disk cache persistence
+anthobrowse crawl "https://example.com" --bandwidth-saver --asset-cache-dir /tmp/ab-cache
+
+# Daemon: configure shared compressed RAM + disk cache across all workers
+anthobrowse serve --tcp 127.0.0.1:9876 --workers 2 --asset-cache-mb 128 --asset-cache-dir /data/cache
+```
+
+---
+
 ## Lightweight Action Probe & Decision-Driven Investigations
 
 Anthobrowse supports fast, zero-ONNX browser driving for parallel data auditing across any web vertical without model downloads:

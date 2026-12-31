@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,6 +18,9 @@ pub struct CapturedResponseMeta {
     pub mime_type: String,
 }
 
+/// `(bytes_by_type, top_hosts_by_bytes, cache_hits, cache_bytes_saved, stubbed_requests)`
+pub type BandwidthBreakdown = (BTreeMap<String, u64>, Vec<(String, u64)>, u64, u64, u64);
+
 struct TrackerState {
     in_flight: HashSet<String>,
     critical_in_flight: HashSet<String>,
@@ -32,10 +35,17 @@ struct TrackerState {
     final_url: Option<String>,
     request_count: u64,
     encoded_bytes: u64,
+    req_meta: HashMap<String, (String, String)>,
+    bytes_by_type: HashMap<String, u64>,
+    bytes_by_host: HashMap<String, u64>,
+    cache_hits: u64,
+    cache_bytes_saved: u64,
+    stubbed_requests: u64,
 }
 
 pub struct SessionNetworkTracker {
     document_pause: Mutex<Option<oneshot::Sender<Value>>>,
+    fetch_pause_tx: Mutex<Option<mpsc::UnboundedSender<Value>>>,
     state: Mutex<TrackerState>,
 }
 
@@ -44,6 +54,7 @@ impl SessionNetworkTracker {
         let now = Instant::now();
         Self {
             document_pause: Mutex::new(None),
+            fetch_pause_tx: Mutex::new(None),
             state: Mutex::new(TrackerState {
                 in_flight: HashSet::new(),
                 critical_in_flight: HashSet::new(),
@@ -58,8 +69,67 @@ impl SessionNetworkTracker {
                 final_url: None,
                 request_count: 0,
                 encoded_bytes: 0,
+                req_meta: HashMap::new(),
+                bytes_by_type: HashMap::new(),
+                bytes_by_host: HashMap::new(),
+                cache_hits: 0,
+                cache_bytes_saved: 0,
+                stubbed_requests: 0,
             }),
         }
+    }
+
+    pub(crate) fn set_fetch_pause_sender(&self, tx: mpsc::UnboundedSender<Value>) {
+        if let Ok(mut slot) = self.fetch_pause_tx.lock() {
+            *slot = Some(tx);
+        }
+    }
+
+    pub(crate) fn clear_fetch_pause_sender(&self) {
+        if let Ok(mut slot) = self.fetch_pause_tx.lock() {
+            slot.take();
+        }
+    }
+
+    pub(crate) fn record_cache_hit(&self, saved_bytes: u64) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.cache_hits = guard.cache_hits.saturating_add(1);
+            guard.cache_bytes_saved = guard.cache_bytes_saved.saturating_add(saved_bytes);
+        }
+    }
+
+    pub(crate) fn record_stubbed(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.stubbed_requests = guard.stubbed_requests.saturating_add(1);
+        }
+    }
+
+    /// Returns `(bytes_by_type, top_hosts_by_bytes, cache_hits, cache_bytes_saved, stubbed_requests)`.
+    pub fn bandwidth_breakdown(&self) -> BandwidthBreakdown {
+        let Ok(guard) = self.state.lock() else {
+            return (BTreeMap::new(), Vec::new(), 0, 0, 0);
+        };
+        let by_type: BTreeMap<String, u64> = guard
+            .bytes_by_type
+            .iter()
+            .filter(|(_, &b)| b > 0)
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        let mut hosts: Vec<(String, u64)> = guard
+            .bytes_by_host
+            .iter()
+            .filter(|(_, &b)| b > 0)
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        hosts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        hosts.truncate(8);
+        (
+            by_type,
+            hosts,
+            guard.cache_hits,
+            guard.cache_bytes_saved,
+            guard.stubbed_requests,
+        )
     }
 
     pub(crate) fn expect_document(&self) -> Result<oneshot::Receiver<Value>> {
@@ -99,15 +169,36 @@ impl SessionNetworkTracker {
             guard.last_critical_activity = now;
             guard.pending_captures.clear();
             guard.finished_captures.clear();
+            guard.req_meta.clear();
+            guard.bytes_by_type.clear();
+            guard.bytes_by_host.clear();
+            guard.cache_hits = 0;
+            guard.cache_bytes_saved = 0;
+            guard.stubbed_requests = 0;
         }
     }
 
-    fn update(&self, req_id: &str, started: bool, is_critical: bool, encoded_delta: u64) {
+    fn update(
+        &self,
+        req_id: &str,
+        started: bool,
+        is_critical: bool,
+        encoded_delta: u64,
+        meta: Option<(&str, &str)>,
+    ) {
         let now = Instant::now();
         if let Ok(mut guard) = self.state.lock() {
             if started {
                 if guard.in_flight.insert(req_id.to_string()) {
                     guard.request_count = guard.request_count.saturating_add(1);
+                }
+                if let Some((rtype, url)) = meta {
+                    let host = extract_host(url);
+                    if guard.req_meta.len() < 4096 {
+                        guard
+                            .req_meta
+                            .insert(req_id.to_string(), (rtype.to_string(), host));
+                    }
                 }
                 if is_critical && guard.critical_in_flight.insert(req_id.to_string()) {
                     guard.last_critical_activity = now;
@@ -118,6 +209,14 @@ impl SessionNetworkTracker {
                     guard.last_critical_activity = now;
                 }
                 guard.encoded_bytes = guard.encoded_bytes.saturating_add(encoded_delta);
+                if let Some((rtype, host)) = guard.req_meta.remove(req_id) {
+                    if encoded_delta > 0 {
+                        *guard.bytes_by_type.entry(rtype).or_insert(0) += encoded_delta;
+                        if !host.is_empty() {
+                            *guard.bytes_by_host.entry(host).or_insert(0) += encoded_delta;
+                        }
+                    }
+                }
                 if let Some(meta) = guard.pending_captures.remove(req_id) {
                     if guard.finished_captures.len() < 100 {
                         guard.finished_captures.push(meta);
@@ -450,9 +549,23 @@ fn dispatch_network_event(
         return;
     };
     if method == "Fetch.requestPaused" {
-        if let Ok(mut slot) = tracker.document_pause.lock() {
-            if let Some(sender) = slot.take() {
-                let _ = sender.send(val["params"].clone());
+        let params = val["params"].clone();
+        let is_doc = params
+            .get("resourceType")
+            .and_then(Value::as_str)
+            .map(|r| r == "Document")
+            .unwrap_or(false);
+        if is_doc {
+            if let Ok(mut slot) = tracker.document_pause.lock() {
+                if let Some(sender) = slot.take() {
+                    let _ = sender.send(params);
+                    return;
+                }
+            }
+        }
+        if let Ok(slot) = tracker.fetch_pause_tx.lock() {
+            if let Some(tx) = slot.as_ref() {
+                let _ = tx.send(params);
             }
         }
         return;
@@ -476,7 +589,7 @@ fn dispatch_network_event(
             }
             let is_critical = matches!(rtype, "Document" | "Script" | "XHR" | "Fetch")
                 && !is_non_hydration_beacon(url);
-            tracker.update(req_id, true, is_critical, 0);
+            tracker.update(req_id, true, is_critical, 0, Some((rtype, url)));
         }
         "Network.responseReceived" => {
             let rtype = val
@@ -506,13 +619,29 @@ fn dispatch_network_event(
                 .pointer("/params/encodedDataLength")
                 .and_then(|n| n.as_u64())
                 .unwrap_or(0);
-            tracker.update(req_id, false, false, encoded);
+            tracker.update(req_id, false, false, encoded, None);
         }
         "Network.loadingFailed" | "Network.requestServedFromCache" => {
-            tracker.update(req_id, false, false, 0);
+            tracker.update(req_id, false, false, 0, None);
         }
         _ => {}
     }
+}
+
+fn extract_host(url: &str) -> String {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .split(']')
+            .next()
+            .unwrap_or(host_port)
+            .trim_start_matches('[')
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    host.to_ascii_lowercase()
 }
 
 fn is_non_hydration_beacon(url: &str) -> bool {
@@ -538,7 +667,7 @@ fn is_non_hydration_beacon(url: &str) -> bool {
 }
 
 /// Case-insensitive `*` wildcard matcher; falls back to substring matching if pattern has no `*`.
-fn wildcard_match(pattern: &str, text: &str) -> bool {
+pub(crate) fn wildcard_match(pattern: &str, text: &str) -> bool {
     let p = pattern.to_ascii_lowercase();
     let t = text.to_ascii_lowercase();
     if !p.contains('*') {

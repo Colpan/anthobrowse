@@ -1,3 +1,4 @@
+use crate::cache::{AssetCacheConfig, AssetCacheStats, SharedAssetCache};
 use crate::cdp::CdpConnection;
 use crate::proxy::{LocalProxyBridge, UpstreamProxy};
 use crate::session::{dispose_cached_context, CrawlSession, SessionOptions};
@@ -50,6 +51,11 @@ pub struct EngineConfig {
     /// coalescing cross-origin iframes for lower RAM (recommended when crawling untrusted sites
     /// across shared workers).
     pub strict_site_isolation: bool,
+    /// In-memory gzip-compressed shared asset cache size in MiB across all contexts/workers
+    /// (default `64` MiB compressed ≈ ~250 MiB uncompressed; set `0` to disable).
+    pub asset_cache_mb: usize,
+    /// Optional disk directory to persist compressed `.abcache` entries across process restarts.
+    pub asset_cache_dir: Option<PathBuf>,
 }
 
 impl Default for EngineConfig {
@@ -63,6 +69,8 @@ impl Default for EngineConfig {
             max_contexts_per_worker: 4,
             max_cached_contexts: 64,
             strict_site_isolation: false,
+            asset_cache_mb: 64,
+            asset_cache_dir: None,
         }
     }
 }
@@ -161,6 +169,7 @@ pub struct AnthoEngine {
     strict_site_isolation: bool,
     workers: RwLock<Vec<Arc<ShellWorker>>>,
     cached_contexts: Mutex<HashMap<String, CachedContext>>,
+    asset_cache: Option<Arc<SharedAssetCache>>,
     slot_available: Arc<Notify>,
     rr_index: AtomicUsize,
     next_worker_seq: AtomicU64,
@@ -195,6 +204,16 @@ impl AnthoEngine {
             workers.push(Arc::new(w));
         }
 
+        let asset_cache = if cfg.asset_cache_mb > 0 {
+            Some(Arc::new(SharedAssetCache::new(AssetCacheConfig {
+                max_bytes: cfg.asset_cache_mb * 1024 * 1024,
+                disk_dir: cfg.asset_cache_dir,
+                ..Default::default()
+            })))
+        } else {
+            None
+        };
+
         let engine = Arc::new(Self {
             bin_path,
             browser_mode: cfg.browser_mode,
@@ -205,6 +224,7 @@ impl AnthoEngine {
             strict_site_isolation,
             workers: RwLock::new(workers.clone()),
             cached_contexts: Mutex::new(HashMap::new()),
+            asset_cache,
             slot_available: Arc::new(Notify::new()),
             rr_index: AtomicUsize::new(0),
             next_worker_seq: AtomicU64::new(count as u64),
@@ -216,6 +236,10 @@ impl AnthoEngine {
         }
 
         Ok(engine)
+    }
+
+    pub fn asset_cache_stats(&self) -> Option<AssetCacheStats> {
+        self.asset_cache.as_ref().map(|c| c.stats())
     }
 
     pub async fn worker_pids(&self) -> Vec<u32> {
@@ -477,6 +501,7 @@ impl AnthoEngine {
                         false,
                         permit,
                         Some(self.slot_available.clone()),
+                        self.asset_cache.clone(),
                     )
                     .await
                     {
@@ -512,6 +537,7 @@ impl AnthoEngine {
             !cache_context,
             permit,
             Some(self.slot_available.clone()),
+            self.asset_cache.clone(),
         )
         .await
         {
