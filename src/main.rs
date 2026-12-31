@@ -42,7 +42,7 @@ async fn main() -> Result<()> {
             println!("Usage:");
             println!("  anthobrowse setup [--dir <path>] [--force] [--check]");
             println!("  anthobrowse --version");
-            println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--workers 2] [--recycle-every 500] [--max-contexts-per-worker 4] [--js-max-heap-mb 256] [--asset-cache-mb 64] [--asset-cache-dir <path>] [--strict-isolation] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--workers 2] [--recycle-every 500] [--max-contexts-per-worker 4] [--js-max-heap-mb 256] [--asset-cache-mb 64] [--asset-cache-dir <path>] [--asset-cache-disk-mb 512] [--asset-cache-ttl-secs 86400] [--strict-isolation] [--headed] [--display :99] [--chrome-bin <path>]");
             println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--actions] [--force-dynamic] [--flush-timers-ms <ms>] [--dismiss-cookies] [--no-dismiss-cookies] [--expand-clicks <N>] [--accelerate-timers] [--bandwidth-saver] [--asset-cache] [--asset-cache-dir <path>] [--stub-blocked] [--block-analytics] [--block-social-widgets] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--block-private-net] [--strict-isolation] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--viewport-width <px>] [--output-width <px>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
             #[cfg(feature = "decision")]
             println!("  anthobrowse investigate [<url> | --batch <urls.txt>] [--goal <text>] [--check <id=question>]... [--checks-file <checks.json>] [--input <key=value>]... [--extract <prompt>] [--extract-schema <schema.json>] [--extract-model gemini-flash-lite-latest] [--max-steps 6] [--concurrency 4] [--workers 2] [--max-contexts-per-worker 4] [--rpm <N>] [--tpm <N>] [--max-tokens <N>] [--timeout-ms <ms>] [--no-backtrack] [--no-multimodal] [--no-xhr] [--allow-private-net] [--strict-isolation] [--provider gemini] [--model gemini-decision-2] [--proxy <url>] [--out <report.json>] [--jsonl <out.jsonl>] [--resume] [--headed] [--display :99] [--chrome-bin <path>]");
@@ -455,6 +455,8 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
     let mut js_max_old_space_mb = 256u32;
     let mut asset_cache_mb = 64usize;
     let mut asset_cache_dir: Option<std::path::PathBuf> = None;
+    let mut asset_cache_disk_mb = 512usize;
+    let mut asset_cache_ttl_secs = 86_400u64;
     let mut strict_site_isolation = false;
     let mut headed = false;
     let mut display: Option<String> = None;
@@ -495,6 +497,14 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
                 asset_cache_dir = Some(std::path::PathBuf::from(&args[i + 1]));
                 i += 1;
             }
+            "--asset-cache-disk-mb" if i + 1 < args.len() => {
+                asset_cache_disk_mb = args[i + 1].parse().unwrap_or(512);
+                i += 1;
+            }
+            "--asset-cache-ttl-secs" if i + 1 < args.len() => {
+                asset_cache_ttl_secs = args[i + 1].parse().unwrap_or(86_400);
+                i += 1;
+            }
             "--strict-isolation" => strict_site_isolation = true,
             "--headed" => headed = true,
             "--display" if i + 1 < args.len() => {
@@ -525,6 +535,8 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
         strict_site_isolation,
         asset_cache_mb,
         asset_cache_dir,
+        asset_cache_disk_mb,
+        asset_cache_ttl_secs,
         ..Default::default()
     })
     .await?;

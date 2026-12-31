@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::Notify;
 
 /// 43-byte 1x1 transparent GIF (pre-encoded base64 for zero-allocation image stubbing).
 const TRANSPARENT_GIF_1X1_B64: &str = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
@@ -24,6 +27,9 @@ const INTERCOM_JS_STUB_B64: &str =
 const CLARITY_JS_STUB_B64: &str = "d2luZG93LmNsYXJpdHk9d2luZG93LmNsYXJpdHl8fGZ1bmN0aW9uKCl7fTs=";
 /// `{}`
 const EMPTY_JSON_STUB_B64: &str = "e30=";
+/// `<!DOCTYPE html><html><head></head><body></body></html>`
+const EMPTY_HTML_STUB_B64: &str =
+    "PCFET0NUWVBFIGh0bWw+PGh0bWw+PGhlYWQ+PC9oZWFkPjxib2R5PjwvYm9keT48L2h0bWw+";
 
 /// Analytics & session-replay hosts safe to block/stub while keeping `googletagmanager.com/gtm.js`
 /// intact so GTM-injected promos/modals continue to render.
@@ -264,6 +270,12 @@ fn stub_for_resource_type(resource_type: &str, lower_url: &str) -> SyntheticStub
             content_type: "application/json; charset=utf-8",
             body_base64: EMPTY_JSON_STUB_B64,
         }
+    } else if resource_type.eq_ignore_ascii_case("Document") {
+        SyntheticStub {
+            status: 200,
+            content_type: "text/html; charset=utf-8",
+            body_base64: EMPTY_HTML_STUB_B64,
+        }
     } else {
         SyntheticStub {
             status: 200,
@@ -282,6 +294,12 @@ pub struct AssetCacheConfig {
     pub max_entry_bytes: usize,
     /// Optional directory to persist compressed `.abcache` files across process restarts.
     pub disk_dir: Option<PathBuf>,
+    /// Maximum total compressed bytes allowed on disk in `disk_dir` (default `512 MiB`).
+    /// When exceeded, the oldest `.abcache` files are pruned down to 80% of the cap.
+    pub max_disk_bytes: usize,
+    /// Default TTL in seconds when a cacheable response omits `Cache-Control: max-age=...`
+    /// (default `86_400` = 24 hours; explicit `max-age` values are clamped to `[60s, 7d]`).
+    pub default_ttl_secs: u64,
 }
 
 impl Default for AssetCacheConfig {
@@ -290,9 +308,13 @@ impl Default for AssetCacheConfig {
             max_bytes: 64 * 1024 * 1024,
             max_entry_bytes: 2 * 1024 * 1024,
             disk_dir: None,
+            max_disk_bytes: 512 * 1024 * 1024,
+            default_ttl_secs: 86_400,
         }
     }
 }
+
+const MAX_TTL_SECS: u64 = 7 * 86_400;
 
 /// Runtime telemetry snapshot for [`SharedAssetCache`].
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -313,6 +335,9 @@ struct StoredAsset {
     data: Vec<u8>,
     gzip: bool,
     uncompressed_len: usize,
+    /// Unix timestamp (seconds) after which this entry is expired and evicted.
+    #[serde(default)]
+    expires_at_unix: u64,
 }
 
 /// Ready-to-serve asset returned on a cache hit.
@@ -322,6 +347,38 @@ pub struct ResolvedCachedAsset {
     pub headers: Vec<(String, String)>,
     pub body_base64: String,
     pub uncompressed_len: usize,
+}
+
+/// RAII guard for an in-flight cache-miss fetch. Dropping it removes the URL from the in-flight map
+/// and wakes all concurrent sessions waiting on the same asset (even if the fetch errored or closed).
+pub struct InFlightGuard {
+    inflight: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+    url: String,
+    notify: Arc<Notify>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.inflight.lock() {
+            if map
+                .get(&self.url)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.notify))
+            {
+                map.remove(&self.url);
+            }
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+/// Result of looking up a URL with single-flight coalescing across concurrent sessions.
+pub enum CacheLookup {
+    /// Already in cache (RAM or disk) and not expired.
+    Hit(ResolvedCachedAsset),
+    /// Another session is currently fetching this exact URL; await `Notify::notified()` then re-check `get()`.
+    Wait(Arc<Notify>),
+    /// This caller won the claim to fetch the URL from network; drop the guard once `put()` finishes.
+    Fetch(InFlightGuard),
 }
 
 struct LruInner {
@@ -339,6 +396,8 @@ struct LruInner {
 pub struct SharedAssetCache {
     cfg: AssetCacheConfig,
     inner: Mutex<LruInner>,
+    inflight: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+    disk_writes: AtomicU64,
 }
 
 impl SharedAssetCache {
@@ -357,6 +416,8 @@ impl SharedAssetCache {
                 misses: 0,
                 bytes_saved: 0,
             }),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
+            disk_writes: AtomicU64::new(0),
         }
     }
 
@@ -383,24 +444,51 @@ impl SharedAssetCache {
                 if vl.contains("no-store") || vl.contains("private") {
                     return false;
                 }
+                if parse_max_age_secs(&vl) == Some(0) {
+                    return false;
+                }
+            }
+            if kl == "vary" {
+                let vl = v.to_ascii_lowercase();
+                if vl.split(',').any(|tok| {
+                    let t = tok.trim();
+                    t == "*" || t == "cookie" || t == "authorization"
+                }) {
+                    return false;
+                }
             }
         }
         true
     }
 
     /// Looks up `url` in RAM (or optional disk cache), decompressing on hit and recording stats.
+    /// Expired entries (past `expires_at_unix`) are evicted and treated as misses.
     pub fn get(&self, url: &str) -> Option<ResolvedCachedAsset> {
+        let now = now_unix_secs();
         let stored = {
             let mut g = self.inner.lock().ok()?;
-            if let Some(entry) = g.entries.get(url).cloned() {
-                g.hits = g.hits.saturating_add(1);
-                g.bytes_saved = g.bytes_saved.saturating_add(entry.uncompressed_len as u64);
-                // Promote key to most-recently-used.
-                if let Some(pos) = g.order.iter().position(|k| k == url) {
-                    g.order.remove(pos);
+            if let Some(entry) = g.entries.get(url) {
+                if entry.expires_at_unix > 0 && now >= entry.expires_at_unix {
+                    if let Some(old) = g.entries.remove(url) {
+                        g.compressed_bytes = g.compressed_bytes.saturating_sub(old.data.len());
+                        g.uncompressed_bytes =
+                            g.uncompressed_bytes.saturating_sub(old.uncompressed_len);
+                    }
+                    if let Some(pos) = g.order.iter().position(|k| k == url) {
+                        g.order.remove(pos);
+                    }
+                    None
+                } else {
+                    let cloned = entry.clone();
+                    g.hits = g.hits.saturating_add(1);
+                    g.bytes_saved = g.bytes_saved.saturating_add(cloned.uncompressed_len as u64);
+                    // Promote key to most-recently-used.
+                    if let Some(pos) = g.order.iter().position(|k| k == url) {
+                        g.order.remove(pos);
+                    }
+                    g.order.push_back(url.to_string());
+                    Some(cloned)
                 }
-                g.order.push_back(url.to_string());
-                Some(entry)
             } else {
                 None
             }
@@ -410,7 +498,7 @@ impl SharedAssetCache {
             Some(s) => s,
             None => {
                 // Check optional disk cache before recording a miss.
-                if let Some(disk_entry) = self.read_from_disk(url) {
+                if let Some(disk_entry) = self.read_from_disk(url, now) {
                     let resolved = decode_stored_asset(&disk_entry)?;
                     if let Ok(mut g) = self.inner.lock() {
                         g.hits = g.hits.saturating_add(1);
@@ -431,6 +519,31 @@ impl SharedAssetCache {
         decode_stored_asset(&stored)
     }
 
+    /// Looks up `url` with single-flight coalescing across concurrent sessions.
+    pub fn lookup_or_claim(&self, url: &str) -> CacheLookup {
+        if let Some(hit) = self.get(url) {
+            return CacheLookup::Hit(hit);
+        }
+        let Ok(mut map) = self.inflight.lock() else {
+            let notify = Arc::new(Notify::new());
+            return CacheLookup::Fetch(InFlightGuard {
+                inflight: self.inflight.clone(),
+                url: url.to_string(),
+                notify,
+            });
+        };
+        if let Some(existing) = map.get(url) {
+            return CacheLookup::Wait(existing.clone());
+        }
+        let notify = Arc::new(Notify::new());
+        map.insert(url.to_string(), notify.clone());
+        CacheLookup::Fetch(InFlightGuard {
+            inflight: self.inflight.clone(),
+            url: url.to_string(),
+            notify,
+        })
+    }
+
     /// Compresses and inserts a `200 OK` static asset into the shared LRU (and optional disk cache).
     pub fn put(
         &self,
@@ -445,6 +558,8 @@ impl SharedAssetCache {
         {
             return;
         }
+        let ttl_secs = compute_ttl_secs(headers, self.cfg.default_ttl_secs);
+        let expires_at_unix = now_unix_secs().saturating_add(ttl_secs);
         let filtered_headers = filter_cached_headers(headers);
         let already_compressed = is_already_compressed_asset(resource_type, url, &filtered_headers);
         let (data, gzip) = if already_compressed || raw_body.len() < 128 {
@@ -461,6 +576,7 @@ impl SharedAssetCache {
             data,
             gzip,
             uncompressed_len: raw_body.len(),
+            expires_at_unix,
         };
         self.write_to_disk(url, &entry);
         if let Ok(mut g) = self.inner.lock() {
@@ -517,18 +633,23 @@ impl SharedAssetCache {
         let Some(path) = self.disk_path(url) else {
             return;
         };
+        if self.cfg.max_disk_bytes == 0 || entry.data.len() > self.cfg.max_disk_bytes {
+            return;
+        }
         #[derive(Serialize)]
         struct DiskMeta<'a> {
             status: u16,
             headers: &'a [(String, String)],
             gzip: bool,
             uncompressed_len: usize,
+            expires_at_unix: u64,
         }
         let meta = DiskMeta {
             status: entry.status,
             headers: &entry.headers,
             gzip: entry.gzip,
             uncompressed_len: entry.uncompressed_len,
+            expires_at_unix: entry.expires_at_unix,
         };
         let Ok(meta_bytes) = serde_json::to_vec(&meta) else {
             return;
@@ -537,20 +658,24 @@ impl SharedAssetCache {
             return;
         };
         let mut buf = Vec::with_capacity(8 + meta_bytes.len() + entry.data.len());
-        buf.extend_from_slice(b"ABC1");
+        buf.extend_from_slice(b"ABC2");
         buf.extend_from_slice(&meta_len.to_le_bytes());
         buf.extend_from_slice(&meta_bytes);
         buf.extend_from_slice(&entry.data);
         let tmp = path.with_extension("abcache.tmp");
-        if std::fs::write(&tmp, buf).is_ok() {
-            let _ = std::fs::rename(tmp, path);
+        if std::fs::write(&tmp, buf).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+            let writes = self.disk_writes.fetch_add(1, Ordering::Relaxed) + 1;
+            // Prune periodically (or eagerly when cap is small, e.g. in tests).
+            if writes.is_multiple_of(32) || self.cfg.max_disk_bytes <= 1024 * 1024 {
+                self.prune_disk_if_needed();
+            }
         }
     }
 
-    fn read_from_disk(&self, url: &str) -> Option<StoredAsset> {
+    fn read_from_disk(&self, url: &str, now_unix: u64) -> Option<StoredAsset> {
         let path = self.disk_path(url)?;
-        let bytes = std::fs::read(path).ok()?;
-        if bytes.len() < 8 || &bytes[0..4] != b"ABC1" {
+        let bytes = std::fs::read(&path).ok()?;
+        if bytes.len() < 8 || (&bytes[0..4] != b"ABC2" && &bytes[0..4] != b"ABC1") {
             return None;
         }
         let meta_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
@@ -564,16 +689,92 @@ impl SharedAssetCache {
             headers: Vec<(String, String)>,
             gzip: bool,
             uncompressed_len: usize,
+            #[serde(default)]
+            expires_at_unix: u64,
         }
         let meta: DiskMeta = serde_json::from_slice(&bytes[8..payload_start]).ok()?;
+        if meta.expires_at_unix > 0 && now_unix >= meta.expires_at_unix {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
         Some(StoredAsset {
             status: meta.status,
             headers: meta.headers,
             data: bytes[payload_start..].to_vec(),
             gzip: meta.gzip,
             uncompressed_len: meta.uncompressed_len,
+            expires_at_unix: meta.expires_at_unix,
         })
     }
+
+    fn prune_disk_if_needed(&self) {
+        let Some(ref dir) = self.cfg.disk_dir else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+        let mut total: u64 = 0;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("abcache") {
+                continue;
+            }
+            if let Ok(md) = entry.metadata() {
+                let sz = md.len();
+                let mtime = md.modified().unwrap_or(UNIX_EPOCH);
+                total = total.saturating_add(sz);
+                files.push((p, sz, mtime));
+            }
+        }
+        let cap = self.cfg.max_disk_bytes as u64;
+        if total <= cap {
+            return;
+        }
+        // Delete oldest files first down to 80% of cap to avoid thrashing on every write.
+        let target = (cap * 4) / 5;
+        files.sort_by_key(|(_, _, mtime)| *mtime);
+        for (p, sz, _) in files {
+            if total <= target {
+                break;
+            }
+            if std::fs::remove_file(p).is_ok() {
+                total = total.saturating_sub(sz);
+            }
+        }
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn parse_max_age_secs(lower_cc: &str) -> Option<u64> {
+    for part in lower_cc.split(',') {
+        let trimmed = part.trim();
+        if let Some(val) = trimmed.strip_prefix("max-age=") {
+            let digits = val.trim().trim_matches('"');
+            if let Ok(secs) = digits.parse::<u64>() {
+                return Some(secs);
+            }
+        }
+    }
+    None
+}
+
+fn compute_ttl_secs(headers: &[(String, String)], default_ttl: u64) -> u64 {
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("cache-control") {
+            if let Some(secs) = parse_max_age_secs(&v.to_ascii_lowercase()) {
+                return secs.clamp(60, MAX_TTL_SECS);
+            }
+        }
+    }
+    default_ttl.clamp(60, MAX_TTL_SECS)
 }
 
 fn filter_cached_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
@@ -659,6 +860,7 @@ mod tests {
             max_bytes: 512,
             max_entry_bytes: 64 * 1024,
             disk_dir: None,
+            ..Default::default()
         });
         let js_a = "function hello() { return 'hello world'; }\n".repeat(40);
         let headers = vec![
@@ -691,26 +893,26 @@ mod tests {
         assert_eq!(B64.decode(&hit.body_base64).unwrap(), js_a.as_bytes());
         assert_eq!(cache.stats().hits, 1);
 
-        // Private / Set-Cookie responses must never be cached.
-        let priv_headers = vec![
-            (
-                "content-type".to_string(),
-                "application/javascript".to_string(),
-            ),
-            ("set-cookie".to_string(), "sid=secret".to_string()),
-        ];
-        cache.put(
-            "https://cdn.example.com/private.js",
-            "Script",
-            200,
-            &priv_headers,
-            js_a.as_bytes(),
-        );
-        assert!(cache.get("https://cdn.example.com/private.js").is_none());
+        // Private / Set-Cookie / Vary: Cookie / max-age=0 responses must never be cached.
+        for bad_headers in [
+            vec![("set-cookie".to_string(), "sid=secret".to_string())],
+            vec![("vary".to_string(), "Accept-Encoding, Cookie".to_string())],
+            vec![("vary".to_string(), "Authorization".to_string())],
+            vec![("cache-control".to_string(), "public, max-age=0".to_string())],
+        ] {
+            cache.put(
+                "https://cdn.example.com/private.js",
+                "Script",
+                200,
+                &bad_headers,
+                js_a.as_bytes(),
+            );
+            assert!(cache.get("https://cdn.example.com/private.js").is_none());
+        }
     }
 
     #[test]
-    fn shared_cache_persists_compressed_entries_to_disk() {
+    fn shared_cache_persists_compressed_entries_to_disk_and_prunes_cap() {
         let dir = std::env::temp_dir().join(format!("ab-cache-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let css = ".card { display: flex; padding: 16px; color: #222; }\n".repeat(30);
@@ -720,6 +922,8 @@ mod tests {
                 max_bytes: 1024 * 1024,
                 max_entry_bytes: 1024 * 1024,
                 disk_dir: Some(dir.clone()),
+                max_disk_bytes: 1024 * 1024,
+                default_ttl_secs: 3600,
             });
             c1.put(
                 "https://cdn.example.com/app.css",
@@ -734,16 +938,82 @@ mod tests {
             max_bytes: 1024 * 1024,
             max_entry_bytes: 1024 * 1024,
             disk_dir: Some(dir.clone()),
+            max_disk_bytes: 1024 * 1024,
+            default_ttl_secs: 3600,
         });
         let hit = c2
             .get("https://cdn.example.com/app.css")
             .expect("disk cache hit");
         assert_eq!(B64.decode(&hit.body_base64).unwrap(), css.as_bytes());
+
+        // Enforce a tiny disk cap so older `.abcache` files are pruned automatically.
+        let c3 = SharedAssetCache::new(AssetCacheConfig {
+            max_bytes: 1024 * 1024,
+            max_entry_bytes: 1024 * 1024,
+            disk_dir: Some(dir.clone()),
+            max_disk_bytes: 500,
+            default_ttl_secs: 3600,
+        });
+        for idx in 0..6 {
+            let body = format!("/* unique bundle {idx} */ ") + &css;
+            c3.put(
+                &format!("https://cdn.example.com/b{idx}.css"),
+                "Stylesheet",
+                200,
+                &headers,
+                body.as_bytes(),
+            );
+        }
+        let disk_total: u64 = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+            .sum();
+        assert!(
+            disk_total <= 500,
+            "expected disk pruning to enforce 500B cap, got {disk_total}B"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn shared_cache_single_flight_coalesces_concurrent_cold_fetches() {
+        let cache = Arc::new(SharedAssetCache::new(AssetCacheConfig::default()));
+        let url = "https://cdn.example.com/vendor.js";
+        let guard = match cache.lookup_or_claim(url) {
+            CacheLookup::Fetch(g) => g,
+            _ => panic!("expected first caller to win Fetch claim"),
+        };
+        let waiter = match cache.lookup_or_claim(url) {
+            CacheLookup::Wait(n) => n,
+            _ => panic!("expected second concurrent caller to Wait"),
+        };
+        let c_bg = cache.clone();
+        let wait_task = tokio::spawn(async move {
+            waiter.notified().await;
+            c_bg.get(url)
+        });
+        tokio::task::yield_now().await;
+        cache.put(
+            url,
+            "Script",
+            200,
+            &[(
+                "content-type".to_string(),
+                "application/javascript".to_string(),
+            )],
+            b"window.__VENDOR__=1;",
+        );
+        drop(guard);
+        let hit = wait_task.await.unwrap().expect("waiter should see hit");
+        assert_eq!(
+            B64.decode(&hit.body_base64).unwrap(),
+            b"window.__VENDOR__=1;"
+        );
+    }
+
     #[test]
-    fn tiered_stubbing_keeps_gtm_and_stubs_analytics_social_and_extensionless_images() {
+    fn tiered_stubbing_keeps_gtm_and_stubs_analytics_social_iframes_and_extensionless_images() {
         let policy = StubPolicy {
             stub_images: true,
             stub_video: true,
@@ -785,6 +1055,15 @@ mod tests {
             match_synthetic_stub(&policy, "Script", "https://widget.intercom.io/widget/abc")
                 .is_some()
         );
+        // 3rd-party social/tour/map iframes get an empty HTML stub.
+        let iframe_stub = match_synthetic_stub(
+            &policy,
+            "Document",
+            "https://www.youtube.com/embed/dQw4w9WgXcQ",
+        )
+        .expect("youtube iframe stub");
+        assert_eq!(iframe_stub.content_type, "text/html; charset=utf-8");
+        assert_eq!(iframe_stub.body_base64, EMPTY_HTML_STUB_B64);
         // Extensionless CDN images are caught by resourceType == Image!
         assert_eq!(
             match_synthetic_stub(

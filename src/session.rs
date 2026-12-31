@@ -1,4 +1,6 @@
-use crate::cache::{match_synthetic_stub, SharedAssetCache, StubPolicy};
+use crate::cache::{
+    match_synthetic_stub, CacheLookup, InFlightGuard, SharedAssetCache, StubPolicy,
+};
 use crate::cdp::SessionNetworkTracker;
 use crate::engine::{CachedContextGuard, ShellWorker};
 use crate::proxy::{LocalProxyBridge, ProxyStatsSnapshot, UpstreamProxy};
@@ -14,7 +16,7 @@ use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -639,6 +641,9 @@ impl CrawlSession {
         let net_tracker = worker
             .cdp
             .register_network_tracker(&session_id, opts.capture_url_patterns);
+        // In Chromium CDP, the top-level page's main frameId equals its targetId; seeding it
+        // immediately guarantees subframe Document stubbing never races `Page.navigate`.
+        net_tracker.set_main_frame_id(&target_id);
 
         worker
             .cdp
@@ -830,7 +835,7 @@ impl CrawlSession {
         let cache_active = self.use_shared_cache && self.asset_cache.is_some();
 
         let mut patterns: Vec<Value> = Vec::new();
-        if include_document {
+        if include_document || (stub_any && has_url_rules) {
             patterns.push(json!({
                 "resourceType": "Document",
                 "requestStage": "Request"
@@ -3315,12 +3320,15 @@ fn spawn_fetch_interceptor(
     mut rx: mpsc::UnboundedReceiver<Value>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let inflight_guards: Arc<Mutex<HashMap<String, InFlightGuard>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         while let Some(params) = rx.recv().await {
             let cdp = cdp.clone();
             let sid = session_id.clone();
             let net_tracker = net_tracker.clone();
             let cache = cache.clone();
             let stub_policy = stub_policy.clone();
+            let inflight_guards = inflight_guards.clone();
             tokio::spawn(async move {
                 let Some(request_id) = params.get("requestId").and_then(Value::as_str) else {
                     return;
@@ -3337,6 +3345,8 @@ fn spawn_fetch_interceptor(
                     .get("resourceType")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                let network_id = params.get("networkId").and_then(Value::as_str);
+                let guard_key = network_id.unwrap_or(url).to_string();
                 let is_response_stage = params.get("responseStatusCode").is_some()
                     || params.get("responseErrorReason").is_some();
 
@@ -3396,6 +3406,11 @@ fn spawn_fetch_interceptor(
                             }
                         }
                     }
+                    // Release any single-flight guard after populating the cache so concurrent
+                    // tabs waiting on this URL immediately read the freshly cached entry.
+                    if let Ok(mut m) = inflight_guards.lock() {
+                        m.remove(&guard_key);
+                    }
                     let _ = cdp
                         .call_timeout(
                             "Fetch.continueResponse",
@@ -3407,13 +3422,25 @@ fn spawn_fetch_interceptor(
                     return;
                 }
 
-                let network_id = params.get("networkId").and_then(Value::as_str);
-
                 // Request stage: 1) Check synthetic 200 OK stubbing first.
-                let stub = stub_policy
-                    .lock()
-                    .ok()
-                    .and_then(|p| match_synthetic_stub(&p, resource_type, url));
+                // Never stub top-level main-frame Document navigations — only nested 3rd-party iframes.
+                let allow_stub = if resource_type.eq_ignore_ascii_case("Document") {
+                    let frame_id = params.get("frameId").and_then(Value::as_str).unwrap_or("");
+                    net_tracker
+                        .main_frame_id()
+                        .as_deref()
+                        .is_some_and(|mf| !mf.is_empty() && mf != frame_id)
+                } else {
+                    true
+                };
+                let stub = if allow_stub {
+                    stub_policy
+                        .lock()
+                        .ok()
+                        .and_then(|p| match_synthetic_stub(&p, resource_type, url))
+                } else {
+                    None
+                };
                 if let Some(stub) = stub {
                     net_tracker.record_stubbed(network_id);
                     let resp = json!({
@@ -3437,12 +3464,30 @@ fn spawn_fetch_interceptor(
                     return;
                 }
 
-                // Request stage: 2) Check compressed cross-session SharedAssetCache.
+                // Request stage: 2) Check compressed cross-session SharedAssetCache with
+                // single-flight coalescing across concurrent sessions.
+                let mut claimed_fetch = false;
                 if method.eq_ignore_ascii_case("GET")
                     && matches!(resource_type, "Script" | "Stylesheet" | "Font")
                 {
                     if let Some(ref shared) = cache {
-                        if let Some(hit) = shared.get(url) {
+                        let resolved_hit = match shared.lookup_or_claim(url) {
+                            CacheLookup::Hit(hit) => Some(hit),
+                            CacheLookup::Wait(notify) => {
+                                let _ =
+                                    tokio::time::timeout(Duration::from_secs(5), notify.notified())
+                                        .await;
+                                shared.get(url)
+                            }
+                            CacheLookup::Fetch(guard) => {
+                                if let Ok(mut m) = inflight_guards.lock() {
+                                    m.insert(guard_key.clone(), guard);
+                                }
+                                claimed_fetch = true;
+                                None
+                            }
+                        };
+                        if let Some(hit) = resolved_hit {
                             net_tracker.record_cache_hit(network_id, hit.uncompressed_len as u64);
                             let response_headers: Vec<Value> = hit
                                 .headers
@@ -3477,14 +3522,21 @@ fn spawn_fetch_interceptor(
                 if want_response_capture {
                     cont_params["interceptResponse"] = Value::Bool(true);
                 }
-                let _ = cdp
+                if cdp
                     .call_timeout(
                         "Fetch.continueRequest",
                         cont_params,
                         Some(&sid),
                         Duration::from_secs(5),
                     )
-                    .await;
+                    .await
+                    .is_err()
+                    && claimed_fetch
+                {
+                    if let Ok(mut m) = inflight_guards.lock() {
+                        m.remove(&guard_key);
+                    }
+                }
             });
         }
     })

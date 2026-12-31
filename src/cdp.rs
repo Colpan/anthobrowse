@@ -163,6 +163,10 @@ impl SessionNetworkTracker {
         }
     }
 
+    pub fn main_frame_id(&self) -> Option<String> {
+        self.state.lock().ok().and_then(|g| g.main_frame_id.clone())
+    }
+
     pub fn reset_navigation_metrics(&self) {
         let now = Instant::now();
         if let Ok(mut guard) = self.state.lock() {

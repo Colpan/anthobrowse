@@ -1455,23 +1455,33 @@ async fn verify_real_world_fixes(
         bail!("Expected expand_dynamic_disclosures to skip false-positive controls (bad_click={bad_click:?}, path={stayed_path})");
     }
 
-    // 10) Compressed cross-session SharedAssetCache + synthetic 200 OK stubbing + bandwidth telemetry:
-    //     Two completely separate isolated BrowserContexts crawl `/bandwidth-demo`.
-    //     - `/img-cdn?id=hero` (extensionless Image) and `/analytics-stub.js` are synthetically
-    //       stubbed with 200 OK (0 server hits!).
-    //     - `/shared-bundle.js` is fetched once in session 1, gzip-compressed in SharedAssetCache,
-    //       and served from cache in session 2 (server hit count == 1 across 2 isolated contexts).
+    // 10) Compressed cross-session SharedAssetCache + single-flight coalescing + synthetic 200 OK
+    //     stubbing (extensionless images, analytics scripts, and 3rd-party iframes) + wire telemetry:
+    //     Two completely separate isolated BrowserContexts crawl `/bandwidth-demo` CONCURRENTLY on
+    //     a cold cache:
+    //     - `/img-cdn?id=hero`, `/analytics-stub.js`, and `/blocked-widget-iframe` (subframe Document)
+    //       are synthetically stubbed with 200 OK (0 server hits!).
+    //     - `/shared-bundle.js` (120ms server delay) is coalesced via single-flight so the server
+    //       only sees 1 request across both concurrent isolated contexts, then a 3rd sequential
+    //       session also hits cache (still 1 server hit across 3 isolated sessions).
     let bw_opts = || SessionOptions {
         use_shared_cache: true,
         stub_blocked_resources: true,
         block_analytics_keep_gtm: true,
         block_social_and_widgets: true,
-        extra_blocked_urls: vec!["*analytics-stub.js*".to_string()],
+        extra_blocked_urls: vec![
+            "*analytics-stub.js*".to_string(),
+            "*blocked-widget-iframe*".to_string(),
+        ],
         ..Default::default()
     };
-    let bw1 = engine.new_session(bw_opts()).await?;
-    bw1.goto_ready(&format!("{base_url}/bandwidth-demo"), None, None)
-        .await?;
+    let bw_url = format!("{base_url}/bandwidth-demo");
+    let (bw1, bw2) =
+        tokio::try_join!(engine.new_session(bw_opts()), engine.new_session(bw_opts()))?;
+    tokio::try_join!(
+        bw1.goto_ready(&bw_url, None, None),
+        bw2.goto_ready(&bw_url, None, None)
+    )?;
     let bw1_out = bw1
         .evaluate("document.getElementById('bundle-out').textContent")
         .await?
@@ -1484,11 +1494,6 @@ async fn verify_real_world_fixes(
         .as_u64()
         .unwrap_or(0);
     let bw1_tel = bw1.telemetry();
-    bw1.close().await?;
-
-    let bw2 = engine.new_session(bw_opts()).await?;
-    bw2.goto_ready(&format!("{base_url}/bandwidth-demo"), None, None)
-        .await?;
     let bw2_out = bw2
         .evaluate("document.getElementById('bundle-out').textContent")
         .await?
@@ -1501,11 +1506,18 @@ async fn verify_real_world_fixes(
         .as_bool()
         .unwrap_or(true);
     let bw2_tel = bw2.telemetry();
+    bw1.close().await?;
     bw2.close().await?;
+
+    let bw3 = engine.new_session(bw_opts()).await?;
+    bw3.goto_ready(&bw_url, None, None).await?;
+    let bw3_tel = bw3.telemetry();
+    bw3.close().await?;
 
     let bundle_hits = server.shared_bundle_hits.load(Ordering::Relaxed);
     let cdn_img_hits = server.cdn_img_hits.load(Ordering::Relaxed);
     let ana_hits = server.analytics_stub_hits.load(Ordering::Relaxed);
+    let iframe_hits = server.blocked_iframe_hits.load(Ordering::Relaxed);
     let cache_stats = engine
         .asset_cache_stats()
         .context("Expected SharedAssetCache to be active on engine")?;
@@ -1519,14 +1531,17 @@ async fn verify_real_world_fixes(
     if bw2_analytics {
         bail!("Expected /analytics-stub.js to be stubbed without running real analytics code");
     }
-    if cdn_img_hits != 0 || ana_hits != 0 {
-        bail!("Expected 0 server hits for stubbed image & analytics, got img={cdn_img_hits}, analytics={ana_hits}");
+    if cdn_img_hits != 0 || ana_hits != 0 || iframe_hits != 0 {
+        bail!("Expected 0 server hits for stubbed image/analytics/iframe, got img={cdn_img_hits}, analytics={ana_hits}, iframe={iframe_hits}");
     }
     if bundle_hits != 1 {
-        bail!("Expected /shared-bundle.js to hit server exactly once across 2 isolated sessions, got {bundle_hits}");
+        bail!("Expected /shared-bundle.js to hit server exactly once across 2 concurrent + 1 warm isolated sessions, got {bundle_hits}");
     }
-    if bw2_tel.cache_hits < 1 || bw2_tel.cache_bytes_saved == 0 || bw2_tel.stubbed_requests < 2 {
-        bail!("Unexpected session 2 cache/stub telemetry: {bw2_tel:?}");
+    if bw3_tel.cache_hits < 1 || bw3_tel.cache_bytes_saved == 0 || bw3_tel.stubbed_requests < 3 {
+        bail!("Unexpected session 3 cache/stub telemetry: {bw3_tel:?}");
+    }
+    if (bw1_tel.cache_hits + bw2_tel.cache_hits) < 1 {
+        bail!("Expected single-flight coalescing cache hit across concurrent sessions: bw1={bw1_tel:?}, bw2={bw2_tel:?}");
     }
     if bw1_tel.bytes_by_type.is_empty() || bw1_tel.top_hosts_by_bytes.is_empty() {
         bail!("Expected per-type and top-host bandwidth telemetry to be populated: {bw1_tel:?}");
@@ -1538,7 +1553,7 @@ async fn verify_real_world_fixes(
     }
 
     println!(
-        "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok | deferred popovers + click settle ok ({def_ms}ms) | stacked-overlay + fixed-escape + anim-settle ok ({edge_ms}ms) | cookie-dismiss + monotonic dynamic-disclosures ok | shared-cache + 200-stubbing ok (1/2 bundle hits, 0 img/analytics hits, {}B -> {}B gzip)",
+        "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok | deferred popovers + click settle ok ({def_ms}ms) | stacked-overlay + fixed-escape + anim-settle ok ({edge_ms}ms) | cookie-dismiss + monotonic dynamic-disclosures ok | shared-cache + single-flight + 200-stubbing ok (1/3 bundle hits, 0 img/analytics/iframe hits, {}B -> {}B gzip)",
         cache_stats.uncompressed_bytes,
         cache_stats.compressed_bytes
     );

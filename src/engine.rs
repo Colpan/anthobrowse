@@ -56,6 +56,10 @@ pub struct EngineConfig {
     pub asset_cache_mb: usize,
     /// Optional disk directory to persist compressed `.abcache` entries across process restarts.
     pub asset_cache_dir: Option<PathBuf>,
+    /// Maximum disk space in MiB for persisted `.abcache` files (default `512`).
+    pub asset_cache_disk_mb: usize,
+    /// Default TTL in seconds for cached static assets without `Cache-Control: max-age` (default `86_400` = 24h).
+    pub asset_cache_ttl_secs: u64,
 }
 
 impl Default for EngineConfig {
@@ -71,6 +75,8 @@ impl Default for EngineConfig {
             strict_site_isolation: false,
             asset_cache_mb: 64,
             asset_cache_dir: None,
+            asset_cache_disk_mb: 512,
+            asset_cache_ttl_secs: 86_400,
         }
     }
 }
@@ -208,6 +214,8 @@ impl AnthoEngine {
             Some(Arc::new(SharedAssetCache::new(AssetCacheConfig {
                 max_bytes: cfg.asset_cache_mb * 1024 * 1024,
                 disk_dir: cfg.asset_cache_dir,
+                max_disk_bytes: cfg.asset_cache_disk_mb.saturating_mul(1024 * 1024),
+                default_ttl_secs: cfg.asset_cache_ttl_secs,
                 ..Default::default()
             })))
         } else {

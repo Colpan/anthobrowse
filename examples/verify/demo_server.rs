@@ -17,6 +17,7 @@ pub struct VerifyServer {
     pub shared_bundle_hits: Arc<AtomicU64>,
     pub cdn_img_hits: Arc<AtomicU64>,
     pub analytics_stub_hits: Arc<AtomicU64>,
+    pub blocked_iframe_hits: Arc<AtomicU64>,
 }
 
 impl VerifyServer {
@@ -29,12 +30,14 @@ impl VerifyServer {
         let shared_bundle_hits = Arc::new(AtomicU64::new(0));
         let cdn_img_hits = Arc::new(AtomicU64::new(0));
         let analytics_stub_hits = Arc::new(AtomicU64::new(0));
+        let blocked_iframe_hits = Arc::new(AtomicU64::new(0));
         let top_c = top_image_hits.clone();
         let deep_c = deep_image_hits.clone();
         let pref_c = prefetched_page_hits.clone();
         let bundle_c = shared_bundle_hits.clone();
         let img_c = cdn_img_hits.clone();
         let ana_c = analytics_stub_hits.clone();
+        let ifr_c = blocked_iframe_hits.clone();
 
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -44,8 +47,9 @@ impl VerifyServer {
                 let bc = bundle_c.clone();
                 let ic = img_c.clone();
                 let ac = ana_c.clone();
+                let fc = ifr_c.clone();
                 tokio::spawn(async move {
-                    let _ = serve_conn(stream, tc, dc, pc, bc, ic, ac).await;
+                    let _ = serve_conn(stream, tc, dc, pc, bc, ic, ac, fc).await;
                 });
             }
         });
@@ -58,6 +62,7 @@ impl VerifyServer {
             shared_bundle_hits,
             cdn_img_hits,
             analytics_stub_hits,
+            blocked_iframe_hits,
         })
     }
 
@@ -246,6 +251,7 @@ pub async fn start_mock_socks5_proxy(
     Ok((addr, hits))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_conn(
     mut stream: TcpStream,
     top_img_counter: Arc<AtomicU64>,
@@ -254,6 +260,7 @@ async fn serve_conn(
     shared_bundle_counter: Arc<AtomicU64>,
     cdn_img_counter: Arc<AtomicU64>,
     analytics_stub_counter: Arc<AtomicU64>,
+    blocked_iframe_counter: Arc<AtomicU64>,
 ) -> Result<()> {
     let mut buf = [0u8; 8192];
     let n = stream.read(&mut buf).await?;
@@ -285,6 +292,7 @@ async fn serve_conn(
                 <h1>Bandwidth Saver Demo</h1>
                 <div id="bundle-out">pending</div>
                 <img id="cdn-hero" src="/img-cdn?id=hero" width="200" height="120" alt="hero"/>
+                <iframe id="widget-frame" src="/blocked-widget-iframe" width="300" height="150"></iframe>
                 <script>
                     if (window.__SHARED_BUNDLE_READY__) {
                         document.getElementById('bundle-out').textContent = 'BUNDLE_OK:' + window.__SHARED_BUNDLE_VERSION__;
@@ -293,8 +301,20 @@ async fn serve_conn(
             </body></html>"#;
             write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", None, doc).await?;
         }
+        "/blocked-widget-iframe" => {
+            blocked_iframe_counter.fetch_add(1, Ordering::Relaxed);
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                None,
+                b"<!DOCTYPE html><html><body>HEAVY_WIDGET_IFRAME_LOADED</body></html>",
+            )
+            .await?;
+        }
         "/shared-bundle.js" => {
             shared_bundle_counter.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
             let mut body = String::from(
                 "window.__SHARED_BUNDLE_READY__ = true; window.__SHARED_BUNDLE_VERSION__ = 'v1';\n",
             );
