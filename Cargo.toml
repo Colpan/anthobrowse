@@ -1,6 +1,6 @@
 [package]
 name = "anthobrowse"
-version = "0.3.5"
+version = "0.3.6"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Colpan/anthobrowse"
@@ -20,6 +20,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 png = "0.17"
 jpeg-encoder = "0.6"
 anyhow = "1"

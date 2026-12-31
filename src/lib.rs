@@ -1,4 +1,5 @@
 pub mod action_probe;
+pub mod cache;
 pub mod cdp;
 pub mod daemon;
 #[cfg(feature = "decision")]
@@ -16,6 +17,7 @@ pub use action_probe::{
     merge_scrolled_views, ActionItem, ActionKind, ActionProbeOptions, ActionSnapshot,
     ExtractedSignals,
 };
+pub use cache::{AssetCacheConfig, AssetCacheStats, SharedAssetCache, StubPolicy, SyntheticStub};
 #[cfg(unix)]
 pub use daemon::serve_unix;
 pub use daemon::{
