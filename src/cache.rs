@@ -99,10 +99,15 @@ const SOCIAL_AND_WIDGET_SUBSTRINGS: &[&str] = &[
     "client.crisp.chat",
     "cdn.livechatinc.com",
     "embed.tawk.to",
+    "cdn.eliseai.com",
+    "meetelise.com",
+    "cdn.userway.org",
+    "acsbapp.com",
     "my.matterport.com",
     "static.matterport.com",
     "api.mapbox.com",
     "tiles.mapbox.com",
+    "maps.googleapis.com/maps/api/js",
     "maps.googleapis.com/maps/vt",
     "maps.gstatic.com/mapfiles",
     "khms0.googleapis.com",
@@ -512,18 +517,62 @@ impl SharedAssetCache {
         let Some(path) = self.disk_path(url) else {
             return;
         };
-        if let Ok(bytes) = serde_json::to_vec(entry) {
-            let tmp = path.with_extension("abcache.tmp");
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(tmp, path);
-            }
+        #[derive(Serialize)]
+        struct DiskMeta<'a> {
+            status: u16,
+            headers: &'a [(String, String)],
+            gzip: bool,
+            uncompressed_len: usize,
+        }
+        let meta = DiskMeta {
+            status: entry.status,
+            headers: &entry.headers,
+            gzip: entry.gzip,
+            uncompressed_len: entry.uncompressed_len,
+        };
+        let Ok(meta_bytes) = serde_json::to_vec(&meta) else {
+            return;
+        };
+        let Ok(meta_len) = u32::try_from(meta_bytes.len()) else {
+            return;
+        };
+        let mut buf = Vec::with_capacity(8 + meta_bytes.len() + entry.data.len());
+        buf.extend_from_slice(b"ABC1");
+        buf.extend_from_slice(&meta_len.to_le_bytes());
+        buf.extend_from_slice(&meta_bytes);
+        buf.extend_from_slice(&entry.data);
+        let tmp = path.with_extension("abcache.tmp");
+        if std::fs::write(&tmp, buf).is_ok() {
+            let _ = std::fs::rename(tmp, path);
         }
     }
 
     fn read_from_disk(&self, url: &str) -> Option<StoredAsset> {
         let path = self.disk_path(url)?;
         let bytes = std::fs::read(path).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        if bytes.len() < 8 || &bytes[0..4] != b"ABC1" {
+            return None;
+        }
+        let meta_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        let payload_start = 8usize.checked_add(meta_len)?;
+        if payload_start > bytes.len() {
+            return None;
+        }
+        #[derive(Deserialize)]
+        struct DiskMeta {
+            status: u16,
+            headers: Vec<(String, String)>,
+            gzip: bool,
+            uncompressed_len: usize,
+        }
+        let meta: DiskMeta = serde_json::from_slice(&bytes[8..payload_start]).ok()?;
+        Some(StoredAsset {
+            status: meta.status,
+            headers: meta.headers,
+            data: bytes[payload_start..].to_vec(),
+            gzip: meta.gzip,
+            uncompressed_len: meta.uncompressed_len,
+        })
     }
 }
 

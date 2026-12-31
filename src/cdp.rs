@@ -41,6 +41,7 @@ struct TrackerState {
     cache_hits: u64,
     cache_bytes_saved: u64,
     stubbed_requests: u64,
+    local_fulfilled: HashSet<String>,
 }
 
 pub struct SessionNetworkTracker {
@@ -75,6 +76,7 @@ impl SessionNetworkTracker {
                 cache_hits: 0,
                 cache_bytes_saved: 0,
                 stubbed_requests: 0,
+                local_fulfilled: HashSet::new(),
             }),
         }
     }
@@ -91,16 +93,22 @@ impl SessionNetworkTracker {
         }
     }
 
-    pub(crate) fn record_cache_hit(&self, saved_bytes: u64) {
+    pub(crate) fn record_cache_hit(&self, network_id: Option<&str>, saved_bytes: u64) {
         if let Ok(mut guard) = self.state.lock() {
             guard.cache_hits = guard.cache_hits.saturating_add(1);
             guard.cache_bytes_saved = guard.cache_bytes_saved.saturating_add(saved_bytes);
+            if let Some(nid) = network_id {
+                guard.local_fulfilled.insert(nid.to_string());
+            }
         }
     }
 
-    pub(crate) fn record_stubbed(&self) {
+    pub(crate) fn record_stubbed(&self, network_id: Option<&str>) {
         if let Ok(mut guard) = self.state.lock() {
             guard.stubbed_requests = guard.stubbed_requests.saturating_add(1);
+            if let Some(nid) = network_id {
+                guard.local_fulfilled.insert(nid.to_string());
+            }
         }
     }
 
@@ -175,6 +183,7 @@ impl SessionNetworkTracker {
             guard.cache_hits = 0;
             guard.cache_bytes_saved = 0;
             guard.stubbed_requests = 0;
+            guard.local_fulfilled.clear();
         }
     }
 
@@ -208,12 +217,14 @@ impl SessionNetworkTracker {
                 if guard.critical_in_flight.remove(req_id) {
                     guard.last_critical_activity = now;
                 }
-                guard.encoded_bytes = guard.encoded_bytes.saturating_add(encoded_delta);
+                let was_local = guard.local_fulfilled.remove(req_id);
+                let wire_delta = if was_local { 0 } else { encoded_delta };
+                guard.encoded_bytes = guard.encoded_bytes.saturating_add(wire_delta);
                 if let Some((rtype, host)) = guard.req_meta.remove(req_id) {
-                    if encoded_delta > 0 {
-                        *guard.bytes_by_type.entry(rtype).or_insert(0) += encoded_delta;
+                    if wire_delta > 0 {
+                        *guard.bytes_by_type.entry(rtype).or_insert(0) += wire_delta;
                         if !host.is_empty() {
-                            *guard.bytes_by_host.entry(host).or_insert(0) += encoded_delta;
+                            *guard.bytes_by_host.entry(host).or_insert(0) += wire_delta;
                         }
                     }
                 }

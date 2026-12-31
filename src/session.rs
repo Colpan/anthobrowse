@@ -3407,12 +3407,15 @@ fn spawn_fetch_interceptor(
                     return;
                 }
 
+                let network_id = params.get("networkId").and_then(Value::as_str);
+
                 // Request stage: 1) Check synthetic 200 OK stubbing first.
                 let stub = stub_policy
                     .lock()
                     .ok()
                     .and_then(|p| match_synthetic_stub(&p, resource_type, url));
                 if let Some(stub) = stub {
+                    net_tracker.record_stubbed(network_id);
                     let resp = json!({
                         "requestId": request_id,
                         "responseCode": stub.status,
@@ -3423,18 +3426,14 @@ fn spawn_fetch_interceptor(
                         ],
                         "body": stub.body_base64,
                     });
-                    if cdp
+                    let _ = cdp
                         .call_timeout(
                             "Fetch.fulfillRequest",
                             resp,
                             Some(&sid),
                             Duration::from_secs(5),
                         )
-                        .await
-                        .is_ok()
-                    {
-                        net_tracker.record_stubbed();
-                    }
+                        .await;
                     return;
                 }
 
@@ -3444,6 +3443,7 @@ fn spawn_fetch_interceptor(
                 {
                     if let Some(ref shared) = cache {
                         if let Some(hit) = shared.get(url) {
+                            net_tracker.record_cache_hit(network_id, hit.uncompressed_len as u64);
                             let response_headers: Vec<Value> = hit
                                 .headers
                                 .iter()
@@ -3455,18 +3455,14 @@ fn spawn_fetch_interceptor(
                                 "responseHeaders": response_headers,
                                 "body": hit.body_base64,
                             });
-                            if cdp
+                            let _ = cdp
                                 .call_timeout(
                                     "Fetch.fulfillRequest",
                                     resp,
                                     Some(&sid),
                                     Duration::from_secs(5),
                                 )
-                                .await
-                                .is_ok()
-                            {
-                                net_tracker.record_cache_hit(hit.uncompressed_len as u64);
-                            }
+                                .await;
                             return;
                         }
                     }
