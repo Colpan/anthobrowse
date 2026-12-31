@@ -70,6 +70,7 @@ const ANALYTICS_KEEP_GTM_SUBSTRINGS: &[&str] = &[
     "pardot.com",
     "demdex.net",
     "omtrdc.net",
+    "posthog.com",
 ];
 
 /// Social media pixels/embeds and heavy third-party chat, 3D tour, and map SDKs.
@@ -107,6 +108,7 @@ const SOCIAL_AND_WIDGET_SUBSTRINGS: &[&str] = &[
     "embed.tawk.to",
     "cdn.eliseai.com",
     "meetelise.com",
+    "sierra.chat",
     "cdn.userway.org",
     "acsbapp.com",
     "my.matterport.com",
