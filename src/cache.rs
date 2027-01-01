@@ -317,12 +317,17 @@ impl Default for AssetCacheConfig {
 }
 
 const MAX_TTL_SECS: u64 = 7 * 86_400;
+const L1_MAX_ENTRIES: usize = 32;
+const L1_MAX_BYTES: usize = 16 * 1024 * 1024;
+const L1_MAX_ENTRY_BYTES: usize = 1024 * 1024;
 
 /// Runtime telemetry snapshot for [`SharedAssetCache`].
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AssetCacheStats {
     pub entries: usize,
     pub hits: u64,
+    #[serde(default)]
+    pub l1_hits: u64,
     pub misses: u64,
     pub compressed_bytes: u64,
     pub uncompressed_bytes: u64,
@@ -347,8 +352,16 @@ struct StoredAsset {
 pub struct ResolvedCachedAsset {
     pub status: u16,
     pub headers: Vec<(String, String)>,
-    pub body_base64: String,
+    /// Pre-Base64'd response body wrapped in `Arc` so hot L1 hits are zero-copy.
+    pub body_base64: Arc<String>,
     pub uncompressed_len: usize,
+}
+
+#[derive(Clone, Debug)]
+struct L1Entry {
+    asset: ResolvedCachedAsset,
+    expires_at_unix: u64,
+    approx_bytes: usize,
 }
 
 /// RAII guard for an in-flight cache-miss fetch. Dropping it removes the URL from the in-flight map
@@ -384,6 +397,12 @@ pub enum CacheLookup {
 }
 
 struct LruInner {
+    /// Hot L1 tier: pre-Base64'd `Arc<String>` entries for zero-decompression repeat hits.
+    l1_entries: HashMap<String, L1Entry>,
+    l1_order: VecDeque<String>,
+    l1_bytes: usize,
+    l1_hits: u64,
+    /// L2 tier: gzip-compressed RAM LRU.
     entries: HashMap<String, StoredAsset>,
     order: VecDeque<String>,
     compressed_bytes: usize,
@@ -393,8 +412,9 @@ struct LruInner {
     bytes_saved: u64,
 }
 
-/// Thread-safe, gzip-compressed LRU cache of static web assets (`Script`, `Stylesheet`, `Font`)
-/// shared across all `BrowserContext`s, domains, and worker recycles inside an [`crate::AnthoEngine`].
+/// Thread-safe, two-tier (hot pre-Base64 L1 + gzip-compressed L2 RAM/disk) LRU cache of static web
+/// assets (`Script`, `Stylesheet`, `Font`) shared across all `BrowserContext`s, domains, and worker
+/// recycles inside an [`crate::AnthoEngine`].
 pub struct SharedAssetCache {
     cfg: AssetCacheConfig,
     inner: Mutex<LruInner>,
@@ -410,6 +430,10 @@ impl SharedAssetCache {
         Self {
             cfg,
             inner: Mutex::new(LruInner {
+                l1_entries: HashMap::new(),
+                l1_order: VecDeque::new(),
+                l1_bytes: 0,
+                l1_hits: 0,
                 entries: HashMap::new(),
                 order: VecDeque::new(),
                 compressed_bytes: 0,
@@ -463,12 +487,28 @@ impl SharedAssetCache {
         true
     }
 
-    /// Looks up `url` in RAM (or optional disk cache), decompressing on hit and recording stats.
-    /// Expired entries (past `expires_at_unix`) are evicted and treated as misses.
+    /// Looks up `url` in hot L1 pre-Base64 RAM, then L2 compressed RAM (or optional disk cache),
+    /// decompressing on L2/disk hit and promoting to L1. Expired entries are evicted.
     pub fn get(&self, url: &str) -> Option<ResolvedCachedAsset> {
         let now = now_unix_secs();
         let stored = {
             let mut g = self.inner.lock().ok()?;
+            // Fast path: hot L1 pre-Base64 hit (zero decompression, zero Base64, Arc clone).
+            if let Some(l1) = g.l1_entries.get(url) {
+                if l1.expires_at_unix > 0 && now >= l1.expires_at_unix {
+                    Self::remove_l1_locked(&mut g, url);
+                } else {
+                    let asset = l1.asset.clone();
+                    g.hits = g.hits.saturating_add(1);
+                    g.l1_hits = g.l1_hits.saturating_add(1);
+                    g.bytes_saved = g.bytes_saved.saturating_add(asset.uncompressed_len as u64);
+                    if let Some(pos) = g.l1_order.iter().position(|k| k == url) {
+                        g.l1_order.remove(pos);
+                    }
+                    g.l1_order.push_back(url.to_string());
+                    return Some(asset);
+                }
+            }
             if let Some(entry) = g.entries.get(url) {
                 if entry.expires_at_unix > 0 && now >= entry.expires_at_unix {
                     if let Some(old) = g.entries.remove(url) {
@@ -501,6 +541,7 @@ impl SharedAssetCache {
             None => {
                 // Check optional disk cache before recording a miss.
                 if let Some(disk_entry) = self.read_from_disk(url, now) {
+                    let expires_at_unix = disk_entry.expires_at_unix;
                     let resolved = decode_stored_asset(&disk_entry)?;
                     if let Ok(mut g) = self.inner.lock() {
                         g.hits = g.hits.saturating_add(1);
@@ -508,6 +549,7 @@ impl SharedAssetCache {
                             .bytes_saved
                             .saturating_add(disk_entry.uncompressed_len as u64);
                         self.insert_locked(&mut g, url.to_string(), disk_entry);
+                        Self::promote_l1_locked(&mut g, url, &resolved, expires_at_unix);
                     }
                     return Some(resolved);
                 }
@@ -518,7 +560,12 @@ impl SharedAssetCache {
             }
         };
 
-        decode_stored_asset(&stored)
+        let expires_at_unix = stored.expires_at_unix;
+        let resolved = decode_stored_asset(&stored)?;
+        if let Ok(mut g) = self.inner.lock() {
+            Self::promote_l1_locked(&mut g, url, &resolved, expires_at_unix);
+        }
+        Some(resolved)
     }
 
     /// Looks up `url` with single-flight coalescing across concurrent sessions.
@@ -592,6 +639,7 @@ impl SharedAssetCache {
             .map(|g| AssetCacheStats {
                 entries: g.entries.len(),
                 hits: g.hits,
+                l1_hits: g.l1_hits,
                 misses: g.misses,
                 compressed_bytes: g.compressed_bytes as u64,
                 uncompressed_bytes: g.uncompressed_bytes as u64,
@@ -600,10 +648,52 @@ impl SharedAssetCache {
             .unwrap_or_default()
     }
 
+    fn remove_l1_locked(g: &mut LruInner, key: &str) {
+        if let Some(old) = g.l1_entries.remove(key) {
+            g.l1_bytes = g.l1_bytes.saturating_sub(old.approx_bytes);
+            if let Some(pos) = g.l1_order.iter().position(|k| k == key) {
+                g.l1_order.remove(pos);
+            }
+        }
+    }
+
+    fn promote_l1_locked(
+        g: &mut LruInner,
+        key: &str,
+        asset: &ResolvedCachedAsset,
+        expires_at_unix: u64,
+    ) {
+        let approx_bytes = asset.body_base64.len();
+        if asset.uncompressed_len > L1_MAX_ENTRY_BYTES || approx_bytes > L1_MAX_BYTES {
+            return;
+        }
+        Self::remove_l1_locked(g, key);
+        while g.l1_entries.len() >= L1_MAX_ENTRIES || g.l1_bytes + approx_bytes > L1_MAX_BYTES {
+            let Some(evict_key) = g.l1_order.pop_front() else {
+                break;
+            };
+            if let Some(old) = g.l1_entries.remove(&evict_key) {
+                g.l1_bytes = g.l1_bytes.saturating_sub(old.approx_bytes);
+            }
+        }
+        g.l1_bytes = g.l1_bytes.saturating_add(approx_bytes);
+        g.l1_entries.insert(
+            key.to_string(),
+            L1Entry {
+                asset: asset.clone(),
+                expires_at_unix,
+                approx_bytes,
+            },
+        );
+        g.l1_order.push_back(key.to_string());
+    }
+
     fn insert_locked(&self, g: &mut LruInner, key: String, entry: StoredAsset) {
         if entry.data.len() > self.cfg.max_bytes {
             return;
         }
+        // Invalidate any stale L1 copy when L2 is updated.
+        Self::remove_l1_locked(g, &key);
         if let Some(old) = g.entries.remove(&key) {
             g.compressed_bytes = g.compressed_bytes.saturating_sub(old.data.len());
             g.uncompressed_bytes = g.uncompressed_bytes.saturating_sub(old.uncompressed_len);
@@ -838,7 +928,7 @@ fn decode_stored_asset(entry: &StoredAsset) -> Option<ResolvedCachedAsset> {
     Some(ResolvedCachedAsset {
         status: entry.status,
         headers: entry.headers.clone(),
-        body_base64: B64.encode(&raw),
+        body_base64: Arc::new(B64.encode(&raw)),
         uncompressed_len: entry.uncompressed_len,
     })
 }
@@ -892,8 +982,23 @@ mod tests {
         let hit = cache
             .get("https://cdn.example.com/a.js")
             .expect("cache hit");
-        assert_eq!(B64.decode(&hit.body_base64).unwrap(), js_a.as_bytes());
+        assert_eq!(
+            B64.decode(hit.body_base64.as_str()).unwrap(),
+            js_a.as_bytes()
+        );
         assert_eq!(cache.stats().hits, 1);
+        assert_eq!(cache.stats().l1_hits, 0);
+
+        // Second lookup must hit the pre-Base64'd L1 tier with zero decompression and share the Arc.
+        let hit2 = cache
+            .get("https://cdn.example.com/a.js")
+            .expect("L1 cache hit");
+        assert!(
+            Arc::ptr_eq(&hit.body_base64, &hit2.body_base64),
+            "expected L1 hit to share pre-Base64 Arc<String>"
+        );
+        assert_eq!(cache.stats().hits, 2);
+        assert_eq!(cache.stats().l1_hits, 1);
 
         // Private / Set-Cookie / Vary: Cookie / max-age=0 responses must never be cached.
         for bad_headers in [
@@ -946,7 +1051,10 @@ mod tests {
         let hit = c2
             .get("https://cdn.example.com/app.css")
             .expect("disk cache hit");
-        assert_eq!(B64.decode(&hit.body_base64).unwrap(), css.as_bytes());
+        assert_eq!(
+            B64.decode(hit.body_base64.as_str()).unwrap(),
+            css.as_bytes()
+        );
 
         // Enforce a tiny disk cap so older `.abcache` files are pruned automatically.
         let c3 = SharedAssetCache::new(AssetCacheConfig {
@@ -1009,7 +1117,7 @@ mod tests {
         drop(guard);
         let hit = wait_task.await.unwrap().expect("waiter should see hit");
         assert_eq!(
-            B64.decode(&hit.body_base64).unwrap(),
+            B64.decode(hit.body_base64.as_str()).unwrap(),
             b"window.__VENDOR__=1;"
         );
     }
