@@ -51,6 +51,10 @@ async fn run_verify_suite() -> Result<()> {
     verify_context_reuse_and_telemetry(&base_url, &proxy_url).await?;
     verify_block_fast_fail_and_adaptive_settle(&base_url).await?;
     verify_real_world_fixes(&engine, &server, &base_url, &proxy_url).await?;
+    engine.shutdown().await;
+    if !engine.worker_pids().await.is_empty() {
+        bail!("Expected AnthoEngine::shutdown() to clear all worker slots");
+    }
 
     println!("\nALL CHECKS PASSED!");
     Ok(())
@@ -1636,25 +1640,79 @@ async fn verify_real_world_fixes(
         bail!("Expected proxy_escalated=true and host memorized: {esc1_tel:?}");
     }
 
-    // Built-in http_first: static rich page returns without launching Chrome (http_first_hit=true).
+    // Built-in http_first: static rich page returns without launching Chrome (http_first_hit=true)
+    // AND extracts JSON-LD, OpenGraph, and __NEXT_DATA__ in pure Rust.
     let hf_static = d_client
         .crawl(&DaemonCrawlRequest {
             url: format!("{base_url}/static-rich"),
             http_first: true,
             extract_visible: Some(VisibleExtractOptions::default()),
+            extract_structured: true,
             ..Default::default()
         })
         .await?;
+    let hf_sd = hf_static
+        .meta
+        .structured_data
+        .as_ref()
+        .context("Missing structured_data on http_first StaticReady")?;
     if !hf_static.meta.ok
         || !hf_static
             .meta
             .telemetry
             .as_ref()
             .is_some_and(|t| t.http_first_hit)
+        || hf_sd.json_ld.len() != 1
+        || hf_sd.open_graph.get("og:title").map(String::as_str) != Some("Static Property OG")
+        || hf_sd
+            .next_data
+            .as_ref()
+            .and_then(|v| v.pointer("/props/pageProps/promo"))
+            .and_then(Value::as_str)
+            != Some("Free Parking")
     {
         bail!(
-            "Expected /static-rich to hit http_first static fast path: {:?}",
+            "Expected /static-rich to hit http_first static fast path with structured_data: {:?}",
             hf_static.meta
+        );
+    }
+
+    // Verify browser-mode extract_structured returns identical JSON-LD + OG + __NEXT_DATA__.
+    let br_sd_res = d_client
+        .crawl(&DaemonCrawlRequest {
+            url: format!("{base_url}/static-rich"),
+            extract_structured: true,
+            ..Default::default()
+        })
+        .await?;
+    let br_sd = br_sd_res
+        .meta
+        .structured_data
+        .as_ref()
+        .context("Missing structured_data on browser crawl")?;
+    if br_sd.json_ld.len() != 1
+        || br_sd.open_graph.get("og:title").map(String::as_str) != Some("Static Property OG")
+    {
+        bail!("Unexpected browser structured_data: {br_sd:?}");
+    }
+
+    // Noise-resistant DOM settle: a page with a .swiper carousel mutating every 100ms must
+    // still settle promptly (< 4s) instead of burning the 10s ready_timeout_ms.
+    let noisy_t0 = Instant::now();
+    let noisy_res = d_client
+        .crawl(&DaemonCrawlRequest {
+            url: format!("{base_url}/noisy-carousel"),
+            ready_timeout_ms: Some(10_000),
+            dom_settle_ms: Some(600),
+            extract_visible: Some(VisibleExtractOptions::default()),
+            ..Default::default()
+        })
+        .await?;
+    let noisy_ms = noisy_t0.elapsed().as_millis();
+    if !noisy_res.meta.ok || noisy_ms >= 4_000 {
+        bail!(
+            "Expected noisy .swiper carousel page to settle promptly (< 4s), took {noisy_ms}ms: {:?}",
+            noisy_res.meta.error
         );
     }
 
@@ -1704,12 +1762,13 @@ async fn verify_real_world_fixes(
         || !prom_resp.contains("anthobrowse_workers_healthy 1")
         || !prom_resp.contains("anthobrowse_escalated_hosts 1")
         || !prom_resp.contains("anthobrowse_asset_cache_hits_total")
+        || !prom_resp.contains("anthobrowse_asset_cache_l1_hits_total")
     {
         bail!("Unexpected /healthz or /metrics output: health={health_resp} prom={prom_resp}");
     }
 
     println!(
-        "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok | deferred popovers + click settle ok ({def_ms}ms) | stacked-overlay + fixed-escape + anim-settle ok ({edge_ms}ms) | cookie-dismiss + monotonic dynamic-disclosures ok | shared-cache + single-flight + 200-stubbing ok (1/3 bundle hits, 0 img/analytics/iframe hits, {}B -> {}B gzip) | xorigin-iframe + proxy-escalation + /healthz+/metrics + http_first(static+SPA->goto_document) ok",
+        "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok | deferred popovers + click settle ok ({def_ms}ms) | stacked-overlay + fixed-escape + anim-settle ok ({edge_ms}ms) | cookie-dismiss + monotonic dynamic-disclosures ok | shared-cache + single-flight + 200-stubbing ok (1/3 bundle hits, 0 img/analytics/iframe hits, {}B -> {}B gzip) | xorigin-iframe + proxy-escalation + /healthz+/metrics + http_first+structured + noisy-carousel ({noisy_ms}ms) ok",
         cache_stats.uncompressed_bytes,
         cache_stats.compressed_bytes
     );

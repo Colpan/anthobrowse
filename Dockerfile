@@ -26,6 +26,9 @@ RUN if [ -n "$CARGO_FEATURES" ]; then \
 FROM debian:bookworm-slim AS runtime
 
 ARG TARGETARCH
+# Pin a reproducible Chrome for Testing version (supports both linux64 & linux-arm64).
+# Override with `--build-arg CHROME_VERSION=<ver>` or `--build-arg CHROME_VERSION=latest`.
+ARG CHROME_VERSION=159.0.8154.112
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -57,8 +60,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
          arm64) CHS_PLATFORM="linux-arm64" ;; \
          *) echo "Unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
        esac \
-    && JSON="$(curl -fsSL https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json)" \
-    && URL="$(printf '%s' "$JSON" | grep -o "https://[^\"]*chrome-headless-shell-${CHS_PLATFORM}\\.zip" | head -n 1)" \
+    && if [ "$CHROME_VERSION" = "latest" ] || [ -z "$CHROME_VERSION" ]; then \
+         JSON="$(curl -fsSL https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json)"; \
+         URL="$(printf '%s' "$JSON" | grep -o "https://[^\"]*chrome-headless-shell-${CHS_PLATFORM}\\.zip" | head -n 1)"; \
+       else \
+         URL="https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/${CHS_PLATFORM}/chrome-headless-shell-${CHS_PLATFORM}.zip"; \
+       fi \
     && mkdir -p /opt/anthobrowse \
     && curl -fL "$URL" -o /tmp/chs.zip \
     && unzip -qo /tmp/chs.zip -d /opt/anthobrowse \
@@ -88,10 +95,10 @@ ENV CHROME_HEADLESS_SHELL=/opt/anthobrowse/chrome-headless-shell \
 USER anthobrowse
 WORKDIR /data
 
-EXPOSE 9876
+EXPOSE 9876 9877
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/9876' || exit 1
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/anthobrowse"]
-CMD ["serve", "--tcp", "0.0.0.0:9876"]
+CMD ["serve", "--tcp", "0.0.0.0:9876", "--metrics-http", "0.0.0.0:9877"]

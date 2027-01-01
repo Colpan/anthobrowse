@@ -79,9 +79,23 @@ pub fn install_headless_shell(target_dir: Option<&Path>, force: bool) -> Result<
         return Ok(expected_bin);
     }
 
-    eprintln!("Resolving latest Stable chrome-headless-shell for {platform}...");
-    let feed_json = fetch_text(CHROME_FOR_TESTING_URL)?;
-    let (version, download_url) = parse_chrome_for_testing_download(&feed_json, platform)?;
+    let (version, download_url) = match std::env::var("ANTHOBROWSE_CHROME_VERSION")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("latest"))
+    {
+        Some(pinned) => {
+            let url = format!(
+                "https://storage.googleapis.com/chrome-for-testing-public/{pinned}/{platform}/chrome-headless-shell-{platform}.zip"
+            );
+            (pinned, url)
+        }
+        None => {
+            eprintln!("Resolving latest Stable chrome-headless-shell for {platform}...");
+            let feed_json = fetch_text(CHROME_FOR_TESTING_URL)?;
+            parse_chrome_for_testing_download(&feed_json, platform)?
+        }
+    };
     eprintln!("Downloading chrome-headless-shell {version} ({platform})...");
 
     let tmp_zip = install_dir.join(format!("chrome-headless-shell-{platform}.zip"));

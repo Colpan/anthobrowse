@@ -632,6 +632,8 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
     {
         tokio::signal::ctrl_c().await?;
     }
+    eprintln!("Shutting down Anthobrowse daemon...");
+    engine.shutdown().await;
     Ok(())
 }
 
