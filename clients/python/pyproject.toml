@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anthobrowse-client"
+version = "0.4.0"
+description = "Zero-dependency async socket + HTTP Python client for Anthobrowse."
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["anthobrowse_client*"]

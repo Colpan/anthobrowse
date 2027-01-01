@@ -132,6 +132,10 @@ pub struct DaemonInvestigateSpec {
     pub max_input_tokens: Option<u64>,
     #[serde(default)]
     pub max_wall_time_ms: Option<u64>,
+    #[serde(default = "default_true")]
+    pub hybrid_deterministic_first: bool,
+    #[serde(default = "default_one")]
+    pub parallel_branches: usize,
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]
@@ -140,6 +144,10 @@ pub struct DaemonInvestigateSpec {
     pub checks: Vec<serde_json::Value>,
     #[serde(default)]
     pub extract: Option<serde_json::Value>,
+}
+
+fn default_one() -> usize {
+    1
 }
 
 impl Default for DaemonInvestigateSpec {
@@ -159,6 +167,8 @@ impl Default for DaemonInvestigateSpec {
             form_inputs: std::collections::BTreeMap::new(),
             max_input_tokens: None,
             max_wall_time_ms: None,
+            hybrid_deterministic_first: true,
+            parallel_branches: 1,
             provider: None,
             model: None,
             checks: Vec::new(),
@@ -698,6 +708,8 @@ async fn execute_crawl_attempt(
                 form_inputs: inv_spec.form_inputs,
                 max_input_tokens: inv_spec.max_input_tokens,
                 max_wall_time_ms: inv_spec.max_wall_time_ms,
+                hybrid_deterministic_first: inv_spec.hybrid_deterministic_first,
+                parallel_branches: inv_spec.parallel_branches,
                 checks,
                 extract,
                 probe: req.probe_actions.unwrap_or_default(),

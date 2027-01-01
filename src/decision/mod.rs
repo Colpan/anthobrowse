@@ -928,6 +928,12 @@ pub struct InvestigationOptions {
     pub max_input_tokens: Option<u64>,
     /// Optional hard cap on wall-clock duration (milliseconds) for this investigation.
     pub max_wall_time_ms: Option<u64>,
+    /// Pre-evaluate open `AuditCheck`s against deterministic signals (`promo_snippets`,
+    /// `currency_amounts`, `percentages`, XHR JSON) before escalating unresolved checks to the LLM.
+    pub hybrid_deterministic_first: bool,
+    /// When > 1, scout up to `parallel_branches - 1` high-value frontier links concurrently in
+    /// parallel browser tabs to resolve multi-page checklists faster. Default `1` (sequential).
+    pub parallel_branches: usize,
     /// Optional structured audit checklist evaluated in parallel on every step.
     pub checks: Vec<AuditCheck>,
     /// Optional single final generative pass extracting structured JSON from collected evidence.
@@ -956,6 +962,8 @@ impl Default for InvestigationOptions {
             form_inputs: BTreeMap::new(),
             max_input_tokens: None,
             max_wall_time_ms: None,
+            hybrid_deterministic_first: true,
+            parallel_branches: 1,
             checks: Vec::new(),
             extract: None,
             probe: ActionProbeOptions::default(),
@@ -1155,6 +1163,111 @@ fn evaluate_check_resolution(chk: &AuditCheck, ans: &DecisionAnswer) -> (bool, f
             }
         }
     }
+}
+
+/// Deterministic-first pre-evaluator for open [`AuditCheck`]s.
+/// Resolves high-confidence `Noul` checks directly from extracted signals (`promo_snippets`,
+/// `currency_amounts`, `percentages`, `pdf_urls`) and visible/XHR text before burning LLM tokens.
+/// Returns the number of checks newly resolved on this page.
+#[allow(clippy::too_many_arguments)]
+pub fn try_resolve_checks_deterministically(
+    checks: &[AuditCheck],
+    check_results: &mut [AuditCheckResult],
+    best_scores: &mut [f64],
+    signals: &ExtractedSignals,
+    text_evidence: &str,
+    captured_apis: &[CapturedApiEvidence],
+    source_url: &str,
+    step_idx: usize,
+) -> usize {
+    if checks.is_empty() {
+        return 0;
+    }
+    let mut combined_lower = text_evidence.to_ascii_lowercase();
+    for api in captured_apis.iter().take(3) {
+        combined_lower.push(' ');
+        combined_lower.push_str(&api.snippet.to_ascii_lowercase());
+    }
+
+    let mut newly_resolved = 0usize;
+    for (idx, chk) in checks.iter().enumerate() {
+        if check_results.get(idx).is_none_or(|r| r.resolved) {
+            continue;
+        }
+        let DecisionQuestion::Noul { instructions, .. } = &chk.question else {
+            continue;
+        };
+        let q = format!("{} {}", chk.id, instructions).to_ascii_lowercase();
+
+        let promo_query = [
+            "promo",
+            "concession",
+            "special",
+            "discount",
+            "free month",
+            "weeks free",
+            "months free",
+            "waived",
+            "move-in",
+            "offer",
+        ]
+        .iter()
+        .any(|k| q.contains(k));
+
+        let fee_query = [
+            "fee",
+            "deposit",
+            "pet rent",
+            "parking",
+            "admin",
+            "application",
+            "utility",
+            "trash",
+        ]
+        .iter()
+        .any(|k| q.contains(k));
+
+        let price_query = ["price", "rent", "pricing", "rate", "cost", "starting at"]
+            .iter()
+            .any(|k| q.contains(k));
+
+        let pdf_query = q.contains("pdf") || q.contains("brochure") || q.contains("flyer");
+
+        let matched = (promo_query && !signals.promo_snippets.is_empty())
+            || (fee_query
+                && !signals.currency_amounts.is_empty()
+                && [
+                    "fee",
+                    "deposit",
+                    "pet rent",
+                    "parking",
+                    "admin",
+                    "application",
+                    "trash",
+                    "utility",
+                ]
+                .iter()
+                .any(|k| q.contains(k) && combined_lower.contains(k)))
+            || (price_query && !signals.currency_amounts.is_empty() && !fee_query)
+            || (pdf_query && !signals.pdf_urls.is_empty());
+
+        if matched {
+            let score = 0.92_f64.max(chk.resolve_threshold);
+            let ans = DecisionAnswer::Noul {
+                noul: score,
+                confidence: score,
+            };
+            check_results[idx].resolved = true;
+            check_results[idx].answer = Some(ans);
+            check_results[idx].source_url = Some(source_url.to_string());
+            check_results[idx].step = Some(step_idx);
+            if let Some(slot) = best_scores.get_mut(idx) {
+                *slot = (*slot).max(score);
+            }
+            newly_resolved += 1;
+        }
+    }
+    newly_resolved
 }
 
 fn filter_captured_apis(raw: Vec<CapturedNetworkResponse>) -> Vec<CapturedApiEvidence> {
@@ -1809,6 +1922,59 @@ pub async fn investigate_url<B: DecisionBackend + ?Sized>(
         }
         report.total_capture_ms += step_capture_ms;
 
+        if opts.hybrid_deterministic_first && !opts.checks.is_empty() {
+            let det_resolved = try_resolve_checks_deterministically(
+                &opts.checks,
+                &mut check_results,
+                &mut best_check_scores,
+                &snap.signals,
+                &snap.text_evidence,
+                &captured_apis,
+                &snap.url,
+                step_idx,
+            );
+            if det_resolved > 0 && check_results.iter().all(|c| c.resolved) {
+                merge_signals(&mut report.aggregated_signals, &snap.signals);
+                if captured_evidence_urls.insert(canon_snap_url.clone()) {
+                    report.evidence.push(EvidencePage {
+                        url: snap.url.clone(),
+                        title: snap.title.clone(),
+                        reason: "deterministic_checks_resolved".to_string(),
+                        modality: "deterministic".to_string(),
+                        has_target_data: 0.92,
+                        page_relevance: 3.0,
+                        embeds_found: Vec::new(),
+                        captured_apis,
+                        signals: snap.signals.clone(),
+                        text: truncate_chars(&snap.view, 22_000),
+                        media_mime_type: None,
+                        media_base64: None,
+                    });
+                }
+                report.steps_taken += 1;
+                report.status = InvestigationStatus::Found;
+                report.trace.push(StepDecisionRecord {
+                    step: step_idx,
+                    url: snap.url.clone(),
+                    modality: "deterministic".to_string(),
+                    capture_ms: step_capture_ms,
+                    api_ms: 0.0,
+                    input_tokens: 0,
+                    cost_usd: 0.0,
+                    has_target_data: 0.92,
+                    has_relevant_embed: 0.0,
+                    has_blocking_overlay: 0.0,
+                    page_relevance: 3.0,
+                    chosen_action: "z_done_found".to_string(),
+                    chosen_confidence: 0.92,
+                    chosen_label: None,
+                    target_url: None,
+                    executed: "deterministic_short_circuit".to_string(),
+                });
+                break;
+            }
+        }
+
         let open_checks: Vec<&AuditCheck> = opts
             .checks
             .iter()
@@ -1936,6 +2102,108 @@ pub async fn investigate_url<B: DecisionBackend + ?Sized>(
                         score,
                         opts.allow_private_network,
                     );
+                }
+            }
+        }
+
+        // Optional parallel multi-tab frontier scouting: concurrently probe up to
+        // `(parallel_branches - 1).min(3)` high-value frontier links in sibling tabs.
+        if opts.parallel_branches > 1
+            && step_idx < max_steps
+            && (!check_results.iter().all(|c| c.resolved) || has_target < opts.done_threshold)
+            && frontier.len() >= 2
+        {
+            let scout_budget = (opts.parallel_branches - 1)
+                .min(3)
+                .min(max_steps.saturating_sub(step_idx));
+            let mut batch_urls: Vec<FrontierEntry> = Vec::with_capacity(scout_budget);
+            while batch_urls.len() < scout_budget {
+                let Some(entry) = pop_best_frontier(&mut frontier, &visited_urls, 0.10) else {
+                    break;
+                };
+                if is_pdf_url(&entry.url) {
+                    frontier.push(entry);
+                    break;
+                }
+                visited_urls.insert(entry.url.clone());
+                batch_urls.push(entry);
+            }
+            if !batch_urls.is_empty() {
+                let futs = batch_urls.into_iter().map(|entry| {
+                    let probe_opts = opts.probe.clone();
+                    let mut tab_opts = opts.session.clone();
+                    tab_opts.block_private_network = !opts.allow_private_network;
+                    let capture_xhr = opts.capture_xhr_json;
+                    async move {
+                        let Ok(tab) = engine.new_session(tab_opts).await else {
+                            return None;
+                        };
+                        let res = if tab.goto(&entry.url, None).await.is_ok() {
+                            match tab.probe_actions(&probe_opts).await {
+                                Ok(s) => {
+                                    let apis = if capture_xhr {
+                                        tab.take_captured_responses()
+                                            .await
+                                            .map(filter_captured_apis)
+                                            .unwrap_or_default()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    Some((entry, s, apis))
+                                }
+                                Err(_) => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let _ = tab.close().await;
+                        res
+                    }
+                });
+                let scouted = futures_util::future::join_all(futs).await;
+                for item in scouted.into_iter().flatten() {
+                    let (_entry, branch_snap, branch_apis) = item;
+                    let canon_b = canonicalize_visit_url(&branch_snap.url);
+                    visited_urls.insert(canon_b.clone());
+                    merge_signals(&mut report.aggregated_signals, &branch_snap.signals);
+                    let det_hits = if opts.hybrid_deterministic_first && !opts.checks.is_empty() {
+                        try_resolve_checks_deterministically(
+                            &opts.checks,
+                            &mut check_results,
+                            &mut best_check_scores,
+                            &branch_snap.signals,
+                            &branch_snap.text_evidence,
+                            &branch_apis,
+                            &branch_snap.url,
+                            step_idx,
+                        )
+                    } else {
+                        0
+                    };
+                    if (det_hits > 0
+                        || !branch_snap.signals.promo_snippets.is_empty()
+                        || !branch_snap.signals.currency_amounts.is_empty())
+                        && captured_evidence_urls.insert(canon_b)
+                    {
+                        report.evidence.push(EvidencePage {
+                            url: branch_snap.url.clone(),
+                            title: branch_snap.title.clone(),
+                            reason: if det_hits > 0 {
+                                "parallel_branch_check_resolved".to_string()
+                            } else {
+                                "parallel_branch_scout".to_string()
+                            },
+                            modality: "parallel_branch".to_string(),
+                            has_target_data: if det_hits > 0 { 0.9 } else { 0.5 },
+                            page_relevance: 2.5,
+                            embeds_found: Vec::new(),
+                            captured_apis: branch_apis,
+                            signals: branch_snap.signals,
+                            text: truncate_chars(&branch_snap.view, 18_000),
+                            media_mime_type: None,
+                            media_base64: None,
+                        });
+                    }
                 }
             }
         }
@@ -2972,5 +3240,48 @@ mod tests {
 
         let bad_prov = build_backend_from_env(Some("unknown-provider"), None, None, None);
         assert!(bad_prov.is_err());
+    }
+
+    #[test]
+    fn hybrid_deterministic_check_resolver_resolves_signals_and_leaves_ambiguous_open() {
+        let checks = vec![
+            AuditCheck::yes_no(
+                "promo",
+                "Does the page offer a move-in special or concession?",
+            ),
+            AuditCheck::yes_no("pet_fee", "Is a pet fee or pet rent disclosed?"),
+            AuditCheck::yes_no("rooftop", "Does the building have a rooftop dog park?"),
+        ];
+        let mut results: Vec<AuditCheckResult> = checks
+            .iter()
+            .map(|c| AuditCheckResult {
+                id: c.id.clone(),
+                resolved: false,
+                answer: None,
+                source_url: None,
+                step: None,
+            })
+            .collect();
+        let mut scores = vec![0.0; checks.len()];
+        let signals = ExtractedSignals {
+            currency_amounts: vec!["$350".to_string(), "$35/mo".to_string()],
+            percentages: vec![],
+            promo_snippets: vec!["1 Month Free Move-In Special".to_string()],
+            pdf_urls: vec![],
+        };
+        let resolved = try_resolve_checks_deterministically(
+            &checks,
+            &mut results,
+            &mut scores,
+            &signals,
+            "Limited time: 1 Month Free Move-In Special! Pet Fee $350 and Pet Rent $35/mo.",
+            &[],
+            "https://example.com/specials",
+            1,
+        );
+        assert_eq!(resolved, 2);
+        assert!(results[0].resolved);
+        assert!(results[1].resolved);
+        assert!(!results[2].resolved);
     }
 }
