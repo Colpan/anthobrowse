@@ -5,10 +5,11 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-/// Spawns a lightweight zero-dependency HTTP observability server exposing:
+/// Spawns a lightweight zero-dependency HTTP observability + REST crawl server exposing:
 /// - `GET /healthz` — JSON liveness check (`200 OK` when >= 1 worker is healthy, `503` otherwise)
 /// - `GET /metrics` — Prometheus text exposition format (`workers`, `active_sessions`, `recycles`, `escalated_hosts`, `asset_cache_*`)
 /// - `GET /metrics.json` / `GET /stats` — full JSON [`EngineMetricsSnapshot`]
+/// - `POST /crawl` — JSON API accepting [`crate::daemon::DaemonCrawlRequest`] and returning [`crate::daemon::DaemonCrawlMeta`] (+ optional `screenshot_base64`)
 pub async fn serve_metrics_http(bind_addr: &str, engine: Arc<AnthoEngine>) -> Result<SocketAddr> {
     let listener = TcpListener::bind(bind_addr)
         .await
@@ -27,23 +28,134 @@ pub async fn serve_metrics_http(bind_addr: &str, engine: Arc<AnthoEngine>) -> Re
     Ok(local)
 }
 
-async fn handle_metrics_conn(mut stream: TcpStream, engine: Arc<AnthoEngine>) -> Result<()> {
-    let mut buf = [0u8; 4096];
-    let n = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
+const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+async fn read_http_request(stream: &mut TcpStream) -> Result<Option<(String, String, Vec<u8>)>> {
+    let mut raw = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut tmp))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(0);
+        if n == 0 {
+            if raw.is_empty() {
+                return Ok(None);
+            }
+            break None;
+        }
+        raw.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break Some(pos + 4);
+        }
+        if raw.len() > 64 * 1024 {
+            return Ok(None);
+        }
+    };
+
+    let Some(body_start) = header_end else {
+        return Ok(None);
+    };
+
+    let header_str = String::from_utf8_lossy(&raw[..body_start]);
+    let mut lines = header_str.lines();
+    let first_line = lines.next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_ascii_uppercase();
+    let raw_path = parts.next().unwrap_or("/");
+    let path = raw_path.split('?').next().unwrap_or("/").to_string();
+
+    let mut content_length: usize = 0;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+
+    if content_length > MAX_HTTP_BODY_BYTES {
+        write_http(
+            stream,
+            "413 Payload Too Large",
+            "application/json",
+            br#"{"ok":false,"error":"request body exceeds 4 MiB limit"}"#,
+        )
+        .await?;
+        return Ok(None);
+    }
+
+    let mut body = raw[body_start..].to_vec();
+    while body.len() < content_length {
+        let to_read = (content_length - body.len()).min(tmp.len());
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            stream.read(&mut tmp[..to_read]),
+        )
         .await
         .ok()
         .and_then(|r| r.ok())
         .unwrap_or(0);
-    if n == 0 {
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_length);
+
+    Ok(Some((method, path, body)))
+}
+
+async fn handle_metrics_conn(mut stream: TcpStream, engine: Arc<AnthoEngine>) -> Result<()> {
+    let Some((method, path, body)) = read_http_request(&mut stream).await? else {
+        return Ok(());
+    };
+
+    if method == "POST" && path == "/crawl" {
+        let req: crate::daemon::DaemonCrawlRequest = match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                let err_body = serde_json::json!({
+                    "ok": false,
+                    "error": format!("Invalid JSON body: {e}")
+                })
+                .to_string();
+                write_http(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    err_body.as_bytes(),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        let (meta, img_bytes) = crate::daemon::execute_crawl_request(&engine, req).await;
+        let mut val = serde_json::to_value(&meta).unwrap_or_else(|_| serde_json::json!({}));
+        if !img_bytes.is_empty() {
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&img_bytes);
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "screenshot_base64".to_string(),
+                    serde_json::Value::String(b64),
+                );
+            }
+        }
+        let resp_body = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
+        write_http(
+            &mut stream,
+            "200 OK",
+            "application/json",
+            resp_body.as_bytes(),
+        )
+        .await?;
         return Ok(());
     }
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let first_line = req.lines().next().unwrap_or("");
-    let raw_path = first_line.split_whitespace().nth(1).unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or("/");
 
     let snap = engine.metrics_snapshot().await;
-    match path {
+    match path.as_str() {
         "/healthz" | "/health" => {
             let ok = snap.healthy_workers > 0;
             let status = if ok {
@@ -79,7 +191,7 @@ async fn handle_metrics_conn(mut stream: TcpStream, engine: Arc<AnthoEngine>) ->
                 &mut stream,
                 "404 Not Found",
                 "text/plain; charset=utf-8",
-                b"Not Found. Try /healthz, /metrics, or /metrics.json\n",
+                b"Not Found. Try GET /healthz, /metrics, /metrics.json, or POST /crawl\n",
             )
             .await?;
         }

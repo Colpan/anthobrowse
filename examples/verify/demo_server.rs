@@ -316,6 +316,19 @@ async fn serve_conn(
             write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", None, doc).await?;
         }
         "/static-rich" => {
+            let etag = "\"static-rich-v1\"";
+            let if_none_match = req.lines().any(|l| {
+                l.split_once(':').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("if-none-match") && v.trim() == etag
+                })
+            });
+            if if_none_match {
+                let hdr = format!(
+                    "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(hdr.as_bytes()).await?;
+                return Ok(());
+            }
             let body_copy = "Transparent monthly leasing terms with zero hidden fees and instant availability. ".repeat(8);
             let doc = format!(
                 r#"<!DOCTYPE html><html><head>
@@ -330,10 +343,14 @@ async fn serve_conn(
                 &mut stream,
                 "200 OK",
                 "text/html; charset=utf-8",
-                None,
+                Some(&format!("ETag: {etag}\r\n")),
                 doc.as_bytes(),
             )
             .await?;
+        }
+        "/sample.pdf" => {
+            let pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /Page >>\nendobj\n2 0 obj\n<< /Length 74 >>\nstream\nBT\n/F1 12 Tf\n(Move-In Special: $500 Off First Month) Tj\nET\nendstream\nendobj\n%%EOF\n";
+            write_resp(&mut stream, "200 OK", "application/pdf", None, pdf).await?;
         }
         "/noisy-carousel" => {
             let doc = br#"<!DOCTYPE html><html><head><title>Noisy Carousel</title></head><body>

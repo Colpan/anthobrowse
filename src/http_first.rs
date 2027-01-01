@@ -14,8 +14,16 @@ const MAX_REDIRECTS: usize = 5;
 /// Result of a built-in `--http-first` probe before launching a browser tab.
 #[derive(Clone, Debug)]
 pub enum HttpFirstOutcome {
-    /// Complete static HTML with substantial readable content and no SPA shell / WAF challenge:
-    /// satisfied directly over plain HTTP with zero browser CPU.
+    /// Server returned `304 Not Modified` for `If-None-Match` / `If-Modified-Since`: zero body
+    /// transferred, zero Chrome CPU, and downstream LLM extraction can be skipped completely.
+    NotModified {
+        final_url: String,
+        status: u16,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
+    /// Complete static HTML (or extracted PDF document) with substantial readable content and no
+    /// SPA shell / WAF challenge: satisfied directly over plain HTTP with zero browser CPU.
     StaticReady {
         final_url: String,
         status: u16,
@@ -23,6 +31,8 @@ pub enum HttpFirstOutcome {
         html: String,
         visible_page: VisiblePageExtraction,
         encoded_bytes: u64,
+        etag: Option<String>,
+        last_modified: Option<String>,
     },
     /// Page needs browser JS execution (or caller requested screenshots/actions/dynamic load).
     /// Feed `headers` + `body_base64` straight into [`crate::CrawlSession::goto_document`] to
@@ -32,6 +42,8 @@ pub enum HttpFirstOutcome {
         headers: Vec<(String, String)>,
         body_base64: String,
         encoded_bytes: u64,
+        etag: Option<String>,
+        last_modified: Option<String>,
     },
     /// Plain HTTP hit a `401`/`403`/`429` or anti-bot challenge page.
     Blocked {
@@ -41,15 +53,92 @@ pub enum HttpFirstOutcome {
     },
 }
 
+/// Optional conditional-fetch validators (`If-None-Match` / `If-Modified-Since`) for `--http-first`.
+#[derive(Clone, Debug, Default)]
+pub struct ConditionalHeaders {
+    pub if_none_match: Option<String>,
+    pub if_modified_since: Option<String>,
+}
+
+/// Computes a stable 64-bit hex fingerprint over normalized visible text (and optional structured
+/// data or HTML fallback) for recurring-audit change detection (`previous_content_hash`).
+pub fn compute_content_hash(
+    visible: Option<&VisiblePageExtraction>,
+    structured: Option<&crate::structured::StructuredPageData>,
+    html: Option<&str>,
+) -> Option<String> {
+    fn feed_str(h: &mut u64, fed: &mut bool, s: &str) {
+        for tok in s.split_whitespace() {
+            *fed = true;
+            for &b in tok.as_bytes() {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x100000001b3);
+            }
+            *h ^= 0x20;
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut fed = false;
+
+    if let Some(vp) = visible {
+        for b in &vp.main_blocks {
+            feed_str(&mut h, &mut fed, &b.text);
+        }
+        for ov in &vp.overlays {
+            feed_str(&mut h, &mut fed, &ov.text);
+        }
+    }
+    if !fed {
+        if let Some(raw_html) = html {
+            let (_, blocks) = extract_static_visible_blocks(raw_html);
+            for b in &blocks {
+                feed_str(&mut h, &mut fed, &b.text);
+            }
+        }
+    }
+    if !fed {
+        if let Some(sd) = structured {
+            if !sd.is_empty() {
+                if let Ok(s) = serde_json::to_string(sd) {
+                    feed_str(&mut h, &mut fed, &s);
+                }
+            }
+        }
+    }
+    fed.then(|| format!("{h:016x}"))
+}
+
 /// Fetches `url` over plain HTTP/HTTPS (validating every redirect hop for SSRF), decompresses
-/// gzip if present, and decides whether the page is already complete static HTML or should be
-/// handed straight into `CrawlSession::goto_document` without fetching the document twice.
+/// gzip if present, handles `304 Not Modified` and `application/pdf`, and decides whether the
+/// page is already complete static HTML or should be handed straight into `goto_document`.
 pub async fn fetch_http_first(
     url: &str,
     proxy_url: Option<String>,
     allow_private_network: bool,
     timeout_ms: u64,
     force_browser: bool,
+) -> Result<HttpFirstOutcome> {
+    fetch_http_first_conditional(
+        url,
+        proxy_url,
+        allow_private_network,
+        timeout_ms,
+        force_browser,
+        ConditionalHeaders::default(),
+    )
+    .await
+}
+
+/// Same as [`fetch_http_first`] with optional `If-None-Match` / `If-Modified-Since` headers.
+pub async fn fetch_http_first_conditional(
+    url: &str,
+    proxy_url: Option<String>,
+    allow_private_network: bool,
+    timeout_ms: u64,
+    force_browser: bool,
+    cond: ConditionalHeaders,
 ) -> Result<HttpFirstOutcome> {
     let initial = url.to_string();
     let timeout = Duration::from_millis(timeout_ms.clamp(2_000, 60_000));
@@ -78,7 +167,7 @@ pub async fn fetch_http_first(
                 allow_private_network,
                 resolve_dns,
             )?;
-            let mut resp = agent
+            let mut req = agent
                 .get(&current)
                 .header(
                     "User-Agent",
@@ -86,7 +175,7 @@ pub async fn fetch_http_first(
                 )
                 .header(
                     "Accept",
-                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf;q=0.8,*/*;q=0.7",
                 )
                 .header("Accept-Language", "en-US,en;q=0.9")
                 .header("Accept-Encoding", "gzip")
@@ -94,7 +183,18 @@ pub async fn fetch_http_first(
                 .header("Sec-Fetch-Dest", "document")
                 .header("Sec-Fetch-Mode", "navigate")
                 .header("Sec-Fetch-Site", "none")
-                .header("Sec-Fetch-User", "?1")
+                .header("Sec-Fetch-User", "?1");
+            if let Some(ref etag) = cond.if_none_match {
+                if !etag.trim().is_empty() {
+                    req = req.header("If-None-Match", etag.trim());
+                }
+            }
+            if let Some(ref ims) = cond.if_modified_since {
+                if !ims.trim().is_empty() {
+                    req = req.header("If-Modified-Since", ims.trim());
+                }
+            }
+            let mut resp = req
                 .call()
                 .with_context(|| format!("HTTP-first GET failed for {current}"))?;
 
@@ -114,6 +214,8 @@ pub async fn fetch_http_first(
 
             let mut is_gzip = false;
             let mut content_type = String::new();
+            let mut etag: Option<String> = None;
+            let mut last_modified: Option<String> = None;
             let mut clean_headers: Vec<(String, String)> = Vec::new();
             for (k, v) in resp.headers().iter() {
                 let name = k.as_str();
@@ -127,6 +229,12 @@ pub async fn fetch_http_first(
                 if lower == "content-type" {
                     content_type = val.to_ascii_lowercase();
                 }
+                if lower == "etag" {
+                    etag = Some(val.to_string());
+                }
+                if lower == "last-modified" {
+                    last_modified = Some(val.to_string());
+                }
                 if matches!(
                     lower.as_str(),
                     "content-length" | "content-encoding" | "transfer-encoding" | "connection"
@@ -135,6 +243,16 @@ pub async fn fetch_http_first(
                 }
                 clean_headers.push((name.to_string(), val.to_string()));
             }
+
+            if status == 304 {
+                return Ok(HttpFirstOutcome::NotModified {
+                    final_url: current,
+                    status,
+                    etag: etag.or(cond.if_none_match),
+                    last_modified: last_modified.or(cond.if_modified_since),
+                });
+            }
+
             if !clean_headers
                 .iter()
                 .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
@@ -166,6 +284,27 @@ pub async fn fetch_http_first(
             } else {
                 wire_buf
             };
+
+            // Native pure-Rust PDF extraction when the response is a PDF (0 Chrome CPU!).
+            if status == 200
+                && (content_type.contains("application/pdf")
+                    || raw_body.starts_with(b"%PDF-"))
+            {
+                if let Ok(pdf) = crate::pdf::extract_pdf_text_from_bytes(&raw_body) {
+                    let visible_page = pdf.to_visible_page();
+                    return Ok(HttpFirstOutcome::StaticReady {
+                        final_url: current,
+                        status,
+                        title: Some(format!("PDF ({} pages)", pdf.page_count)),
+                        html: pdf.full_text,
+                        visible_page,
+                        encoded_bytes,
+                        etag,
+                        last_modified,
+                    });
+                }
+            }
+
             let html = String::from_utf8_lossy(&raw_body).into_owned();
 
             if let Some(reason) = detect_http_block(status, &html) {
@@ -181,6 +320,8 @@ pub async fn fetch_http_first(
                     headers: clean_headers,
                     body_base64: B64.encode(&raw_body),
                     encoded_bytes,
+                    etag,
+                    last_modified,
                 });
             }
 
@@ -205,6 +346,8 @@ pub async fn fetch_http_first(
                     html,
                     visible_page,
                     encoded_bytes,
+                    etag,
+                    last_modified,
                 });
             }
 
@@ -213,6 +356,8 @@ pub async fn fetch_http_first(
                 headers: clean_headers,
                 body_base64: B64.encode(&raw_body),
                 encoded_bytes,
+                etag,
+                last_modified,
             });
         }
         bail!("HTTP-first redirect loop")

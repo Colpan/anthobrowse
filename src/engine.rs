@@ -1,5 +1,6 @@
 use crate::cache::{AssetCacheConfig, AssetCacheStats, SharedAssetCache};
 use crate::cdp::CdpConnection;
+use crate::domain_profile::DomainProfileStore;
 use crate::proxy::{LocalProxyBridge, UpstreamProxy};
 use crate::session::{dispose_cached_context, CrawlSession, SessionOptions, WarmTab};
 use anyhow::{anyhow, bail, Context, Result};
@@ -12,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -33,8 +34,12 @@ pub enum BrowserMode {
 pub struct EngineConfig {
     /// Explicit path to browser binary (`chrome-headless-shell` or `chrome`). Auto-detected if `None`.
     pub binary_path: Option<PathBuf>,
-    /// Number of independent browser OS worker processes in the pool.
+    /// Minimum / baseline number of independent browser OS worker processes in the pool.
     pub worker_processes: usize,
+    /// Optional maximum worker processes for automatic scale-up under burst load (`0` or `<= worker_processes` disables autoscaling).
+    pub max_worker_processes: usize,
+    /// Seconds an autoscaled extra worker must remain idle (`active_sessions == 0`) before being reaped (default `120`).
+    pub idle_scale_down_secs: u64,
     /// Automatically drains and respawns each worker after this many crawls (`0` = disabled).
     /// Prevents V8 heap, font cache, and Blink arena fragmentation over multi-day runs.
     pub max_crawls_per_worker: u64,
@@ -66,6 +71,9 @@ pub struct EngineConfig {
     /// How long (seconds) a blocked host is remembered so subsequent crawls go straight to
     /// `fallback_proxy` without wasting a direct attempt (default `3_600` = 1h).
     pub fallback_proxy_ttl_secs: u64,
+    /// Optional JSON file path to persist learned per-domain profiles (proxy escalation, static/SPA
+    /// hints, settle stats) across daemon restarts.
+    pub domain_profiles_path: Option<PathBuf>,
     /// Number of clean, pre-stealthed `about:blank` tabs kept pre-warmed per worker in the
     /// background so default crawls skip tab creation & stealth setup (default `1`, max `2`, `0` disables).
     pub prewarm_tabs_per_worker: usize,
@@ -76,6 +84,8 @@ impl Default for EngineConfig {
         Self {
             binary_path: None,
             worker_processes: 1,
+            max_worker_processes: 0,
+            idle_scale_down_secs: 120,
             max_crawls_per_worker: 500,
             browser_mode: BrowserMode::HeadlessShell0Fps,
             js_max_old_space_mb: 256,
@@ -88,6 +98,7 @@ impl Default for EngineConfig {
             asset_cache_ttl_secs: 86_400,
             fallback_proxy: None,
             fallback_proxy_ttl_secs: 3_600,
+            domain_profiles_path: None,
             prewarm_tabs_per_worker: 1,
         }
     }
@@ -105,6 +116,7 @@ pub struct ShellWorker {
     pub assigned_crawls: AtomicU64,
     pub active_sessions: AtomicUsize,
     pub peak_active_sessions: AtomicUsize,
+    pub last_activity_unix: AtomicU64,
     pub(crate) session_slots: Option<Arc<Semaphore>>,
     pub session_drained: Notify,
     pub recycling: AtomicBool,
@@ -132,6 +144,8 @@ impl ShellWorker {
         let now_active = self.active_sessions.fetch_add(1, Ordering::AcqRel) + 1;
         self.peak_active_sessions
             .fetch_max(now_active, Ordering::AcqRel);
+        self.last_activity_unix
+            .store(now_unix_secs(), Ordering::Relaxed);
         assigned
     }
 
@@ -206,6 +220,9 @@ pub struct AnthoEngine {
     bin_path: PathBuf,
     browser_mode: BrowserMode,
     js_max_old_space_mb: u32,
+    min_workers: usize,
+    max_workers: usize,
+    idle_scale_down_secs: u64,
     max_crawls_per_worker: u64,
     max_contexts_per_worker: usize,
     max_cached_contexts: usize,
@@ -215,8 +232,9 @@ pub struct AnthoEngine {
     cached_contexts: Mutex<HashMap<String, CachedContext>>,
     asset_cache: Option<Arc<SharedAssetCache>>,
     fallback_proxy: Option<UpstreamProxy>,
-    fallback_proxy_ttl: Duration,
-    escalated_hosts: std::sync::Mutex<HashMap<String, Instant>>,
+    fallback_proxy_ttl_secs: u64,
+    domain_profiles: Arc<DomainProfileStore>,
+    scaling_up: AtomicBool,
     slot_available: Arc<Notify>,
     rr_index: AtomicUsize,
     next_worker_seq: AtomicU64,
@@ -237,9 +255,11 @@ impl AnthoEngine {
         let max_contexts_per_worker = cfg.max_contexts_per_worker;
         let prewarm_tabs_per_worker = cfg.prewarm_tabs_per_worker.min(2);
         let strict_site_isolation = cfg.strict_site_isolation;
-        let count = cfg.worker_processes.max(1);
-        let mut workers = Vec::with_capacity(count);
-        for idx in 0..count {
+        let min_workers = cfg.worker_processes.max(1);
+        let max_workers = cfg.max_worker_processes.max(min_workers);
+        let idle_scale_down_secs = cfg.idle_scale_down_secs.max(15);
+        let mut workers = Vec::with_capacity(min_workers);
+        for idx in 0..min_workers {
             let w = spawn_worker(
                 &bin_path,
                 idx as u64,
@@ -264,10 +284,15 @@ impl AnthoEngine {
             None
         };
 
+        let domain_profiles = Arc::new(DomainProfileStore::load_or_new(cfg.domain_profiles_path));
+
         let engine = Arc::new(Self {
             bin_path,
             browser_mode: cfg.browser_mode,
             js_max_old_space_mb,
+            min_workers,
+            max_workers,
+            idle_scale_down_secs,
             max_crawls_per_worker: cfg.max_crawls_per_worker,
             max_contexts_per_worker,
             max_cached_contexts: cfg.max_cached_contexts,
@@ -277,17 +302,21 @@ impl AnthoEngine {
             cached_contexts: Mutex::new(HashMap::new()),
             asset_cache,
             fallback_proxy: cfg.fallback_proxy,
-            fallback_proxy_ttl: Duration::from_secs(cfg.fallback_proxy_ttl_secs.max(60)),
-            escalated_hosts: std::sync::Mutex::new(HashMap::new()),
+            fallback_proxy_ttl_secs: cfg.fallback_proxy_ttl_secs.max(60),
+            domain_profiles,
+            scaling_up: AtomicBool::new(false),
             slot_available: Arc::new(Notify::new()),
             rr_index: AtomicUsize::new(0),
-            next_worker_seq: AtomicU64::new(count as u64),
+            next_worker_seq: AtomicU64::new(min_workers as u64),
             recycle_count: AtomicU64::new(0),
         });
 
         for (slot_idx, w) in workers.iter().enumerate() {
             engine.spawn_death_watcher(slot_idx, w);
             engine.spawn_prewarm_replenish(w);
+        }
+        if max_workers > min_workers {
+            engine.spawn_idle_scaler();
         }
 
         Ok(engine)
@@ -301,49 +330,69 @@ impl AnthoEngine {
         self.fallback_proxy.clone()
     }
 
+    pub fn domain_profiles(&self) -> &Arc<DomainProfileStore> {
+        &self.domain_profiles
+    }
+
     /// Returns `true` if `url`'s host was recently blocked (`401`/`403`/`429`/WAF) and is still
     /// within `fallback_proxy_ttl`, so callers can route straight to the fallback proxy.
     pub fn should_use_fallback_proxy(&self, url: &str) -> bool {
         let host = extract_host_key(url);
-        if host.is_empty() {
-            return false;
-        }
-        let Ok(mut map) = self.escalated_hosts.lock() else {
-            return false;
-        };
-        if let Some(&since) = map.get(&host) {
-            if since.elapsed() < self.fallback_proxy_ttl {
-                return true;
-            }
-            map.remove(&host);
-        }
-        false
+        !host.is_empty() && self.domain_profiles.is_escalated(&host)
     }
 
     /// Records `url`'s host in per-domain proxy escalation memory until `fallback_proxy_ttl` expires.
     pub fn mark_host_escalated(&self, url: &str) {
         let host = extract_host_key(url);
-        if host.is_empty() {
-            return;
-        }
-        if let Ok(mut map) = self.escalated_hosts.lock() {
-            if map.len() >= 4096 {
-                let ttl = self.fallback_proxy_ttl;
-                map.retain(|_, ts| ts.elapsed() < ttl);
-            }
-            map.insert(host, Instant::now());
+        if !host.is_empty() {
+            self.domain_profiles
+                .mark_escalated(&host, self.fallback_proxy_ttl_secs);
         }
     }
 
     pub fn escalated_hosts_count(&self) -> usize {
-        self.escalated_hosts
-            .lock()
-            .map(|mut m| {
-                let ttl = self.fallback_proxy_ttl;
-                m.retain(|_, ts| ts.elapsed() < ttl);
-                m.len()
-            })
-            .unwrap_or(0)
+        self.domain_profiles.escalated_count()
+    }
+
+    pub fn record_http_first_outcome(&self, url: &str, static_ready: bool) {
+        let host = extract_host_key(url);
+        if !host.is_empty() {
+            self.domain_profiles.record_http_first(&host, static_ready);
+        }
+    }
+
+    fn spawn_idle_scaler(self: &Arc<Self>) {
+        let engine_weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let Some(engine) = engine_weak.upgrade() else {
+                    return;
+                };
+                let now = now_unix_secs();
+                let mut reaped: Option<Arc<ShellWorker>> = None;
+                {
+                    let mut guard = engine.workers.write().await;
+                    if guard.len() > engine.min_workers {
+                        if let Some(pos) = guard.iter().rposition(|w| {
+                            w.active_sessions.load(Ordering::Acquire) == 0
+                                && !w.recycling.load(Ordering::Acquire)
+                                && now.saturating_sub(w.last_activity_unix.load(Ordering::Relaxed))
+                                    >= engine.idle_scale_down_secs
+                        }) {
+                            let w = guard.remove(pos);
+                            w.recycling.store(true, Ordering::Release);
+                            reaped = Some(w);
+                        }
+                    }
+                }
+                if let Some(w) = reaped {
+                    w.dead.store(true, Ordering::Release);
+                    w.warm_tabs.lock().await.clear();
+                    let _ = tokio::task::spawn_blocking(move || w.terminate()).await;
+                }
+            }
+        });
     }
 
     /// Live snapshot of worker health, active/peak sessions, recycles, escalated hosts, and cache stats.
@@ -438,6 +487,7 @@ impl AnthoEngine {
             w.warm_tabs.lock().await.clear();
         }
         self.cached_contexts.lock().await.clear();
+        self.domain_profiles.flush();
 
         let _ = tokio::task::spawn_blocking(move || {
             for w in &workers {
@@ -600,6 +650,39 @@ impl AnthoEngine {
                     None => None,
                 };
                 return Ok((slot_idx, w, permit));
+            }
+
+            // If all existing workers are at capacity and autoscaling has headroom, spawn an extra worker.
+            let current_len = self.workers.read().await.len();
+            if current_len < self.max_workers
+                && self
+                    .scaling_up
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                let seq = self.next_worker_seq.fetch_add(1, Ordering::Relaxed);
+                let spawned = spawn_worker(
+                    &self.bin_path,
+                    seq,
+                    &self.browser_mode,
+                    self.js_max_old_space_mb,
+                    self.max_contexts_per_worker,
+                    self.strict_site_isolation,
+                )
+                .await;
+                self.scaling_up.store(false, Ordering::Release);
+                if let Ok(w) = spawned {
+                    let w = Arc::new(w);
+                    let slot_idx = {
+                        let mut guard = self.workers.write().await;
+                        guard.push(w.clone());
+                        guard.len() - 1
+                    };
+                    self.spawn_death_watcher(slot_idx, &w);
+                    self.spawn_prewarm_replenish(&w);
+                    self.slot_available.notify_waiters();
+                    continue;
+                }
             }
 
             // All live workers are at `max_contexts_per_worker`; wait until any slot or replacement frees up.
@@ -1219,6 +1302,7 @@ async fn spawn_worker(
         assigned_crawls: AtomicU64::new(0),
         active_sessions: AtomicUsize::new(0),
         peak_active_sessions: AtomicUsize::new(0),
+        last_activity_unix: AtomicU64::new(now_unix_secs()),
         session_slots: (max_contexts_per_worker > 0)
             .then(|| Arc::new(Semaphore::new(max_contexts_per_worker))),
         session_drained: Notify::new(),
@@ -1230,6 +1314,13 @@ async fn spawn_worker(
         child: std::sync::Mutex::new(Some(child)),
         profile_dir,
     })
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn extract_host_key(url: &str) -> String {
