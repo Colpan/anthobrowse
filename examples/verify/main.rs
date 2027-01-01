@@ -394,9 +394,13 @@ async fn verify_daemon_and_recycle(
     }
     let elapsed = t0.elapsed().as_secs_f64();
 
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    let final_pids = engine.worker_pids().await;
-    let recycles = engine.total_recycles();
+    let recycle_deadline = Instant::now() + std::time::Duration::from_secs(3);
+    let (mut final_pids, mut recycles) = (engine.worker_pids().await, engine.total_recycles());
+    while (recycles == 0 || final_pids == initial_pids) && Instant::now() < recycle_deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        final_pids = engine.worker_pids().await;
+        recycles = engine.total_recycles();
+    }
 
     println!(
         "      16 multiplexed RPC crawls ({shots} raw PNGs) in {elapsed:.2}s ({:.1} crawls/s) | daemon proxy hits={}",

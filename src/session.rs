@@ -653,59 +653,66 @@ impl CrawlSession {
         // immediately guarantees subframe Document stubbing never races `Page.navigate`.
         net_tracker.set_main_frame_id(&target_id);
 
-        worker
-            .cdp
-            .call("Page.enable", json!({}), Some(&session_id))
-            .await?;
-        worker
-            .cdp
-            .call("Runtime.enable", json!({}), Some(&session_id))
-            .await?;
-        worker
-            .cdp
-            .call("Network.enable", json!({}), Some(&session_id))
-            .await?;
-        // Deny drive-by file downloads so untrusted sites cannot drop files onto disk.
+        // Wave 1: enable CDP domains, deny downloads, and clear cookies (if reused) concurrently.
         let mut dl_params = json!({ "behavior": "deny" });
         if !browser_context_id.is_empty() {
             dl_params["browserContextId"] = Value::String(browser_context_id.clone());
         }
-        if worker
+        let page_fut = worker.cdp.call("Page.enable", json!({}), Some(&session_id));
+        let runtime_fut = worker
             .cdp
-            .call("Browser.setDownloadBehavior", dl_params, None)
-            .await
-            .is_err()
-        {
-            let _ = worker
+            .call("Runtime.enable", json!({}), Some(&session_id));
+        let net_fut = worker
+            .cdp
+            .call("Network.enable", json!({}), Some(&session_id));
+        let dl_fut = async {
+            if worker
                 .cdp
-                .call(
-                    "Page.setDownloadBehavior",
-                    json!({ "behavior": "deny" }),
-                    Some(&session_id),
-                )
-                .await;
-        }
-        if context_reused && opts.clear_cookies_on_reuse {
-            let _ = worker
-                .cdp
-                .call("Network.clearBrowserCookies", json!({}), Some(&session_id))
-                .await;
-        }
-        if worker.is_begin_frame_controlled {
-            worker
-                .cdp
-                .call("HeadlessExperimental.enable", json!({}), Some(&session_id))
-                .await?;
-        }
-
-        apply_stealth_to_session(&worker.cdp, &session_id, &profile).await?;
-        install_runtime_observers(
-            &worker.cdp,
-            &session_id,
-            opts.dom_settle_ms > 0,
-            opts.accelerate_timers,
-        )
-        .await?;
+                .call("Browser.setDownloadBehavior", dl_params, None)
+                .await
+                .is_err()
+            {
+                let _ = worker
+                    .cdp
+                    .call(
+                        "Page.setDownloadBehavior",
+                        json!({ "behavior": "deny" }),
+                        Some(&session_id),
+                    )
+                    .await;
+            }
+        };
+        let cookie_fut = async {
+            if context_reused && opts.clear_cookies_on_reuse {
+                let _ = worker
+                    .cdp
+                    .call("Network.clearBrowserCookies", json!({}), Some(&session_id))
+                    .await;
+            }
+        };
+        let headless_fut = async {
+            if worker.is_begin_frame_controlled {
+                worker
+                    .cdp
+                    .call("HeadlessExperimental.enable", json!({}), Some(&session_id))
+                    .await
+                    .map(|_| ())
+            } else {
+                Ok(())
+            }
+        };
+        let (page_res, runtime_res, net_res, (), (), headless_res) = tokio::join!(
+            page_fut,
+            runtime_fut,
+            net_fut,
+            dl_fut,
+            cookie_fut,
+            headless_fut
+        );
+        page_res?;
+        runtime_res?;
+        net_res?;
+        headless_res?;
 
         let use_fetch_stub = opts.stub_blocked_resources
             || opts.block_analytics_keep_gtm
@@ -739,16 +746,35 @@ impl CrawlSession {
                 &opts.extra_blocked_urls,
             )
         };
-        if !initial_blocked.is_empty() {
-            worker
-                .cdp
-                .call(
-                    "Network.setBlockedURLs",
-                    json!({ "urls": initial_blocked }),
-                    Some(&session_id),
-                )
-                .await?;
-        }
+
+        // Wave 2: apply stealth shims, runtime observers, and URL blocks concurrently.
+        let stealth_fut = apply_stealth_to_session(&worker.cdp, &session_id, &profile);
+        let observers_fut = install_runtime_observers(
+            &worker.cdp,
+            &session_id,
+            opts.dom_settle_ms > 0,
+            opts.accelerate_timers,
+        );
+        let block_fut = async {
+            if !initial_blocked.is_empty() {
+                worker
+                    .cdp
+                    .call(
+                        "Network.setBlockedURLs",
+                        json!({ "urls": initial_blocked }),
+                        Some(&session_id),
+                    )
+                    .await
+                    .map(|_| ())
+            } else {
+                Ok(())
+            }
+        };
+        let (stealth_res, observers_res, block_res) =
+            tokio::join!(stealth_fut, observers_fut, block_fut);
+        stealth_res?;
+        observers_res?;
+        block_res?;
 
         let cache_active = opts.use_shared_cache && asset_cache.is_some();
         let fetch_task = if cache_active || use_fetch_stub {
@@ -1575,155 +1601,168 @@ impl CrawlSession {
         }
         frames.truncate(8);
 
-        let mut out = Vec::new();
-        let mut oopif_targets: Option<Vec<(String, String)>> = None;
+        let oopif_targets: tokio::sync::OnceCell<Vec<(String, String)>> =
+            tokio::sync::OnceCell::new();
 
-        for (frame_id, frame_url) in frames {
-            // Fast path: same-process cross-origin iframe via Page.createIsolatedWorld.
-            let isolated_res = self
-                .worker
-                .cdp
-                .call_timeout(
-                    "Page.createIsolatedWorld",
-                    json!({
-                        "frameId": frame_id,
-                        "worldName": "anthobrowse_xframe",
-                        "grantUniveralAccess": false
-                    }),
-                    Some(&self.session_id),
-                    Duration::from_secs(3),
-                )
-                .await;
+        let futs = frames.into_iter().map(|(frame_id, frame_url)| {
+            let oopif_targets = &oopif_targets;
+            async move {
+                // Fast path: same-process cross-origin iframe via Page.createIsolatedWorld.
+                let isolated_res = self
+                    .worker
+                    .cdp
+                    .call_timeout(
+                        "Page.createIsolatedWorld",
+                        json!({
+                            "frameId": frame_id,
+                            "worldName": "anthobrowse_xframe",
+                            "grantUniveralAccess": false
+                        }),
+                        Some(&self.session_id),
+                        Duration::from_secs(3),
+                    )
+                    .await;
 
-            let evaluated = if let Ok(world) = isolated_res {
-                if let Some(ctx_id) = world.get("executionContextId").and_then(Value::as_i64) {
-                    self.worker
-                        .cdp
-                        .call_timeout(
-                            "Runtime.evaluate",
-                            json!({
-                                "expression": extract_js,
-                                "contextId": ctx_id,
-                                "returnByValue": true,
-                                "awaitPromise": true
-                            }),
-                            Some(&self.session_id),
-                            Duration::from_secs(5),
-                        )
-                        .await
-                        .ok()
-                        .and_then(|r| {
-                            if r.get("exceptionDetails").is_some() {
-                                None
-                            } else {
-                                r.pointer("/result/value").cloned()
-                            }
-                        })
-                } else {
-                    None
-                }
-            } else {
-                // OOPIF fallback (e.g. under `--strict-isolation`): attach to iframe target directly.
-                if oopif_targets.is_none() {
-                    let targets = self
-                        .worker
-                        .cdp
-                        .call_timeout("Target.getTargets", json!({}), None, Duration::from_secs(3))
-                        .await
-                        .ok()
-                        .and_then(|v| {
-                            v.get("targetInfos").and_then(Value::as_array).map(|arr| {
-                                arr.iter()
-                                    .filter(|t| {
-                                        t.get("type").and_then(Value::as_str) == Some("iframe")
-                                    })
-                                    .filter_map(|t| {
-                                        let tid = t.get("targetId")?.as_str()?.to_string();
-                                        let turl = t.get("url")?.as_str()?.to_string();
-                                        Some((tid, turl))
-                                    })
-                                    .collect::<Vec<_>>()
+                let evaluated = if let Ok(world) = isolated_res {
+                    if let Some(ctx_id) = world.get("executionContextId").and_then(Value::as_i64) {
+                        self.worker
+                            .cdp
+                            .call_timeout(
+                                "Runtime.evaluate",
+                                json!({
+                                    "expression": extract_js,
+                                    "contextId": ctx_id,
+                                    "returnByValue": true,
+                                    "awaitPromise": true
+                                }),
+                                Some(&self.session_id),
+                                Duration::from_secs(5),
+                            )
+                            .await
+                            .ok()
+                            .and_then(|r| {
+                                if r.get("exceptionDetails").is_some() {
+                                    None
+                                } else {
+                                    r.pointer("/result/value").cloned()
+                                }
                             })
-                        })
-                        .unwrap_or_default();
-                    oopif_targets = Some(targets);
-                }
-                let matched_tid = oopif_targets.as_ref().and_then(|ts| {
-                    ts.iter()
-                        .find(|(tid, turl)| *tid == frame_id || *turl == frame_url)
-                        .map(|(tid, _)| tid.clone())
-                });
-                if let Some(tid) = matched_tid {
-                    if let Ok(att) = self
-                        .worker
-                        .cdp
-                        .call_timeout(
-                            "Target.attachToTarget",
-                            json!({ "targetId": tid, "flatten": true }),
-                            None,
-                            Duration::from_secs(3),
-                        )
-                        .await
-                    {
-                        let child_sid = att
-                            .get("sessionId")
-                            .and_then(Value::as_str)
-                            .map(str::to_string);
-                        let val = if let Some(ref csid) = child_sid {
-                            self.worker
-                                .cdp
-                                .call_timeout(
-                                    "Runtime.evaluate",
-                                    json!({
-                                        "expression": extract_js,
-                                        "returnByValue": true,
-                                        "awaitPromise": true
-                                    }),
-                                    Some(csid),
-                                    Duration::from_secs(5),
-                                )
-                                .await
-                                .ok()
-                                .and_then(|r| {
-                                    if r.get("exceptionDetails").is_some() {
-                                        None
-                                    } else {
-                                        r.pointer("/result/value").cloned()
-                                    }
-                                })
-                        } else {
-                            None
-                        };
-                        if let Some(csid) = child_sid {
-                            let _ = self
-                                .worker
-                                .cdp
-                                .call_timeout(
-                                    "Target.detachFromTarget",
-                                    json!({ "sessionId": csid }),
-                                    None,
-                                    Duration::from_secs(2),
-                                )
-                                .await;
-                        }
-                        val
                     } else {
                         None
                     }
                 } else {
+                    // OOPIF fallback (e.g. under `--strict-isolation`): attach to iframe target directly.
+                    let targets = oopif_targets
+                        .get_or_init(|| async {
+                            self.worker
+                                .cdp
+                                .call_timeout(
+                                    "Target.getTargets",
+                                    json!({}),
+                                    None,
+                                    Duration::from_secs(3),
+                                )
+                                .await
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("targetInfos").and_then(Value::as_array).map(|arr| {
+                                        arr.iter()
+                                            .filter(|t| {
+                                                t.get("type").and_then(Value::as_str)
+                                                    == Some("iframe")
+                                            })
+                                            .filter_map(|t| {
+                                                let tid = t.get("targetId")?.as_str()?.to_string();
+                                                let turl = t.get("url")?.as_str()?.to_string();
+                                                Some((tid, turl))
+                                            })
+                                            .collect::<Vec<_>>()
+                                    })
+                                })
+                                .unwrap_or_default()
+                        })
+                        .await;
+                    let matched_tid = targets
+                        .iter()
+                        .find(|(tid, turl)| *tid == frame_id || *turl == frame_url)
+                        .map(|(tid, _)| tid.clone());
+                    if let Some(tid) = matched_tid {
+                        if let Ok(att) = self
+                            .worker
+                            .cdp
+                            .call_timeout(
+                                "Target.attachToTarget",
+                                json!({ "targetId": tid, "flatten": true }),
+                                None,
+                                Duration::from_secs(3),
+                            )
+                            .await
+                        {
+                            let child_sid = att
+                                .get("sessionId")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            let val = if let Some(ref csid) = child_sid {
+                                self.worker
+                                    .cdp
+                                    .call_timeout(
+                                        "Runtime.evaluate",
+                                        json!({
+                                            "expression": extract_js,
+                                            "returnByValue": true,
+                                            "awaitPromise": true
+                                        }),
+                                        Some(csid),
+                                        Duration::from_secs(5),
+                                    )
+                                    .await
+                                    .ok()
+                                    .and_then(|r| {
+                                        if r.get("exceptionDetails").is_some() {
+                                            None
+                                        } else {
+                                            r.pointer("/result/value").cloned()
+                                        }
+                                    })
+                            } else {
+                                None
+                            };
+                            if let Some(csid) = child_sid {
+                                let _ = self
+                                    .worker
+                                    .cdp
+                                    .call_timeout(
+                                        "Target.detachFromTarget",
+                                        json!({ "sessionId": csid }),
+                                        None,
+                                        Duration::from_secs(2),
+                                    )
+                                    .await;
+                            }
+                            val
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+
+                let val = evaluated?;
+                let ext = serde_json::from_value::<VisiblePageExtraction>(val).ok()?;
+                if !ext.main_blocks.is_empty() || !ext.overlays.is_empty() {
+                    Some((frame_url, ext))
+                } else {
                     None
                 }
-            };
-
-            if let Some(val) = evaluated {
-                if let Ok(ext) = serde_json::from_value::<VisiblePageExtraction>(val) {
-                    if !ext.main_blocks.is_empty() || !ext.overlays.is_empty() {
-                        out.push((frame_url, ext));
-                    }
-                }
             }
-        }
-        out
+        });
+
+        futures_util::future::join_all(futs)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     /// Extracts ONLY visibly rendered text blocks and separated modal/banner overlay text at 0 FPS,
@@ -3631,13 +3670,30 @@ fn spawn_fetch_interceptor(
                                         Some(raw_str.as_bytes().to_vec())
                                     };
                                     if let Some(raw_bytes) = decoded {
-                                        shared.put(
-                                            url,
-                                            resource_type,
-                                            status,
-                                            &headers,
-                                            &raw_bytes,
-                                        );
+                                        if raw_bytes.len() > 64 * 1024 {
+                                            let shared_bg = shared.clone();
+                                            let url_bg = url.to_string();
+                                            let rtype_bg = resource_type.to_string();
+                                            let headers_bg = headers;
+                                            let _ = tokio::task::spawn_blocking(move || {
+                                                shared_bg.put(
+                                                    &url_bg,
+                                                    &rtype_bg,
+                                                    status,
+                                                    &headers_bg,
+                                                    &raw_bytes,
+                                                );
+                                            })
+                                            .await;
+                                        } else {
+                                            shared.put(
+                                                url,
+                                                resource_type,
+                                                status,
+                                                &headers,
+                                                &raw_bytes,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -3735,7 +3791,7 @@ fn spawn_fetch_interceptor(
                                 "requestId": request_id,
                                 "responseCode": hit.status,
                                 "responseHeaders": response_headers,
-                                "body": hit.body_base64,
+                                "body": hit.body_base64.as_str(),
                             });
                             let _ = cdp
                                 .call_timeout(

@@ -161,6 +161,14 @@ pub fn render_prometheus(snap: &EngineMetricsSnapshot) -> String {
         out.push_str("# HELP anthobrowse_asset_cache_hits_total SharedAssetCache hits.\n");
         out.push_str("# TYPE anthobrowse_asset_cache_hits_total counter\n");
         out.push_str(&format!("anthobrowse_asset_cache_hits_total {}\n", c.hits));
+        out.push_str(
+            "# HELP anthobrowse_asset_cache_l1_hits_total Hot L1 pre-Base64 cache hits (zero decompression).\n",
+        );
+        out.push_str("# TYPE anthobrowse_asset_cache_l1_hits_total counter\n");
+        out.push_str(&format!(
+            "anthobrowse_asset_cache_l1_hits_total {}\n",
+            c.l1_hits
+        ));
         out.push_str("# HELP anthobrowse_asset_cache_misses_total SharedAssetCache misses.\n");
         out.push_str("# TYPE anthobrowse_asset_cache_misses_total counter\n");
         out.push_str(&format!(
@@ -213,6 +221,7 @@ mod tests {
             asset_cache: Some(AssetCacheStats {
                 entries: 42,
                 hits: 100,
+                l1_hits: 75,
                 misses: 20,
                 compressed_bytes: 250_000,
                 uncompressed_bytes: 1_200_000,
@@ -223,6 +232,7 @@ mod tests {
         assert!(prom.contains("anthobrowse_workers_healthy 2"));
         assert!(prom.contains("anthobrowse_escalated_hosts 2"));
         assert!(prom.contains("anthobrowse_asset_cache_hits_total 100"));
+        assert!(prom.contains("anthobrowse_asset_cache_l1_hits_total 75"));
         assert!(prom.contains("anthobrowse_asset_cache_bytes_saved_total 5000000"));
     }
 }
