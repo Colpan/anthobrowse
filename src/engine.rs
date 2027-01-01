@@ -1,11 +1,11 @@
 use crate::cache::{AssetCacheConfig, AssetCacheStats, SharedAssetCache};
 use crate::cdp::CdpConnection;
 use crate::proxy::{LocalProxyBridge, UpstreamProxy};
-use crate::session::{dispose_cached_context, CrawlSession, SessionOptions};
+use crate::session::{dispose_cached_context, CrawlSession, SessionOptions, WarmTab};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -66,6 +66,9 @@ pub struct EngineConfig {
     /// How long (seconds) a blocked host is remembered so subsequent crawls go straight to
     /// `fallback_proxy` without wasting a direct attempt (default `3_600` = 1h).
     pub fallback_proxy_ttl_secs: u64,
+    /// Number of clean, pre-stealthed `about:blank` tabs kept pre-warmed per worker in the
+    /// background so default crawls skip tab creation & stealth setup (default `1`, max `2`, `0` disables).
+    pub prewarm_tabs_per_worker: usize,
 }
 
 impl Default for EngineConfig {
@@ -85,6 +88,7 @@ impl Default for EngineConfig {
             asset_cache_ttl_secs: 86_400,
             fallback_proxy: None,
             fallback_proxy_ttl_secs: 3_600,
+            prewarm_tabs_per_worker: 1,
         }
     }
 }
@@ -105,6 +109,8 @@ pub struct ShellWorker {
     pub session_drained: Notify,
     pub recycling: AtomicBool,
     pub dead: AtomicBool,
+    pub(crate) warm_tabs: Mutex<VecDeque<WarmTab>>,
+    pub(crate) warm_in_flight: AtomicUsize,
     pid: u32,
     child: std::sync::Mutex<Option<Child>>,
     profile_dir: PathBuf,
@@ -203,6 +209,7 @@ pub struct AnthoEngine {
     max_crawls_per_worker: u64,
     max_contexts_per_worker: usize,
     max_cached_contexts: usize,
+    prewarm_tabs_per_worker: usize,
     strict_site_isolation: bool,
     workers: RwLock<Vec<Arc<ShellWorker>>>,
     cached_contexts: Mutex<HashMap<String, CachedContext>>,
@@ -228,6 +235,7 @@ impl AnthoEngine {
 
         let js_max_old_space_mb = cfg.js_max_old_space_mb.max(64);
         let max_contexts_per_worker = cfg.max_contexts_per_worker;
+        let prewarm_tabs_per_worker = cfg.prewarm_tabs_per_worker.min(2);
         let strict_site_isolation = cfg.strict_site_isolation;
         let count = cfg.worker_processes.max(1);
         let mut workers = Vec::with_capacity(count);
@@ -263,6 +271,7 @@ impl AnthoEngine {
             max_crawls_per_worker: cfg.max_crawls_per_worker,
             max_contexts_per_worker,
             max_cached_contexts: cfg.max_cached_contexts,
+            prewarm_tabs_per_worker,
             strict_site_isolation,
             workers: RwLock::new(workers.clone()),
             cached_contexts: Mutex::new(HashMap::new()),
@@ -278,6 +287,7 @@ impl AnthoEngine {
 
         for (slot_idx, w) in workers.iter().enumerate() {
             engine.spawn_death_watcher(slot_idx, w);
+            engine.spawn_prewarm_replenish(w);
         }
 
         Ok(engine)
@@ -420,6 +430,58 @@ impl AnthoEngine {
                 .is_ok()
             {
                 let _ = engine.replace_and_drain_worker(slot_idx, worker).await;
+            }
+        });
+    }
+
+    fn spawn_prewarm_replenish(self: &Arc<Self>, worker: &Arc<ShellWorker>) {
+        let target = self.prewarm_tabs_per_worker;
+        if target == 0 || !worker.is_healthy() {
+            return;
+        }
+        // Hold Weak<ShellWorker> so background pre-warming never pins a retired worker alive.
+        let worker_weak = Arc::downgrade(worker);
+        tokio::spawn(async move {
+            let Some(w) = worker_weak.upgrade() else {
+                return;
+            };
+            if !w.is_healthy() {
+                return;
+            }
+            let current = w.warm_tabs.lock().await.len();
+            let in_flight = w.warm_in_flight.load(Ordering::Acquire);
+            if current + in_flight >= target {
+                return;
+            }
+            let to_spawn = target - (current + in_flight);
+            for _ in 0..to_spawn {
+                if !w.is_healthy() {
+                    break;
+                }
+                w.warm_in_flight.fetch_add(1, Ordering::AcqRel);
+                let res = CrawlSession::prewarm_tab(&w).await;
+                w.warm_in_flight.fetch_sub(1, Ordering::AcqRel);
+                if let Ok(tab) = res {
+                    if w.is_healthy() {
+                        let mut pool = w.warm_tabs.lock().await;
+                        if pool.len() < target {
+                            pool.push_back(tab);
+                            continue;
+                        }
+                    }
+                    // Worker recycled/died or pool already full: dispose unused warm context.
+                    let _ = w
+                        .cdp
+                        .call_timeout(
+                            "Target.disposeBrowserContext",
+                            serde_json::json!({ "browserContextId": tab.browser_context_id }),
+                            None,
+                            Duration::from_secs(2),
+                        )
+                        .await;
+                } else {
+                    break;
+                }
             }
         });
     }
@@ -659,6 +721,39 @@ impl AnthoEngine {
         let assigned = worker.mark_session_started();
         self.maybe_schedule_worker_recycle(Some(slot_idx), &worker, assigned);
 
+        // Fast path: check out a pre-warmed, pre-stealthed `about:blank` tab when this crawl uses
+        // default unproxied, non-keyed, default-viewport settings.
+        if !cache_context
+            && self.prewarm_tabs_per_worker > 0
+            && opts.proxy.is_none()
+            && opts.stealth.is_none()
+            && opts.viewport_width.is_none()
+        {
+            let warm = worker.warm_tabs.lock().await.pop_front();
+            if let Some(tab) = warm {
+                self.spawn_prewarm_replenish(&worker);
+                match CrawlSession::attach_warm_tab(
+                    worker.clone(),
+                    tab,
+                    opts,
+                    permit,
+                    Some(self.slot_available.clone()),
+                    self.asset_cache.clone(),
+                )
+                .await
+                {
+                    Ok(sess) => return Ok(sess),
+                    Err(e) => {
+                        if worker.active_sessions.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            worker.session_drained.notify_waiters();
+                        }
+                        self.slot_available.notify_waiters();
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
         let opts_for_cache = opts.clone();
         match CrawlSession::create_context_and_tab(
             worker.clone(),
@@ -749,6 +844,7 @@ impl AnthoEngine {
 
         if swapped {
             self.spawn_death_watcher(slot_idx, &replacement);
+            self.spawn_prewarm_replenish(&replacement);
             self.slot_available.notify_waiters();
         }
 
@@ -767,6 +863,7 @@ impl AnthoEngine {
         // Mark dead before dropping cached contexts so `CachedContextGuard::drop` skips
         // unnecessary CDP disposal RPCs on the worker we are about to kill.
         retiring.dead.store(true, Ordering::Release);
+        retiring.warm_tabs.lock().await.clear();
 
         let retired_contexts: Vec<CachedContext> = {
             let mut guard = self.cached_contexts.lock().await;
@@ -1088,6 +1185,8 @@ async fn spawn_worker(
         session_drained: Notify::new(),
         recycling: AtomicBool::new(false),
         dead: AtomicBool::new(false),
+        warm_tabs: Mutex::new(VecDeque::new()),
+        warm_in_flight: AtomicUsize::new(0),
         pid,
         child: std::sync::Mutex::new(Some(child)),
         profile_dir,

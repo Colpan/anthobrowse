@@ -540,7 +540,260 @@ pub struct CrawlSession {
     closed: bool,
 }
 
+/// A pre-created, isolated `BrowserContext` + `about:blank` tab with CDP domains enabled and
+/// default stealth shims already injected, ready for instant checkout.
+pub(crate) struct WarmTab {
+    pub(crate) browser_context_id: String,
+    pub(crate) target_id: String,
+    pub(crate) session_id: String,
+    pub(crate) viewport_width: u32,
+    pub(crate) viewport_height: u32,
+}
+
 impl CrawlSession {
+    /// Pre-warms an isolated `BrowserContext` + `about:blank` tab (CDP domains enabled + stealth
+    /// injected) in the background so the next default crawl skips tab creation & stealth setup.
+    pub(crate) async fn prewarm_tab(worker: &Arc<ShellWorker>) -> Result<WarmTab> {
+        let profile = StealthProfile::default_for_version(&worker.chrome_version);
+        let ctx_res = worker
+            .cdp
+            .call(
+                "Target.createBrowserContext",
+                json!({ "disposeOnDetach": true }),
+                None,
+            )
+            .await?;
+        let browser_context_id = ctx_res
+            .get("browserContextId")
+            .and_then(|s| s.as_str())
+            .ok_or_else(|| anyhow!("Missing browserContextId: {ctx_res}"))?
+            .to_string();
+
+        let mut create_params = json!({
+            "url": "about:blank",
+            "browserContextId": browser_context_id,
+            "width": profile.viewport_width,
+            "height": profile.viewport_height,
+        });
+        if worker.is_begin_frame_controlled {
+            create_params["enableBeginFrameControl"] = Value::Bool(true);
+        }
+        let target_res = worker
+            .cdp
+            .call("Target.createTarget", create_params, None)
+            .await?;
+        let target_id = target_res
+            .get("targetId")
+            .and_then(|s| s.as_str())
+            .ok_or_else(|| anyhow!("Missing targetId: {target_res}"))?
+            .to_string();
+
+        let attach_res = worker
+            .cdp
+            .call(
+                "Target.attachToTarget",
+                json!({ "targetId": target_id, "flatten": true }),
+                None,
+            )
+            .await?;
+        let session_id = attach_res
+            .get("sessionId")
+            .and_then(|s| s.as_str())
+            .ok_or_else(|| anyhow!("Missing sessionId: {attach_res}"))?
+            .to_string();
+
+        let dl_params = json!({
+            "behavior": "deny",
+            "browserContextId": browser_context_id,
+        });
+        let page_fut = worker.cdp.call("Page.enable", json!({}), Some(&session_id));
+        let runtime_fut = worker
+            .cdp
+            .call("Runtime.enable", json!({}), Some(&session_id));
+        let net_fut = worker
+            .cdp
+            .call("Network.enable", json!({}), Some(&session_id));
+        let dl_fut = async {
+            if worker
+                .cdp
+                .call("Browser.setDownloadBehavior", dl_params, None)
+                .await
+                .is_err()
+            {
+                let _ = worker
+                    .cdp
+                    .call(
+                        "Page.setDownloadBehavior",
+                        json!({ "behavior": "deny" }),
+                        Some(&session_id),
+                    )
+                    .await;
+            }
+        };
+        let headless_fut = async {
+            if worker.is_begin_frame_controlled {
+                worker
+                    .cdp
+                    .call("HeadlessExperimental.enable", json!({}), Some(&session_id))
+                    .await
+                    .map(|_| ())
+            } else {
+                Ok(())
+            }
+        };
+        let (page_res, runtime_res, net_res, (), headless_res) =
+            tokio::join!(page_fut, runtime_fut, net_fut, dl_fut, headless_fut);
+        page_res?;
+        runtime_res?;
+        net_res?;
+        headless_res?;
+
+        apply_stealth_to_session(&worker.cdp, &session_id, &profile).await?;
+
+        Ok(WarmTab {
+            browser_context_id,
+            target_id,
+            session_id,
+            viewport_width: profile.viewport_width,
+            viewport_height: profile.viewport_height,
+        })
+    }
+
+    /// Checks out a pre-warmed tab and installs only request-specific observers, URL blocks, and
+    /// Fetch interception in a single parallel wave.
+    pub(crate) async fn attach_warm_tab(
+        worker: Arc<ShellWorker>,
+        warm: WarmTab,
+        opts: SessionOptions,
+        worker_permit: Option<OwnedSemaphorePermit>,
+        slot_available: Option<Arc<Notify>>,
+        asset_cache: Option<Arc<SharedAssetCache>>,
+    ) -> Result<Self> {
+        let net_tracker = worker
+            .cdp
+            .register_network_tracker(&warm.session_id, opts.capture_url_patterns);
+        net_tracker.set_main_frame_id(&warm.target_id);
+
+        let use_fetch_stub = opts.stub_blocked_resources
+            || opts.block_analytics_keep_gtm
+            || opts.block_social_and_widgets;
+        let stub_policy = Arc::new(Mutex::new(StubPolicy {
+            stub_images: use_fetch_stub && opts.block_media_during_crawl,
+            stub_video: use_fetch_stub && opts.block_video,
+            stub_fonts: use_fetch_stub && opts.block_fonts,
+            block_analytics_keep_gtm: opts.block_analytics_keep_gtm,
+            block_social_and_widgets: opts.block_social_and_widgets,
+            block_trackers: use_fetch_stub && opts.block_trackers,
+            extra_blocked_urls: if use_fetch_stub {
+                opts.extra_blocked_urls.clone()
+            } else {
+                Vec::new()
+            },
+        }));
+
+        let initial_blocked = if use_fetch_stub {
+            build_blocked_urls(false, false, false, false, opts.block_private_network, &[])
+        } else {
+            build_blocked_urls(
+                opts.block_media_during_crawl,
+                opts.block_video,
+                opts.block_fonts,
+                opts.block_trackers,
+                opts.block_private_network,
+                &opts.extra_blocked_urls,
+            )
+        };
+
+        let observers_fut = install_runtime_observers(
+            &worker.cdp,
+            &warm.session_id,
+            opts.dom_settle_ms > 0,
+            opts.accelerate_timers,
+        );
+        let block_fut = async {
+            if !initial_blocked.is_empty() {
+                worker
+                    .cdp
+                    .call(
+                        "Network.setBlockedURLs",
+                        json!({ "urls": initial_blocked }),
+                        Some(&warm.session_id),
+                    )
+                    .await
+                    .map(|_| ())
+            } else {
+                Ok(())
+            }
+        };
+        let (observers_res, block_res) = tokio::join!(observers_fut, block_fut);
+        observers_res?;
+        block_res?;
+
+        let cache_active = opts.use_shared_cache && asset_cache.is_some();
+        let fetch_task = if cache_active || use_fetch_stub {
+            let (tx, rx) = mpsc::unbounded_channel();
+            net_tracker.set_fetch_pause_sender(tx);
+            Some(spawn_fetch_interceptor(
+                worker.cdp.clone(),
+                warm.session_id.clone(),
+                net_tracker.clone(),
+                if cache_active {
+                    asset_cache.clone()
+                } else {
+                    None
+                },
+                stub_policy.clone(),
+                rx,
+            ))
+        } else {
+            None
+        };
+
+        let sess = Self {
+            worker,
+            browser_context_id: warm.browser_context_id,
+            target_id: warm.target_id,
+            session_id: warm.session_id,
+            media_blocked: opts.block_media_during_crawl,
+            block_video: opts.block_video,
+            block_fonts: opts.block_fonts,
+            block_trackers: opts.block_trackers,
+            extra_blocked_urls: opts.extra_blocked_urls,
+            accelerate_timers: opts.accelerate_timers,
+            navigation_timeout_ms: opts.navigation_timeout_ms.max(1000),
+            ready_timeout_ms: opts.ready_timeout_ms.max(500),
+            dom_settle_ms: opts.dom_settle_ms,
+            fail_fast_on_block: opts.fail_fast_on_block,
+            fail_fast_on_not_found: opts.fail_fast_on_not_found,
+            block_private_network: opts.block_private_network,
+            viewport_width: warm.viewport_width,
+            viewport_height: warm.viewport_height,
+            net_tracker,
+            asset_cache,
+            use_shared_cache: opts.use_shared_cache,
+            use_fetch_stub,
+            stub_policy,
+            fetch_task,
+            _proxy_bridge: None,
+            proxy_stats_baseline: None,
+            _context_guard: None,
+            _worker_permit: worker_permit,
+            slot_available,
+            context_key: opts.context_key,
+            context_reused: false,
+            dispose_context_on_close: true,
+            blocked_by: Mutex::new(None),
+            visible_snapshots: Mutex::new(Vec::new()),
+            paintless_ticks: AtomicU64::new(0),
+            painted_frames: AtomicU64::new(0),
+            closed: false,
+        };
+        if cache_active || use_fetch_stub {
+            sess.sync_fetch_interception(false, true).await?;
+        }
+        Ok(sess)
+    }
+
     pub(crate) async fn create_context_and_tab(
         worker: Arc<ShellWorker>,
         opts: SessionOptions,
@@ -1296,6 +1549,8 @@ impl CrawlSession {
         let mut last_dom_nodes = 0u64;
         let mut dom_confirmed_safe = false;
         let mut stable_checks = 0u32;
+        let mut last_text_sig: Option<String> = None;
+        let mut text_stable_since: Option<Instant> = None;
         let mut step = 0usize;
 
         while Instant::now() < deadline {
@@ -1414,10 +1669,47 @@ impl CrawlSession {
                                 stable_checks = 0;
                             }
                             prev_dom_nodes = dom_nodes;
+
+                            // Cosmetic DOM churn (tickers, live chat, carousels) can keep
+                            // `dom_quiet_ms` near 0 even when readable text is completely stable.
+                            // Once loaded past `fallback_after` with >= 2s of critical network
+                            // quiet, exit early if the visible text signature is unchanged for 1.5s.
+                            if dom_nodes >= 100 && crit_quiet >= Duration::from_secs(2) {
+                                if let Ok(sig_val) = self
+                                    .evaluate(
+                                        r#"(() => {
+                                            const s = (document.body && document.body.innerText) ? document.body.innerText.trim() : '';
+                                            let h = 2166136261 >>> 0;
+                                            const step = Math.max(1, Math.floor(s.length / 2048));
+                                            for (let i = 0; i < s.length; i += step) {
+                                                h ^= s.charCodeAt(i);
+                                                h = Math.imul(h, 16777619) >>> 0;
+                                            }
+                                            return s.length + ':' + h;
+                                        })()"#,
+                                    )
+                                    .await
+                                {
+                                    if let Some(sig) = sig_val.as_str() {
+                                        if last_text_sig.as_deref() == Some(sig) {
+                                            if text_stable_since
+                                                .is_some_and(|t| t.elapsed() >= Duration::from_millis(1500))
+                                            {
+                                                break;
+                                            }
+                                        } else {
+                                            last_text_sig = Some(sig.to_string());
+                                            text_stable_since = Some(Instant::now());
+                                        }
+                                    }
+                                }
+                            }
                         }
                     } else {
                         // A script moved the tab to another document: time its load afresh.
                         ready_complete_since = None;
+                        last_text_sig = None;
+                        text_stable_since = None;
                     }
                 }
             }
@@ -1789,6 +2081,17 @@ impl CrawlSession {
         let mut all = prior;
         all.push(current);
         Ok(merge_visible_pages(&all, opts.max_blocks))
+    }
+
+    /// Extracts structured page metadata (`JSON-LD`, OpenGraph/Twitter meta, canonical URL,
+    /// `__NEXT_DATA__`, and small hydration globals) at 0 FPS with zero extra network requests.
+    pub async fn extract_structured(&self) -> Result<crate::structured::StructuredPageData> {
+        let val = self
+            .evaluate(crate::structured::EXTRACT_STRUCTURED_JS)
+            .await?;
+        let parsed: crate::structured::StructuredPageData = serde_json::from_value(val)
+            .context("Failed to deserialize StructuredPageData from browser")?;
+        Ok(parsed)
     }
 
     /// Serializes full DOM HTML and/or visible-only structural HTML (including open Shadow DOM

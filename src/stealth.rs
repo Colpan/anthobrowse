@@ -348,15 +348,31 @@ pub async fn install_runtime_observers(
   window.clearTimeout = wrappedClearTimeout;
 
   try {{
+    const NOISY_SEL = 'svg,canvas,[role="marquee"],.swiper,.slick-slider,.owl-carousel,.splide,#intercom-container,#hubspot-messages-iframe-container,.drift-frame-controller,#launcher,[data-intercom-target],[aria-live="off"]';
+    const isNoisyTarget = (node) => {{
+      const el = node && node.nodeType === 1 ? node : (node && node.parentElement);
+      if (!el || typeof el.closest !== 'function') return false;
+      try {{ return !!el.closest(NOISY_SEL); }} catch (_) {{ return false; }}
+    }};
     const mo = new MutationObserver((records) => {{
       const t = now();
-      window.__abLastAttrMutationAt = t;
-      window.__abMutationCount = (window.__abMutationCount || 0) + 1;
+      let sawAttr = false;
+      let sawChild = false;
       for (let i = 0; i < records.length; i++) {{
-        if (records[i].type === 'childList') {{
-          window.__abLastMutationAt = t;
+        const rec = records[i];
+        if (isNoisyTarget(rec.target)) continue;
+        sawAttr = true;
+        if (rec.type === 'childList') {{
+          sawChild = true;
           break;
         }}
+      }}
+      if (sawAttr) {{
+        window.__abLastAttrMutationAt = t;
+        window.__abMutationCount = (window.__abMutationCount || 0) + 1;
+      }}
+      if (sawChild) {{
+        window.__abLastMutationAt = t;
       }}
     }});
     mo.observe(document, {{
