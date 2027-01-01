@@ -488,6 +488,14 @@ pub struct SessionTelemetry {
     pub context_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_by: Option<String>,
+    /// True when this crawl automatically escalated to the configured fallback proxy (either via
+    /// retry after a 403/429/WAF block or via per-domain escalation memory).
+    #[serde(default)]
+    pub proxy_escalated: bool,
+    /// True when `--http-first` / `http_first: true` satisfied this request from plain HTTP static
+    /// HTML without launching a browser tab.
+    #[serde(default)]
+    pub http_first_hit: bool,
 }
 
 /// An isolated `BrowserContext` + tab running at **0 FPS (zero pixel painting)**
@@ -972,6 +980,8 @@ impl CrawlSession {
             context_reused: self.context_reused,
             context_key: self.context_key.clone(),
             blocked_by,
+            proxy_escalated: false,
+            http_first_hit: false,
         }
     }
 
@@ -1484,9 +1494,236 @@ impl CrawlSession {
     ) -> Result<VisiblePageExtraction> {
         let expr = build_visible_extract_js(opts);
         let raw = self.evaluate(&expr).await?;
-        let parsed: VisiblePageExtraction =
+        let mut parsed: VisiblePageExtraction =
             serde_json::from_value(raw).context("Failed parsing visible extraction output")?;
+        if opts.include_cross_origin_iframes {
+            let max_blocks = opts.max_blocks.max(1);
+            let mut remaining = max_blocks.saturating_sub(parsed.main_blocks.len());
+            if remaining > 0 {
+                let xframes = self.extract_cross_origin_iframes(&expr, opts).await;
+                for (frame_url, mut ext) in xframes {
+                    parsed.stats.total_dom_elements = parsed
+                        .stats
+                        .total_dom_elements
+                        .saturating_add(ext.stats.total_dom_elements);
+                    parsed.stats.hidden_elements_skipped = parsed
+                        .stats
+                        .hidden_elements_skipped
+                        .saturating_add(ext.stats.hidden_elements_skipped);
+                    parsed.stats.occluded_elements_skipped = parsed
+                        .stats
+                        .occluded_elements_skipped
+                        .saturating_add(ext.stats.occluded_elements_skipped);
+                    for mut blk in ext.main_blocks.drain(..) {
+                        if remaining == 0 {
+                            break;
+                        }
+                        if blk.frame_url.is_none() {
+                            blk.frame_url = Some(frame_url.clone());
+                        }
+                        parsed.main_blocks.push(blk);
+                        remaining -= 1;
+                    }
+                    for ov in ext.overlays.drain(..) {
+                        if parsed.overlays.len() >= 32 {
+                            break;
+                        }
+                        parsed.overlays.push(ov);
+                    }
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+                parsed.stats.main_blocks_count = parsed.main_blocks.len();
+                parsed.stats.overlays_count = parsed.overlays.len();
+            }
+        }
         Ok(parsed)
+    }
+
+    async fn extract_cross_origin_iframes(
+        &self,
+        extract_js: &str,
+        _opts: &VisibleExtractOptions,
+    ) -> Vec<(String, VisiblePageExtraction)> {
+        let Ok(tree) = self
+            .worker
+            .cdp
+            .call_timeout(
+                "Page.getFrameTree",
+                json!({}),
+                Some(&self.session_id),
+                Duration::from_secs(3),
+            )
+            .await
+        else {
+            return Vec::new();
+        };
+        let Some(root) = tree.get("frameTree") else {
+            return Vec::new();
+        };
+        let main_url = root
+            .pointer("/frame/url")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let main_origin = url_origin(main_url);
+
+        let mut frames: Vec<(String, String)> = Vec::new();
+        collect_cross_origin_child_frames(root, &main_origin, &mut frames);
+        if frames.is_empty() {
+            return Vec::new();
+        }
+        frames.truncate(8);
+
+        let mut out = Vec::new();
+        let mut oopif_targets: Option<Vec<(String, String)>> = None;
+
+        for (frame_id, frame_url) in frames {
+            // Fast path: same-process cross-origin iframe via Page.createIsolatedWorld.
+            let isolated_res = self
+                .worker
+                .cdp
+                .call_timeout(
+                    "Page.createIsolatedWorld",
+                    json!({
+                        "frameId": frame_id,
+                        "worldName": "anthobrowse_xframe",
+                        "grantUniveralAccess": false
+                    }),
+                    Some(&self.session_id),
+                    Duration::from_secs(3),
+                )
+                .await;
+
+            let evaluated = if let Ok(world) = isolated_res {
+                if let Some(ctx_id) = world.get("executionContextId").and_then(Value::as_i64) {
+                    self.worker
+                        .cdp
+                        .call_timeout(
+                            "Runtime.evaluate",
+                            json!({
+                                "expression": extract_js,
+                                "contextId": ctx_id,
+                                "returnByValue": true,
+                                "awaitPromise": true
+                            }),
+                            Some(&self.session_id),
+                            Duration::from_secs(5),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|r| {
+                            if r.get("exceptionDetails").is_some() {
+                                None
+                            } else {
+                                r.pointer("/result/value").cloned()
+                            }
+                        })
+                } else {
+                    None
+                }
+            } else {
+                // OOPIF fallback (e.g. under `--strict-isolation`): attach to iframe target directly.
+                if oopif_targets.is_none() {
+                    let targets = self
+                        .worker
+                        .cdp
+                        .call_timeout("Target.getTargets", json!({}), None, Duration::from_secs(3))
+                        .await
+                        .ok()
+                        .and_then(|v| {
+                            v.get("targetInfos").and_then(Value::as_array).map(|arr| {
+                                arr.iter()
+                                    .filter(|t| {
+                                        t.get("type").and_then(Value::as_str) == Some("iframe")
+                                    })
+                                    .filter_map(|t| {
+                                        let tid = t.get("targetId")?.as_str()?.to_string();
+                                        let turl = t.get("url")?.as_str()?.to_string();
+                                        Some((tid, turl))
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .unwrap_or_default();
+                    oopif_targets = Some(targets);
+                }
+                let matched_tid = oopif_targets.as_ref().and_then(|ts| {
+                    ts.iter()
+                        .find(|(tid, turl)| *tid == frame_id || *turl == frame_url)
+                        .map(|(tid, _)| tid.clone())
+                });
+                if let Some(tid) = matched_tid {
+                    if let Ok(att) = self
+                        .worker
+                        .cdp
+                        .call_timeout(
+                            "Target.attachToTarget",
+                            json!({ "targetId": tid, "flatten": true }),
+                            None,
+                            Duration::from_secs(3),
+                        )
+                        .await
+                    {
+                        let child_sid = att
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let val = if let Some(ref csid) = child_sid {
+                            self.worker
+                                .cdp
+                                .call_timeout(
+                                    "Runtime.evaluate",
+                                    json!({
+                                        "expression": extract_js,
+                                        "returnByValue": true,
+                                        "awaitPromise": true
+                                    }),
+                                    Some(csid),
+                                    Duration::from_secs(5),
+                                )
+                                .await
+                                .ok()
+                                .and_then(|r| {
+                                    if r.get("exceptionDetails").is_some() {
+                                        None
+                                    } else {
+                                        r.pointer("/result/value").cloned()
+                                    }
+                                })
+                        } else {
+                            None
+                        };
+                        if let Some(csid) = child_sid {
+                            let _ = self
+                                .worker
+                                .cdp
+                                .call_timeout(
+                                    "Target.detachFromTarget",
+                                    json!({ "sessionId": csid }),
+                                    None,
+                                    Duration::from_secs(2),
+                                )
+                                .await;
+                        }
+                        val
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            if let Some(val) = evaluated {
+                if let Ok(ext) = serde_json::from_value::<VisiblePageExtraction>(val) {
+                    if !ext.main_blocks.is_empty() || !ext.overlays.is_empty() {
+                        out.push((frame_url, ext));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Extracts ONLY visibly rendered text blocks and separated modal/banner overlay text at 0 FPS,
@@ -3540,6 +3777,42 @@ fn spawn_fetch_interceptor(
             });
         }
     })
+}
+
+fn url_origin(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return String::new();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    format!(
+        "{}://{}",
+        scheme.to_ascii_lowercase(),
+        authority.to_ascii_lowercase()
+    )
+}
+
+fn collect_cross_origin_child_frames(
+    node: &Value,
+    main_origin: &str,
+    out: &mut Vec<(String, String)>,
+) {
+    let Some(children) = node.get("childFrames").and_then(Value::as_array) else {
+        return;
+    };
+    for child in children {
+        if let Some(frame) = child.get("frame") {
+            let id = frame.get("id").and_then(Value::as_str).unwrap_or("");
+            let url = frame.get("url").and_then(Value::as_str).unwrap_or("");
+            if !id.is_empty()
+                && (url.starts_with("http://") || url.starts_with("https://"))
+                && url_origin(url) != main_origin
+                && !crate::action_probe::is_junk_embed_url(url)
+            {
+                out.push((id.to_string(), url.to_string()));
+            }
+        }
+        collect_cross_origin_child_frames(child, main_origin, out);
+    }
 }
 
 async fn dispose_cdp_session(

@@ -1,9 +1,13 @@
 pub mod gemini;
+pub mod openai_compat;
 
 pub use gemini::{
     estimate_cost_usd, estimate_extraction_cost_usd, DecisionsClient, GeminiDecisionClient,
     DEFAULT_DECISIONS_ENDPOINT, DEFAULT_DECISION_MODEL, DEFAULT_EXTRACTION_MODEL,
     DEFAULT_GENERATE_BASE_URL,
+};
+pub use openai_compat::{
+    OpenAiCompatDecisionClient, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL,
 };
 
 use crate::action_probe::{
@@ -255,8 +259,18 @@ pub fn build_backend_from_env(
             }
             Ok(Arc::new(client))
         }
+        "openai" | "openai-compat" | "ollama" | "vllm" | "litellm" => {
+            let mut client = OpenAiCompatDecisionClient::from_env()?;
+            if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+                client = client.with_model(m);
+            }
+            if rpm.is_some() || tpm.is_some() {
+                client = client.with_rate_limits(rpm, tpm);
+            }
+            Ok(Arc::new(client))
+        }
         other => bail!(
-            "unknown decision provider '{other}'; built-in providers: [gemini]. For custom models, implement `anthobrowse::DecisionBackend` in Rust."
+            "unknown decision provider '{other}'; built-in providers: [gemini, openai-compat]. For custom models, implement `anthobrowse::DecisionBackend` in Rust."
         ),
     }
 }

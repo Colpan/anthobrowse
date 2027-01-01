@@ -38,6 +38,10 @@ pub struct VisibleTextBlock {
     pub href: Option<String>,
     pub rect: BoundingRect,
     pub under_overlay: bool,
+    /// Set when this text block was extracted from a cross-origin `<iframe>` via CDP multi-frame
+    /// inspection (e.g. embedded SightMap, RentCafe, or booking widgets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -78,6 +82,11 @@ pub struct VisibleExtractOptions {
     pub include_under_overlay: bool,
     #[serde(default = "default_max_blocks")]
     pub max_blocks: usize,
+    /// Traverse non-junk cross-origin `<iframe>` documents via CDP multi-frame evaluation
+    /// (default `true`) so embedded floorplan/pricing widgets (e.g. SightMap, RentCafe) are
+    /// extracted in a single crawl.
+    #[serde(default = "default_true")]
+    pub include_cross_origin_iframes: bool,
 }
 
 fn default_true() -> bool {
@@ -92,6 +101,7 @@ impl Default for VisibleExtractOptions {
         Self {
             include_under_overlay: true,
             max_blocks: 500,
+            include_cross_origin_iframes: true,
         }
     }
 }
