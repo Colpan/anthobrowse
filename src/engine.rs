@@ -60,6 +60,12 @@ pub struct EngineConfig {
     pub asset_cache_disk_mb: usize,
     /// Default TTL in seconds for cached static assets without `Cache-Control: max-age` (default `86_400` = 24h).
     pub asset_cache_ttl_secs: u64,
+    /// Optional tier-2 fallback proxy (e.g. residential proxy) used automatically when a direct or
+    /// primary-proxy crawl hits a `401`/`403`/`429` or anti-bot challenge (`blocked_by`).
+    pub fallback_proxy: Option<UpstreamProxy>,
+    /// How long (seconds) a blocked host is remembered so subsequent crawls go straight to
+    /// `fallback_proxy` without wasting a direct attempt (default `3_600` = 1h).
+    pub fallback_proxy_ttl_secs: u64,
 }
 
 impl Default for EngineConfig {
@@ -77,6 +83,8 @@ impl Default for EngineConfig {
             asset_cache_dir: None,
             asset_cache_disk_mb: 512,
             asset_cache_ttl_secs: 86_400,
+            fallback_proxy: None,
+            fallback_proxy_ttl_secs: 3_600,
         }
     }
 }
@@ -173,6 +181,19 @@ struct CachedContext {
     last_used: Instant,
 }
 
+/// Live health, pool, proxy-escalation, and asset-cache metrics snapshot for [`AnthoEngine`].
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct EngineMetricsSnapshot {
+    pub healthy_workers: usize,
+    pub total_workers: usize,
+    pub active_sessions: usize,
+    pub peak_active_sessions: usize,
+    pub total_recycles: u64,
+    pub cached_contexts: usize,
+    pub escalated_hosts: usize,
+    pub asset_cache: Option<AssetCacheStats>,
+}
+
 /// Pool of stripped `chrome-headless-shell` processes running with
 /// `--enable-begin-frame-control` (0 FPS idle compositor) and zero-downtime auto-recycling.
 pub struct AnthoEngine {
@@ -186,6 +207,9 @@ pub struct AnthoEngine {
     workers: RwLock<Vec<Arc<ShellWorker>>>,
     cached_contexts: Mutex<HashMap<String, CachedContext>>,
     asset_cache: Option<Arc<SharedAssetCache>>,
+    fallback_proxy: Option<UpstreamProxy>,
+    fallback_proxy_ttl: Duration,
+    escalated_hosts: std::sync::Mutex<HashMap<String, Instant>>,
     slot_available: Arc<Notify>,
     rr_index: AtomicUsize,
     next_worker_seq: AtomicU64,
@@ -243,6 +267,9 @@ impl AnthoEngine {
             workers: RwLock::new(workers.clone()),
             cached_contexts: Mutex::new(HashMap::new()),
             asset_cache,
+            fallback_proxy: cfg.fallback_proxy,
+            fallback_proxy_ttl: Duration::from_secs(cfg.fallback_proxy_ttl_secs.max(60)),
+            escalated_hosts: std::sync::Mutex::new(HashMap::new()),
             slot_available: Arc::new(Notify::new()),
             rr_index: AtomicUsize::new(0),
             next_worker_seq: AtomicU64::new(count as u64),
@@ -258,6 +285,83 @@ impl AnthoEngine {
 
     pub fn asset_cache_stats(&self) -> Option<AssetCacheStats> {
         self.asset_cache.as_ref().map(|c| c.stats())
+    }
+
+    pub fn fallback_proxy(&self) -> Option<UpstreamProxy> {
+        self.fallback_proxy.clone()
+    }
+
+    /// Returns `true` if `url`'s host was recently blocked (`401`/`403`/`429`/WAF) and is still
+    /// within `fallback_proxy_ttl`, so callers can route straight to the fallback proxy.
+    pub fn should_use_fallback_proxy(&self, url: &str) -> bool {
+        let host = extract_host_key(url);
+        if host.is_empty() {
+            return false;
+        }
+        let Ok(mut map) = self.escalated_hosts.lock() else {
+            return false;
+        };
+        if let Some(&since) = map.get(&host) {
+            if since.elapsed() < self.fallback_proxy_ttl {
+                return true;
+            }
+            map.remove(&host);
+        }
+        false
+    }
+
+    /// Records `url`'s host in per-domain proxy escalation memory until `fallback_proxy_ttl` expires.
+    pub fn mark_host_escalated(&self, url: &str) {
+        let host = extract_host_key(url);
+        if host.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.escalated_hosts.lock() {
+            if map.len() >= 4096 {
+                let ttl = self.fallback_proxy_ttl;
+                map.retain(|_, ts| ts.elapsed() < ttl);
+            }
+            map.insert(host, Instant::now());
+        }
+    }
+
+    pub fn escalated_hosts_count(&self) -> usize {
+        self.escalated_hosts
+            .lock()
+            .map(|mut m| {
+                let ttl = self.fallback_proxy_ttl;
+                m.retain(|_, ts| ts.elapsed() < ttl);
+                m.len()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Live snapshot of worker health, active/peak sessions, recycles, escalated hosts, and cache stats.
+    pub async fn metrics_snapshot(&self) -> EngineMetricsSnapshot {
+        let workers = self.workers.read().await;
+        let total_workers = workers.len();
+        let mut healthy_workers = 0usize;
+        let mut active_sessions = 0usize;
+        let mut peak_active_sessions = 0usize;
+        for w in workers.iter() {
+            if w.is_healthy() {
+                healthy_workers += 1;
+            }
+            active_sessions += w.active_sessions.load(Ordering::Acquire);
+            peak_active_sessions += w.peak_active_sessions.load(Ordering::Acquire);
+        }
+        drop(workers);
+        let cached_contexts = self.cached_contexts.lock().await.len();
+        EngineMetricsSnapshot {
+            healthy_workers,
+            total_workers,
+            active_sessions,
+            peak_active_sessions,
+            total_recycles: self.recycle_count.load(Ordering::Relaxed),
+            cached_contexts,
+            escalated_hosts: self.escalated_hosts_count(),
+            asset_cache: self.asset_cache_stats(),
+        }
     }
 
     pub async fn worker_pids(&self) -> Vec<u32> {
@@ -988,4 +1092,20 @@ async fn spawn_worker(
         child: std::sync::Mutex::new(Some(child)),
         profile_dir,
     })
+}
+
+fn extract_host_key(url: &str) -> String {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .split(']')
+            .next()
+            .unwrap_or(host_port)
+            .trim_start_matches('[')
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    host.to_ascii_lowercase()
 }

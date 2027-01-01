@@ -197,9 +197,21 @@ For high-volume or proxy-metered crawls, Anthobrowse ships an opt-in bandwidth-s
 # CLI: enable all bandwidth savers + optional disk cache persistence
 anthobrowse crawl "https://example.com" --bandwidth-saver --asset-cache-dir /tmp/ab-cache
 
-# Daemon: configure shared compressed RAM + disk cache across all workers
-anthobrowse serve --tcp 127.0.0.1:9876 --workers 2 --asset-cache-mb 128 --asset-cache-dir /data/cache
+# Daemon: configure shared compressed RAM + disk cache, metrics HTTP, and fallback proxy
+anthobrowse serve --tcp 127.0.0.1:9876 --metrics-http 127.0.0.1:9877 \
+  --workers 2 --asset-cache-mb 128 --asset-cache-dir /data/cache \
+  --fallback-proxy "http://user:pass@residential.example.com:8080"
 ```
+
+---
+
+## Orchestration, Observability & Cross-Origin Iframes
+
+* **Cross-Origin Iframe Extraction (`include_cross_origin_iframes: true`, default on):** `extract_visible` automatically traverses non-junk cross-origin `<iframe>` documents (e.g. embedded SightMap, RentCafe, Entrata, and booking widgets) via CDP `Page.createIsolatedWorld` (with OOPIF `Target.attachToTarget` fallback under `--strict-isolation`) and tags extracted blocks with `frame_url`. Pass `--no-cross-origin-iframes` to opt out.
+* **Two-Tier Proxy Escalation & Per-Domain Memory (`--fallback-proxy`, `--fallback-proxy-ttl-secs 3600`):** Tries direct/primary crawls first and automatically retries once via `fallback_proxy` on `401`/`403`/`429` or WAF blocks, remembering blocked hostnames in-memory so subsequent crawls skip the wasted direct attempt (`telemetry.proxy_escalated`).
+* **Daemon Health & Prometheus Metrics (`--metrics-http 127.0.0.1:9877`):** Lightweight zero-dependency HTTP server exposing `GET /healthz` (`200`/`503` liveness), `GET /metrics` (Prometheus text format covering workers, active sessions, recycles, escalated hosts, and `SharedAssetCache` stats), and `GET /metrics.json`.
+* **Built-In HTTP-First Fast Path (`--http-first` / `http_first: true`):** Fetches HTML over plain HTTP first (with full per-hop SSRF validation), returns immediately on rich static pages with **0 browser CPU** (`telemetry.http_first_hit`), or hands the already-fetched HTML straight into `goto_document` when browser JS or screenshots are needed (never fetching the main document twice).
+* **OpenAI-Compatible Decision Backend (`--provider openai-compat` under `--features decision`):** Plugs OpenAI, LiteLLM, OpenRouter, Ollama, or vLLM into `anthobrowse investigate` via `OPENAI_DECISION_BASE_URL`, `OPENAI_DECISION_MODEL`, and `OPENAI_DECISION_API_KEY`.
 
 ---
 

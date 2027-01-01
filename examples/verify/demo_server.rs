@@ -18,12 +18,14 @@ pub struct VerifyServer {
     pub cdn_img_hits: Arc<AtomicU64>,
     pub analytics_stub_hits: Arc<AtomicU64>,
     pub blocked_iframe_hits: Arc<AtomicU64>,
+    pub spa_shell_hits: Arc<AtomicU64>,
 }
 
 impl VerifyServer {
     pub async fn start() -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let addr = listener.local_addr()?;
+        let port = addr.port();
         let top_image_hits = Arc::new(AtomicU64::new(0));
         let deep_image_hits = Arc::new(AtomicU64::new(0));
         let prefetched_page_hits = Arc::new(AtomicU64::new(0));
@@ -31,6 +33,7 @@ impl VerifyServer {
         let cdn_img_hits = Arc::new(AtomicU64::new(0));
         let analytics_stub_hits = Arc::new(AtomicU64::new(0));
         let blocked_iframe_hits = Arc::new(AtomicU64::new(0));
+        let spa_shell_hits = Arc::new(AtomicU64::new(0));
         let top_c = top_image_hits.clone();
         let deep_c = deep_image_hits.clone();
         let pref_c = prefetched_page_hits.clone();
@@ -38,6 +41,7 @@ impl VerifyServer {
         let img_c = cdn_img_hits.clone();
         let ana_c = analytics_stub_hits.clone();
         let ifr_c = blocked_iframe_hits.clone();
+        let spa_c = spa_shell_hits.clone();
 
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -48,8 +52,9 @@ impl VerifyServer {
                 let ic = img_c.clone();
                 let ac = ana_c.clone();
                 let fc = ifr_c.clone();
+                let sc = spa_c.clone();
                 tokio::spawn(async move {
-                    let _ = serve_conn(stream, tc, dc, pc, bc, ic, ac, fc).await;
+                    let _ = serve_conn(stream, port, tc, dc, pc, bc, ic, ac, fc, sc).await;
                 });
             }
         });
@@ -63,6 +68,7 @@ impl VerifyServer {
             cdn_img_hits,
             analytics_stub_hits,
             blocked_iframe_hits,
+            spa_shell_hits,
         })
     }
 
@@ -254,6 +260,7 @@ pub async fn start_mock_socks5_proxy(
 #[allow(clippy::too_many_arguments)]
 async fn serve_conn(
     mut stream: TcpStream,
+    port: u16,
     top_img_counter: Arc<AtomicU64>,
     deep_img_counter: Arc<AtomicU64>,
     prefetched_page_counter: Arc<AtomicU64>,
@@ -261,6 +268,7 @@ async fn serve_conn(
     cdn_img_counter: Arc<AtomicU64>,
     analytics_stub_counter: Arc<AtomicU64>,
     blocked_iframe_counter: Arc<AtomicU64>,
+    spa_shell_counter: Arc<AtomicU64>,
 ) -> Result<()> {
     let mut buf = [0u8; 8192];
     let n = stream.read(&mut buf).await?;
@@ -284,6 +292,79 @@ async fn serve_conn(
     }
 
     match path {
+        "/xorigin-host" => {
+            let doc = format!(
+                r#"<!DOCTYPE html><html><body>
+                    <h1>Property Floorplans Page</h1>
+                    <iframe id="xframe" src="http://localhost:{port}/xorigin-child" width="800" height="400"></iframe>
+                </body></html>"#
+            );
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                None,
+                doc.as_bytes(),
+            )
+            .await?;
+        }
+        "/xorigin-child" => {
+            let doc = br#"<!DOCTYPE html><html><body>
+                <h2>Embedded SightMap Floorplans</h2>
+                <p>Unit 412 - 1 Bed / 1 Bath - $2,150/mo - Available Now</p>
+            </body></html>"#;
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", None, doc).await?;
+        }
+        "/static-rich" => {
+            let body_copy = "Transparent monthly leasing terms with zero hidden fees and instant availability. ".repeat(8);
+            let doc = format!(
+                "<!DOCTYPE html><html><head><title>Static Property Overview</title></head><body><h1>Static Property Overview</h1><p>{body_copy}</p><p>Studio starting at $1,650/mo.</p><p>1 Bedroom starting at $2,050/mo.</p></body></html>"
+            );
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                None,
+                doc.as_bytes(),
+            )
+            .await?;
+        }
+        "/spa-shell" => {
+            spa_shell_counter.fetch_add(1, Ordering::Relaxed);
+            let doc = br#"<!DOCTYPE html><html><head><title>SPA Floorplans</title></head><body>
+                <div id="root"></div>
+                <script>
+                    document.getElementById('root').innerHTML = '<h2>Hydrated SPA Unit #508: $2,499/mo</h2>';
+                </script>
+            </body></html>"#;
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", None, doc).await?;
+        }
+        "/proxy-gated" => {
+            let via_proxy = headers.iter().any(|h| {
+                h.get(0)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|k| k.eq_ignore_ascii_case("proxy-authorization"))
+            });
+            if !via_proxy {
+                write_resp(
+                    &mut stream,
+                    "403 Forbidden",
+                    "text/html; charset=utf-8",
+                    None,
+                    b"<!DOCTYPE html><html><body><h1>Access Denied</h1><p>Direct datacenter IP blocked</p></body></html>",
+                )
+                .await?;
+            } else {
+                write_resp(
+                    &mut stream,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    None,
+                    b"<!DOCTYPE html><html><body><h1>Proxy Escalation Succeeded</h1><p>Residential Content Unlocked</p></body></html>",
+                )
+                .await?;
+            }
+        }
         "/bandwidth-demo" => {
             let doc = br#"<!DOCTYPE html><html><head>
                 <script src="/shared-bundle.js"></script>

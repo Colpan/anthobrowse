@@ -5,6 +5,8 @@ pub mod daemon;
 #[cfg(feature = "decision")]
 pub mod decision;
 pub mod engine;
+pub mod http_first;
+pub mod metrics;
 pub mod proxy;
 pub mod security;
 pub mod session;
@@ -32,12 +34,14 @@ pub use decision::{
     DecisionContentBlock, DecisionFuture, DecisionInput, DecisionQuestion, DecisionResponse,
     DecisionUsage, DecisionsClient, EvidencePage, ExtractionResult, ExtractionSpec,
     GeminiDecisionClient, InvestigationOptions, InvestigationReport, InvestigationStatus,
-    RateLimitGovernor, StepDecisionRecord, DEFAULT_DECISION_PROVIDER,
+    OpenAiCompatDecisionClient, RateLimitGovernor, StepDecisionRecord, DEFAULT_DECISION_PROVIDER,
 };
 pub use engine::{
     current_chrome_for_testing_platform, default_browser_cache_dir, locate_headless_shell_binary,
-    AnthoEngine, BrowserMode, EngineConfig,
+    AnthoEngine, BrowserMode, EngineConfig, EngineMetricsSnapshot,
 };
+pub use http_first::{fetch_http_first, HttpFirstOutcome};
+pub use metrics::{render_prometheus, serve_metrics_http};
 pub use proxy::UpstreamProxy;
 pub use security::{is_non_public_ip, validate_navigation_url_async, validate_navigation_url_sync};
 pub use session::{
