@@ -409,6 +409,45 @@ impl AnthoEngine {
         removed.is_some()
     }
 
+    /// Gracefully drains active sessions (up to 5s), clears cached contexts and pre-warmed tabs,
+    /// and explicitly kills/reaps every Chrome worker child process so container stops leave zero
+    /// orphaned processes or temp profile dirs.
+    pub async fn shutdown(&self) {
+        let workers: Vec<Arc<ShellWorker>> = {
+            let mut guard = self.workers.write().await;
+            for w in guard.iter() {
+                // Mark recycling=true first so `spawn_death_watcher` never respawns a worker
+                // while we are shutting down.
+                w.recycling.store(true, Ordering::Release);
+            }
+            std::mem::take(&mut *guard)
+        };
+
+        // Briefly wait for in-flight sessions to finish before terminating Chrome processes.
+        let drain_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < drain_deadline
+            && workers
+                .iter()
+                .any(|w| w.active_sessions.load(Ordering::Acquire) > 0)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        for w in &workers {
+            w.dead.store(true, Ordering::Release);
+            w.warm_tabs.lock().await.clear();
+        }
+        self.cached_contexts.lock().await.clear();
+
+        let _ = tokio::task::spawn_blocking(move || {
+            for w in &workers {
+                w.terminate();
+                let _ = std::fs::remove_dir_all(&w.profile_dir);
+            }
+        })
+        .await;
+    }
+
     fn spawn_death_watcher(self: &Arc<Self>, slot_idx: usize, worker: &Arc<ShellWorker>) {
         let engine_weak = Arc::downgrade(self);
         // Hold a Weak reference (not a strong Arc!) so retiring a worker drops its last strong

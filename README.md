@@ -62,7 +62,7 @@ docker run --rm --shm-size=1g --cap-add=SYS_ADMIN \
   investigate "https://example.com" --goal "Find pricing and fee disclosures" --out /data/report.json
 ```
 
-> **Container sandbox & permissions note:** The image bundles `/usr/bin/tini` as its `ENTRYPOINT` (so `--init` / `init: true` is not needed, ensuring compatibility with Finch / `nerdctl` hosts) and runs as non-root `uid 10001` (`anthobrowse`)—make host bind mounts writable via `mkdir -p data && sudo chown 10001:10001 data`. `--cap-add=SYS_ADMIN` keeps Chromium's OS sandbox **enabled** inside Docker; on platforms that disallow `SYS_ADMIN` (e.g. Cloud Run, Fargate, locked-down Kubernetes), omit `--cap-add=SYS_ADMIN` and pass `-e CHROME_NO_SANDBOX=1` instead. To build a slim image without the `decision` feature, pass `--build-arg CARGO_FEATURES=""`.
+> **Container sandbox, Chrome pinning & permissions note:** The image pins a reproducible `chrome-headless-shell` build (`ARG CHROME_VERSION=159.0.8154.112`, overridable with `--build-arg CHROME_VERSION=<ver>` or `--build-arg CHROME_VERSION=latest`), bundles `/usr/bin/tini` as its `ENTRYPOINT` (so `--init` / `init: true` is not needed, ensuring compatibility with Finch / `nerdctl` hosts), exposes `--metrics-http` on `:9877` (`/healthz`, `/metrics`, `/metrics.json`), and runs as non-root `uid 10001` (`anthobrowse`)—make host bind mounts writable via `mkdir -p data && sudo chown 10001:10001 data`. `--cap-add=SYS_ADMIN` keeps Chromium's OS sandbox **enabled** inside Docker; on platforms that disallow `SYS_ADMIN` (e.g. Cloud Run, Fargate, locked-down Kubernetes), omit `--cap-add=SYS_ADMIN` and pass `-e CHROME_NO_SANDBOX=1` instead. To build a slim image without the `decision` feature, pass `--build-arg CARGO_FEATURES=""`.
 
 ### 0b. Install Standalone Executable
 Install the standalone CLI (with `--features decision` included) and bootstrap `chrome-headless-shell` automatically into your user cache directory:
@@ -82,7 +82,7 @@ Install the standalone CLI (with `--features decision` included) and bootstrap `
   irm https://raw.githubusercontent.com/Colpan/anthobrowse/main/scripts/install.ps1 | iex
   ```
 
-You can also run `anthobrowse setup` (or `anthobrowse setup --check` / `anthobrowse --version`) at any time—`anthobrowse` automatically discovers `chrome-headless-shell` in `~/.cache/anthobrowse` (Linux), `~/Library/Caches/anthobrowse` (macOS), or `%LOCALAPPDATA%\anthobrowse` (Windows), so it runs from any directory on `PATH`.
+You can also run `anthobrowse setup` (or `anthobrowse setup --check` / `anthobrowse --version`; set `ANTHOBROWSE_CHROME_VERSION=159.0.8154.112` to pin a specific Chrome for Testing release) at any time—`anthobrowse` automatically discovers `chrome-headless-shell` in `~/.cache/anthobrowse` (Linux), `~/Library/Caches/anthobrowse` (macOS), or `%LOCALAPPDATA%\anthobrowse` (Windows), so it runs from any directory on `PATH`.
 
 ### 1. Build from Source (Optional)
 If building from a local git clone, install `chrome-headless-shell` via `cargo run --release -- setup` (or the standalone scripts):
@@ -105,12 +105,17 @@ cargo run --release --example verify
 
 ### 3. CLI Usage
 ```bash
-# Extract full HTML, visible-only HTML, and visible text blocks through a slow proxy at 0 FPS
+# Extract full HTML, visible-only HTML, visible text blocks, and JSON-LD/OpenGraph/__NEXT_DATA__ at 0 FPS
 cargo run --release -- crawl "https://example.com" \
   --ready-selector "#app-hydrated" \
   --nav-timeout-ms 45000 --ready-timeout-ms 15000 \
-  --html --visible-html --visible-only --force-dynamic \
+  --html --visible-html --visible-only --extract-structured --force-dynamic \
   --capture-url "*/api/*"
+
+# Fast bandwidth-saving crawl with HTTP-first static bypass & automatic fallback proxy escalation
+cargo run --release -- crawl "https://example.com" \
+  --http-first --bandwidth-saver --visible-only --extract-structured \
+  --fallback-proxy "http://user:pass@residential.example.com:8080"
 
 # Crawl at 0 FPS, check visibility, strip modals, and capture a full-page or cropped screenshot
 cargo run --release -- crawl "https://example.com" \
@@ -118,17 +123,23 @@ cargo run --release -- crawl "https://example.com" \
   --screenshot full.png --full-page --strip-overlays \
   --proxy "socks5://user:pass@proxy.example.com:1080"
 
-# Run a batch from a URL file
-cargo run --release -- batch examples/urls.example.txt --workers 2 --concurrency 8
+# Run a polite, resumable NDJSON batch with per-domain concurrency caps and retries
+cargo run --release -- batch examples/urls.example.txt \
+  --workers 2 --concurrency 12 --per-domain-concurrency 2 --retries 1 \
+  --bandwidth-saver --http-first --visible-only --extract-structured \
+  --out results/batch.jsonl --resume
 ```
 
 ### 4. Persistent Multiplexed Binary Daemon
-Start the daemon on Linux (Unix Domain Socket + TCP) or Windows (TCP):
+Start the daemon on Linux (Unix Domain Socket + TCP) or Windows (TCP) with pre-warmed tabs, persistent asset cache, and Prometheus/healthz HTTP observability:
 ```bash
 cargo run --release -- serve \
   --unix /tmp/anthobrowse.sock \
   --tcp 127.0.0.1:9876 \
+  --metrics-http 127.0.0.1:9877 \
   --workers 4 \
+  --prewarm-tabs 1 \
+  --asset-cache-dir /tmp/anthobrowse-cache \
   --recycle-every 500
 ```
 

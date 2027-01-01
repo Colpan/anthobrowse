@@ -318,7 +318,13 @@ async fn serve_conn(
         "/static-rich" => {
             let body_copy = "Transparent monthly leasing terms with zero hidden fees and instant availability. ".repeat(8);
             let doc = format!(
-                "<!DOCTYPE html><html><head><title>Static Property Overview</title></head><body><h1>Static Property Overview</h1><p>{body_copy}</p><p>Studio starting at $1,650/mo.</p><p>1 Bedroom starting at $2,050/mo.</p></body></html>"
+                r#"<!DOCTYPE html><html><head>
+                <title>Static Property Overview</title>
+                <meta property="og:title" content="Static Property OG">
+                <link rel="canonical" href="https://example.com/static-rich">
+                <script type="application/ld+json">{{"@type":"ApartmentComplex","name":"Static Property","offers":{{"price":1650}}}}</script>
+                <script id="__NEXT_DATA__" type="application/json">{{"props":{{"pageProps":{{"promo":"Free Parking"}}}}}}</script>
+                </head><body><h1>Static Property Overview</h1><p>{body_copy}</p><p>Studio starting at $1,650/mo.</p><p>1 Bedroom starting at $2,050/mo.</p></body></html>"#
             );
             write_resp(
                 &mut stream,
@@ -328,6 +334,26 @@ async fn serve_conn(
                 doc.as_bytes(),
             )
             .await?;
+        }
+        "/noisy-carousel" => {
+            let doc = br#"<!DOCTYPE html><html><head><title>Noisy Carousel</title></head><body>
+                <main><h1>Stable Main Heading</h1><p>Stable pricing: $1,950/mo.</p></main>
+                <div class="swiper"><div class="swiper-wrapper"><div class="swiper-slide">Slide 0</div></div></div>
+                <script>
+                  let n = 0;
+                  setInterval(() => {
+                    const wrap = document.querySelector('.swiper-wrapper');
+                    if (wrap) {
+                      const d = document.createElement('div');
+                      d.className = 'swiper-slide';
+                      d.textContent = 'Slide ' + (++n);
+                      wrap.appendChild(d);
+                      if (wrap.children.length > 3) wrap.removeChild(wrap.firstChild);
+                    }
+                  }, 100);
+                </script>
+            </body></html>"#;
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", None, doc).await?;
         }
         "/spa-shell" => {
             spa_shell_counter.fetch_add(1, Ordering::Relaxed);
