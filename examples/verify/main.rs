@@ -1861,6 +1861,28 @@ async fn verify_real_world_fixes(
         bail!("Unexpected POST /crawl HTTP response: {post_resp}");
     }
 
+    // 11f) POST /crawl/batch concurrent HTTP JSON batch API
+    let batch_body = serde_json::json!({
+        "concurrency": 2,
+        "requests": [
+            { "url": format!("{base_url}/static-rich"), "http_first": true },
+            { "url": format!("{base_url}/sample.pdf"), "http_first": true, "extract_visible": {} }
+        ]
+    })
+    .to_string();
+    let batch_raw = ureq::post(&format!("http://{m_addr}/crawl/batch"))
+        .header("Content-Type", "application/json")
+        .send(batch_body.as_bytes())?
+        .body_mut()
+        .read_to_string()?;
+    let batch_resp: Vec<serde_json::Value> = serde_json::from_str(&batch_raw)?;
+    if batch_resp.len() != 2
+        || batch_resp[0]["ok"] != serde_json::Value::Bool(true)
+        || batch_resp[1]["ok"] != serde_json::Value::Bool(true)
+    {
+        bail!("Unexpected POST /crawl/batch response: {batch_raw}");
+    }
+
     println!(
         "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok | deferred popovers + click settle ok ({def_ms}ms) | stacked-overlay + fixed-escape + anim-settle ok ({edge_ms}ms) | cookie-dismiss + monotonic dynamic-disclosures ok | shared-cache + single-flight + 200-stubbing ok (1/3 bundle hits, 0 img/analytics/iframe hits, {}B -> {}B gzip) | xorigin-iframe + proxy-escalation + /healthz+/metrics + POST /crawl + 304/hash + PDF + noisy-carousel ({noisy_ms}ms) ok",
         cache_stats.uncompressed_bytes,

@@ -456,6 +456,9 @@ impl CdpConnection {
         tokio::spawn(async move {
             while let Some(Ok(msg)) = read.next().await {
                 let Message::Text(txt) = msg else { continue };
+                if !is_relevant_cdp_frame(&txt) {
+                    continue;
+                }
                 let Ok(val) = serde_json::from_str::<Value>(&txt) else {
                     continue;
                 };
@@ -728,6 +731,25 @@ pub(crate) fn wildcard_match(pattern: &str, text: &str) -> bool {
     true
 }
 
+/// Fast zero-allocation pre-filter for incoming CDP WebSocket text frames.
+/// Always passes command responses (which contain `"id":`) and the 6 event methods
+/// dispatched by [`dispatch_network_event`], while dropping noisy Chrome events
+/// (`Network.dataReceived`, `Runtime.consoleAPICalled`, `Page.frame*`, etc.) before
+/// invoking `serde_json::from_str`.
+#[inline]
+fn is_relevant_cdp_frame(txt: &str) -> bool {
+    let prefix = txt.get(..96).unwrap_or(txt);
+    if let Some(after) = prefix.strip_prefix("{\"method\":\"") {
+        return after.starts_with("Fetch.requestPaused\"")
+            || after.starts_with("Network.requestWillBeSent\"")
+            || after.starts_with("Network.responseReceived\"")
+            || after.starts_with("Network.loadingFinished\"")
+            || after.starts_with("Network.loadingFailed\"")
+            || after.starts_with("Network.requestServedFromCache\"");
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::{dispatch_network_event, wildcard_match, SessionNetworkTracker};
@@ -860,5 +882,22 @@ mod tests {
             &json!({ "params": { "requestId": "req-api", "encodedDataLength": 512 } }),
         );
         assert_eq!(tracker.critical_inflight_and_quiet().0, 0);
+    }
+
+    #[test]
+    fn cdp_fast_path_skips_ignored_events_and_keeps_responses_and_handled_events() {
+        assert!(super::is_relevant_cdp_frame(r#"{"id":42,"result":{}}"#));
+        assert!(super::is_relevant_cdp_frame(
+            r#"{"method":"Network.requestWillBeSent","params":{},"sessionId":"S1"}"#
+        ));
+        assert!(super::is_relevant_cdp_frame(
+            r#"{"method":"Fetch.requestPaused","params":{},"sessionId":"S1"}"#
+        ));
+        assert!(!super::is_relevant_cdp_frame(
+            r#"{"method":"Network.dataReceived","params":{"dataLength":16384},"sessionId":"S1"}"#
+        ));
+        assert!(!super::is_relevant_cdp_frame(
+            r#"{"method":"Runtime.consoleAPICalled","params":{},"sessionId":"S1"}"#
+        ));
     }
 }

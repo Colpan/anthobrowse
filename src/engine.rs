@@ -361,6 +361,21 @@ impl AnthoEngine {
         }
     }
 
+    /// Returns `true` when `url`'s host has consistently required Chrome (SPA shell) in prior
+    /// crawls, allowing `--http-first` to skip the wasted plain-HTTP round-trip.
+    pub fn should_skip_http_first(&self, url: &str) -> bool {
+        let host = extract_host_key(url);
+        !host.is_empty() && self.domain_profiles.is_known_spa(&host)
+    }
+
+    /// Records observed navigation+settle latency (ms) for `url`'s host in the domain profile store.
+    pub fn record_settle_ms(&self, url: &str, settle_ms: u64) {
+        let host = extract_host_key(url);
+        if !host.is_empty() {
+            self.domain_profiles.record_settle_ms(&host, settle_ms);
+        }
+    }
+
     fn spawn_idle_scaler(self: &Arc<Self>) {
         let engine_weak = Arc::downgrade(self);
         tokio::spawn(async move {

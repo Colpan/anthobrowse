@@ -758,7 +758,13 @@ async fn execute_crawl_attempt(
     let mut doc_etag: Option<String> = None;
     let mut doc_last_modified: Option<String> = None;
     let cond_requested = req.if_none_match.is_some() || req.if_modified_since.is_some();
-    if (req.http_first || cond_requested) && req.steps.is_empty() && !req.url.is_empty() {
+    let is_pdf_hint = req.url.to_ascii_lowercase().contains(".pdf");
+    let skip_known_spa = !cond_requested && !is_pdf_hint && engine.should_skip_http_first(&req.url);
+    if (req.http_first || cond_requested)
+        && !skip_known_spa
+        && req.steps.is_empty()
+        && !req.url.is_empty()
+    {
         let force_browser = req.screenshot.is_some()
             || req.probe_actions.is_some()
             || req.force_dynamic.is_some()
@@ -994,6 +1000,7 @@ async fn execute_crawl_attempt(
             step_screenshots,
             img_bytes,
         ) = if req.steps.is_empty() {
+            let nav_t0 = std::time::Instant::now();
             if let Some((final_url, headers, body_b64)) = prefetched_doc.take() {
                 sess.goto_document(&final_url, &headers, &body_b64).await?;
             } else {
@@ -1004,6 +1011,7 @@ async fn execute_crawl_attempt(
                 )
                 .await?;
             }
+            engine.record_settle_ms(&req.url, nav_t0.elapsed().as_millis() as u64);
 
             if let Some(ref dl_opts) = req.force_dynamic {
                 let mut opts = dl_opts.clone();

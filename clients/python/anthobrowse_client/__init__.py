@@ -55,5 +55,21 @@ class AnthobrowseHttpClient:
         with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
+    def crawl_batch(
+        self,
+        requests: list[Dict[str, Any]],
+        concurrency: int = 8,
+        timeout: Optional[float] = None,
+    ) -> list[Dict[str, Any]]:
+        data = json.dumps({"requests": requests, "concurrency": concurrency}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base_url}/crawl/batch",
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
 
 __all__ = ["AnthobrowseClient", "AnthobrowseHttpClient", "CrawlResponse"]

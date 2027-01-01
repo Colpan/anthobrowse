@@ -29,7 +29,8 @@ ureq = { version = "3.6.0", default-features = false, features = ["native-tls"] 
 
 [profile.release]
 opt-level = 2
-incremental = true
+lto = "thin"
+strip = "symbols"
 
 [profile.release.package.zune-jpeg]
 opt-level = 3
