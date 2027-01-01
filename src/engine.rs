@@ -97,13 +97,14 @@ pub struct ShellWorker {
     pub session_drained: Notify,
     pub recycling: AtomicBool,
     pub dead: AtomicBool,
-    child: Child,
+    pid: u32,
+    child: std::sync::Mutex<Option<Child>>,
     profile_dir: PathBuf,
 }
 
 impl ShellWorker {
     pub fn pid(&self) -> u32 {
-        self.child.id()
+        self.pid
     }
 
     pub fn is_healthy(&self) -> bool {
@@ -119,12 +120,21 @@ impl ShellWorker {
             .fetch_max(now_active, Ordering::AcqRel);
         assigned
     }
+
+    /// Idempotently kills and reaps the underlying Chrome child process.
+    pub(crate) fn terminate(&self) {
+        self.dead.store(true, Ordering::Release);
+        let child = self.child.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 impl Drop for ShellWorker {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.terminate();
         let _ = std::fs::remove_dir_all(&self.profile_dir);
     }
 }
@@ -239,7 +249,7 @@ impl AnthoEngine {
             recycle_count: AtomicU64::new(0),
         });
 
-        for (slot_idx, w) in workers.into_iter().enumerate() {
+        for (slot_idx, w) in workers.iter().enumerate() {
             engine.spawn_death_watcher(slot_idx, w);
         }
 
@@ -285,10 +295,17 @@ impl AnthoEngine {
         removed.is_some()
     }
 
-    fn spawn_death_watcher(self: &Arc<Self>, slot_idx: usize, worker: Arc<ShellWorker>) {
+    fn spawn_death_watcher(self: &Arc<Self>, slot_idx: usize, worker: &Arc<ShellWorker>) {
         let engine_weak = Arc::downgrade(self);
+        // Hold a Weak reference (not a strong Arc!) so retiring a worker drops its last strong
+        // Arc and kills/reaps the Chrome process instead of deadlocking on close_notified().
+        let worker_weak = Arc::downgrade(worker);
+        let cdp = worker.cdp.clone();
         tokio::spawn(async move {
-            worker.cdp.close_notified().await;
+            cdp.close_notified().await;
+            let Some(worker) = worker_weak.upgrade() else {
+                return;
+            };
             worker.dead.store(true, Ordering::Release);
             let Some(engine) = engine_weak.upgrade() else {
                 return;
@@ -627,7 +644,7 @@ impl AnthoEngine {
         };
 
         if swapped {
-            self.spawn_death_watcher(slot_idx, replacement);
+            self.spawn_death_watcher(slot_idx, &replacement);
             self.slot_available.notify_waiters();
         }
 
@@ -643,6 +660,10 @@ impl AnthoEngine {
         };
         let _ = tokio::time::timeout(Duration::from_secs(60), drain_wait).await;
 
+        // Mark dead before dropping cached contexts so `CachedContextGuard::drop` skips
+        // unnecessary CDP disposal RPCs on the worker we are about to kill.
+        retiring.dead.store(true, Ordering::Release);
+
         let retired_contexts: Vec<CachedContext> = {
             let mut guard = self.cached_contexts.lock().await;
             let keys: Vec<String> = guard
@@ -654,7 +675,10 @@ impl AnthoEngine {
         };
         drop(retired_contexts);
 
-        // `retiring` drops here once all sessions drop their Arc<ShellWorker>, killing old PID & temp dir!
+        // Explicitly kill and reap the old Chrome child process right away (even if any caller
+        // still holds a stray Arc), then drop `retiring` so `ShellWorker::drop` cleans `profile_dir`.
+        let retiring_bg = retiring.clone();
+        let _ = tokio::task::spawn_blocking(move || retiring_bg.terminate()).await;
         drop(retiring);
         Ok(())
     }
@@ -944,6 +968,7 @@ async fn spawn_worker(
         .unwrap_or("158.0.8127.88")
         .to_string();
 
+    let pid = child.id();
     Ok(ShellWorker {
         worker_seq,
         cdp_port: port,
@@ -959,7 +984,8 @@ async fn spawn_worker(
         session_drained: Notify::new(),
         recycling: AtomicBool::new(false),
         dead: AtomicBool::new(false),
-        child,
+        pid,
+        child: std::sync::Mutex::new(Some(child)),
         profile_dir,
     })
 }
