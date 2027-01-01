@@ -4,9 +4,11 @@ pub mod cdp;
 pub mod daemon;
 #[cfg(feature = "decision")]
 pub mod decision;
+pub mod domain_profile;
 pub mod engine;
 pub mod http_first;
 pub mod metrics;
+pub mod pdf;
 pub mod proxy;
 pub mod security;
 pub mod session;
@@ -37,12 +39,17 @@ pub use decision::{
     GeminiDecisionClient, InvestigationOptions, InvestigationReport, InvestigationStatus,
     OpenAiCompatDecisionClient, RateLimitGovernor, StepDecisionRecord, DEFAULT_DECISION_PROVIDER,
 };
+pub use domain_profile::{DomainProfile, DomainProfileStore};
 pub use engine::{
     current_chrome_for_testing_platform, default_browser_cache_dir, locate_headless_shell_binary,
     AnthoEngine, BrowserMode, EngineConfig, EngineMetricsSnapshot,
 };
-pub use http_first::{fetch_http_first, HttpFirstOutcome};
+pub use http_first::{
+    compute_content_hash, fetch_http_first, fetch_http_first_conditional, ConditionalHeaders,
+    HttpFirstOutcome,
+};
 pub use metrics::{render_prometheus, serve_metrics_http};
+pub use pdf::{extract_pdf_text_from_bytes, fetch_and_extract_pdf, PdfExtraction};
 pub use proxy::UpstreamProxy;
 pub use security::{is_non_public_ip, validate_navigation_url_async, validate_navigation_url_sync};
 pub use session::{

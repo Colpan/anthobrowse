@@ -412,6 +412,7 @@ pub async fn run_batch(cfg: BatchConfig) -> Result<()> {
                                     html,
                                     visible_page,
                                     encoded_bytes,
+                                    ..
                                 } => {
                                     let structured_data = cfg_clone
                                         .extract_structured
@@ -479,6 +480,7 @@ pub async fn run_batch(cfg: BatchConfig) -> Result<()> {
                                         use_fallback = true;
                                     }
                                 }
+                                HttpFirstOutcome::NotModified { .. } => {}
                             }
                         }
                     }

@@ -246,6 +246,16 @@ pub struct DaemonCrawlRequest {
     /// the already-fetched HTML into `goto_document` when browser JS/screenshots are needed.
     #[serde(default)]
     pub http_first: bool,
+    /// Optional `If-None-Match` ETag validator for conditional `--http-first` requests (`304 Not Modified`).
+    #[serde(default)]
+    pub if_none_match: Option<String>,
+    /// Optional `If-Modified-Since` validator for conditional `--http-first` requests (`304 Not Modified`).
+    #[serde(default)]
+    pub if_modified_since: Option<String>,
+    /// Optional previous normalized `content_hash` from an earlier audit; when the newly computed
+    /// `content_hash` matches, sets `not_modified: true` so callers can skip downstream LLM calls.
+    #[serde(default)]
+    pub previous_content_hash: Option<String>,
     /// Extract JSON-LD, OpenGraph/Twitter meta, canonical URL, `__NEXT_DATA__`, and small
     /// embedded hydration globals at zero extra network/paint cost.
     #[serde(default)]
@@ -311,6 +321,9 @@ impl Default for DaemonCrawlRequest {
             proxy: None,
             fallback_proxy: None,
             http_first: false,
+            if_none_match: None,
+            if_modified_since: None,
+            previous_content_hash: None,
             extract_structured: false,
             proxy_bypass_list: None,
             proxy_connect_timeout_ms: None,
@@ -355,6 +368,16 @@ pub struct DaemonCrawlMeta {
     pub step_results: Vec<StepOutput>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub step_screenshots: Vec<DaemonScreenshotSlice>,
+    /// True when the server returned `304 Not Modified` or `content_hash` matched `previous_content_hash`.
+    #[serde(default)]
+    pub not_modified: bool,
+    /// Stable 64-bit hex fingerprint of normalized visible text & structured data for change detection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
     pub telemetry: Option<SessionTelemetry>,
 }
 
@@ -376,6 +399,10 @@ impl DaemonCrawlMeta {
             captured_responses: Vec::new(),
             step_results: Vec::new(),
             step_screenshots: Vec::new(),
+            not_modified: false,
+            content_hash: None,
+            etag: None,
+            last_modified: None,
             telemetry: None,
         }
     }
@@ -486,7 +513,7 @@ fn shared_daemon_decisions_client() -> Result<crate::decision::DecisionsClient> 
     Ok(fresh)
 }
 
-async fn execute_crawl_request(
+pub(crate) async fn execute_crawl_request(
     engine: &Arc<AnthoEngine>,
     req: DaemonCrawlRequest,
 ) -> (DaemonCrawlMeta, Vec<u8>) {
@@ -700,6 +727,10 @@ async fn execute_crawl_attempt(
                     captured_responses: Vec::new(),
                     step_results: Vec::new(),
                     step_screenshots: Vec::new(),
+                    not_modified: false,
+                    content_hash: None,
+                    etag: None,
+                    last_modified: None,
                     telemetry: None,
                 },
                 Vec::new(),
@@ -707,11 +738,15 @@ async fn execute_crawl_attempt(
         }
     }
 
-    // Optional built-in HTTP-first fast path: returns immediately on rich static HTML
-    // (0 browser CPU), or hands already-fetched HTML into `goto_document` without fetching twice.
+    // Optional built-in HTTP-first fast path: returns immediately on `304 Not Modified`,
+    // rich static HTML, or PDF documents (0 browser CPU), or hands already-fetched HTML
+    // into `goto_document` without fetching twice.
     type PrefetchedDoc = (String, Vec<(String, String)>, String);
     let mut prefetched_doc: Option<PrefetchedDoc> = None;
-    if req.http_first && req.steps.is_empty() && !req.url.is_empty() {
+    let mut doc_etag: Option<String> = None;
+    let mut doc_last_modified: Option<String> = None;
+    let cond_requested = req.if_none_match.is_some() || req.if_modified_since.is_some();
+    if (req.http_first || cond_requested) && req.steps.is_empty() && !req.url.is_empty() {
         let force_browser = req.screenshot.is_some()
             || req.probe_actions.is_some()
             || req.force_dynamic.is_some()
@@ -725,16 +760,75 @@ async fn execute_crawl_attempt(
         } else {
             req.proxy.clone()
         };
-        if let Ok(outcome) = crate::http_first::fetch_http_first(
+        if let Ok(outcome) = crate::http_first::fetch_http_first_conditional(
             &req.url,
             http_proxy,
             !req.block_private_network,
             sess_opts.navigation_timeout_ms,
             force_browser,
+            crate::http_first::ConditionalHeaders {
+                if_none_match: req.if_none_match.clone(),
+                if_modified_since: req.if_modified_since.clone(),
+            },
         )
         .await
         {
             match outcome {
+                crate::http_first::HttpFirstOutcome::NotModified {
+                    final_url,
+                    status,
+                    etag,
+                    last_modified,
+                } => {
+                    let tel = SessionTelemetry {
+                        worker_seq: 0,
+                        worker_pid: 0,
+                        paintless_ticks: 0,
+                        painted_frames: 0,
+                        main_status_code: Some(status),
+                        final_url: Some(final_url),
+                        network_requests: 1,
+                        network_encoded_bytes: 0,
+                        cache_hits: 0,
+                        cache_bytes_saved: 0,
+                        stubbed_requests: 0,
+                        bytes_by_type: std::collections::BTreeMap::new(),
+                        top_hosts_by_bytes: Vec::new(),
+                        proxy_connect_ms: None,
+                        proxy_errors: 0,
+                        proxy_last_error: None,
+                        context_reused: false,
+                        context_key: None,
+                        blocked_by: None,
+                        proxy_escalated,
+                        http_first_hit: true,
+                    };
+                    return (
+                        DaemonCrawlMeta {
+                            ok: true,
+                            error: None,
+                            title: None,
+                            html: None,
+                            visible_html: None,
+                            extracted: None,
+                            visible_page: None,
+                            structured_data: None,
+                            action_snapshot: None,
+                            #[cfg(feature = "decision")]
+                            investigation: None,
+                            visibility: Vec::new(),
+                            captured_responses: Vec::new(),
+                            step_results: Vec::new(),
+                            step_screenshots: Vec::new(),
+                            not_modified: true,
+                            content_hash: req.previous_content_hash.clone(),
+                            etag,
+                            last_modified,
+                            telemetry: Some(tel),
+                        },
+                        Vec::new(),
+                    );
+                }
                 crate::http_first::HttpFirstOutcome::StaticReady {
                     final_url,
                     status,
@@ -742,7 +836,10 @@ async fn execute_crawl_attempt(
                     html,
                     visible_page,
                     encoded_bytes,
+                    etag,
+                    last_modified,
                 } => {
+                    engine.record_http_first_outcome(&req.url, true);
                     let include_html = req
                         .extract_html
                         .as_ref()
@@ -751,6 +848,13 @@ async fn execute_crawl_attempt(
                     let structured_data = req
                         .extract_structured
                         .then(|| crate::structured::extract_structured_from_html(&html));
+                    let content_hash = crate::http_first::compute_content_hash(
+                        Some(&visible_page),
+                        structured_data.as_ref(),
+                        Some(&html),
+                    );
+                    let not_modified = req.previous_content_hash.is_some()
+                        && req.previous_content_hash == content_hash;
                     let tel = SessionTelemetry {
                         worker_seq: 0,
                         worker_pid: 0,
@@ -794,6 +898,10 @@ async fn execute_crawl_attempt(
                             captured_responses: Vec::new(),
                             step_results: Vec::new(),
                             step_screenshots: Vec::new(),
+                            not_modified,
+                            content_hash,
+                            etag,
+                            last_modified,
                             telemetry: Some(tel),
                         },
                         Vec::new(),
@@ -843,8 +951,13 @@ async fn execute_crawl_attempt(
                     final_url,
                     headers,
                     body_base64,
+                    etag,
+                    last_modified,
                     ..
                 } => {
+                    engine.record_http_first_outcome(&req.url, false);
+                    doc_etag = etag;
+                    doc_last_modified = last_modified;
                     prefetched_doc = Some((final_url, headers, body_base64));
                 }
             }
@@ -1053,6 +1166,13 @@ async fn execute_crawl_attempt(
                     Vec::new(),
                 );
             }
+            let content_hash = crate::http_first::compute_content_hash(
+                visible_page.as_ref(),
+                structured_data.as_ref(),
+                html.as_deref(),
+            );
+            let not_modified =
+                req.previous_content_hash.is_some() && req.previous_content_hash == content_hash;
             (
                 DaemonCrawlMeta {
                     ok: true,
@@ -1070,6 +1190,10 @@ async fn execute_crawl_attempt(
                     captured_responses,
                     step_results,
                     step_screenshots,
+                    not_modified,
+                    content_hash,
+                    etag: doc_etag,
+                    last_modified: doc_last_modified,
                     telemetry: Some(telemetry),
                 },
                 img_bytes,
