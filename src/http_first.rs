@@ -58,7 +58,13 @@ pub async fn fetch_http_first(
         let mut builder = ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
             .http_status_as_error(false)
-            .max_redirects(0);
+            .max_redirects(0)
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::NativeTls)
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            );
         if let Some(ref p) = proxy_url {
             let proxy = ureq::Proxy::new(p).with_context(|| format!("invalid proxy URL: {p}"))?;
             builder = builder.proxy(Some(proxy));
@@ -84,6 +90,11 @@ pub async fn fetch_http_first(
                 )
                 .header("Accept-Language", "en-US,en;q=0.9")
                 .header("Accept-Encoding", "gzip")
+                .header("Upgrade-Insecure-Requests", "1")
+                .header("Sec-Fetch-Dest", "document")
+                .header("Sec-Fetch-Mode", "navigate")
+                .header("Sec-Fetch-Site", "none")
+                .header("Sec-Fetch-User", "?1")
                 .call()
                 .with_context(|| format!("HTTP-first GET failed for {current}"))?;
 
@@ -233,11 +244,12 @@ fn detect_http_block(status: u16, html: &str) -> Option<String> {
 }
 
 /// Heuristic deciding whether plain HTTP HTML already contains complete readable content
-/// (skipping Chrome completely) vs. being an empty JS SPA shell that needs `goto_document`.
+/// (skipping Chrome completely) vs. being an empty JS SPA shell or embedding interactive
+/// cross-origin iframes (e.g. SightMap/RentCafe floorplans) that need `goto_document`.
 pub fn looks_like_complete_static_html(html: &str, blocks: &[VisibleTextBlock]) -> bool {
     let lower = html.to_ascii_lowercase();
     let total_chars: usize = blocks.iter().map(|b| b.text.len()).sum();
-    if total_chars < 350 || blocks.len() < 3 {
+    if total_chars < 350 || (blocks.len() < 3 && total_chars < 1_000) {
         return false;
     }
     // Reject obvious client-side SPA shells or "enable JavaScript" placeholders.
@@ -251,7 +263,33 @@ pub fn looks_like_complete_static_html(html: &str, blocks: &[VisibleTextBlock]) 
     {
         return false;
     }
+    // If the page embeds a non-tracking cross-origin iframe (e.g. SightMap, RentCafe, Yardi
+    // floorplan widget), hand the already-fetched HTML to `goto_document` so Chrome renders it.
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<iframe") {
+        let start = pos + rel;
+        let Some(gt_rel) = lower[start..].find('>') else {
+            break;
+        };
+        let tag = &lower[start..start + gt_rel + 1];
+        if (tag.contains("src=\"http") || tag.contains("src='http"))
+            && !tag.contains("googletagmanager.com")
+            && !tag.contains("doubleclick.net")
+            && !tag.contains("facebook.com/tr")
+        {
+            return false;
+        }
+        pos = start + gt_rel + 1;
+    }
     true
+}
+
+fn matches_tag_name(lower_prefix: &str, tag: &str) -> bool {
+    lower_prefix.starts_with(tag)
+        && lower_prefix
+            .as_bytes()
+            .get(tag.len())
+            .is_none_or(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
 }
 
 /// Fast pure-Rust extractor for static HTML `<title>` and visible text blocks (skipping
@@ -262,12 +300,12 @@ pub fn extract_static_visible_blocks(html: &str) -> (Option<String>, Vec<Visible
     let mut stripped = String::with_capacity(html.len());
     let bytes = html.as_bytes();
     let mut i = 0usize;
-    let mut skip_end_tag: Option<&'static str> = None;
+    let mut skip_end_tag: Option<&'static [u8]> = None;
 
     while i < bytes.len() {
         if let Some(end_pat) = skip_end_tag {
-            if html[i..].len() >= end_pat.len()
-                && html[i..i + end_pat.len()].eq_ignore_ascii_case(end_pat)
+            if bytes[i..].len() >= end_pat.len()
+                && bytes[i..i + end_pat.len()].eq_ignore_ascii_case(end_pat)
             {
                 i += end_pat.len();
                 skip_end_tag = None;
@@ -276,7 +314,7 @@ pub fn extract_static_visible_blocks(html: &str) -> (Option<String>, Vec<Visible
             }
             continue;
         }
-        if html[i..].starts_with("<!--") {
+        if bytes[i..].starts_with(b"<!--") {
             if let Some(end) = html[i + 4..].find("-->") {
                 i += 4 + end + 3;
             } else {
@@ -291,23 +329,18 @@ pub fn extract_static_visible_blocks(html: &str) -> (Option<String>, Vec<Visible
                 .take(12)
                 .collect::<String>()
                 .to_ascii_lowercase();
-            if lower_prefix.starts_with("script") {
-                skip_end_tag = Some("</script>");
-            } else if lower_prefix.starts_with("style") {
-                skip_end_tag = Some("</style>");
-            } else if lower_prefix.starts_with("noscript") {
-                skip_end_tag = Some("</noscript>");
-            } else if lower_prefix.starts_with("svg") {
-                skip_end_tag = Some("</svg>");
-            } else if lower_prefix.starts_with("template") {
-                skip_end_tag = Some("</template>");
-            } else if lower_prefix.starts_with("head")
-                && lower_prefix
-                    .as_bytes()
-                    .get(4)
-                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
-            {
-                skip_end_tag = Some("</head>");
+            if matches_tag_name(&lower_prefix, "script") {
+                skip_end_tag = Some(b"</script>");
+            } else if matches_tag_name(&lower_prefix, "style") {
+                skip_end_tag = Some(b"</style>");
+            } else if matches_tag_name(&lower_prefix, "noscript") {
+                skip_end_tag = Some(b"</noscript>");
+            } else if matches_tag_name(&lower_prefix, "svg") {
+                skip_end_tag = Some(b"</svg>");
+            } else if matches_tag_name(&lower_prefix, "template") {
+                skip_end_tag = Some(b"</template>");
+            } else if matches_tag_name(&lower_prefix, "head") {
+                skip_end_tag = Some(b"</head>");
             }
             if let Some(gt) = html[i..].find('>') {
                 stripped.push('\n');
@@ -376,13 +409,22 @@ mod tests {
     #[test]
     fn static_html_classifier_accepts_rich_static_and_rejects_spa_shell() {
         let rich = format!(
-            "<!DOCTYPE html><html><head><title>Pricing &amp; Plans</title><script>var secret='ignore';</script></head><body><h1>Enterprise Pricing</h1><p>{}</p><p>All plans include 99.99% uptime SLA and 24/7 support.</p><p>Contact sales for volume discounts.</p></body></html>",
+            "<!DOCTYPE html><html><head><title>Pricing &amp; Plans</title><script>var secret='ignore — 日本語 — café';</script></head><body><h1>Enterprise Pricing</h1><p>{}</p><p>All plans include 99.99% uptime SLA and 24/7 support.</p><p>Contact sales for volume discounts.</p></body></html>",
             "Transparent monthly pricing starting at $49/mo with unlimited API calls. ".repeat(8)
         );
         let (title, blocks) = extract_static_visible_blocks(&rich);
         assert_eq!(title.as_deref(), Some("Pricing & Plans"));
         assert!(!blocks.iter().any(|b| b.text.contains("secret")));
         assert!(looks_like_complete_static_html(&rich, &blocks));
+
+        // Single-article 2-block static HTML (like httpbin.org/html) should also be StaticReady.
+        let article = format!(
+            "<html><body><h1>Herman Melville - Moby-Dick</h1><p>{}</p></body></html>",
+            "Call me Ishmael. Some years ago—never mind how long precisely. ".repeat(20)
+        );
+        let (_, article_blocks) = extract_static_visible_blocks(&article);
+        assert_eq!(article_blocks.len(), 2);
+        assert!(looks_like_complete_static_html(&article, &article_blocks));
 
         let spa = "<!DOCTYPE html><html><head><title>App</title></head><body><div id=\"root\"></div><script src=\"/bundle.js\"></script></body></html>";
         let (_, spa_blocks) = extract_static_visible_blocks(spa);

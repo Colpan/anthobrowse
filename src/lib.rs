@@ -12,6 +12,7 @@ pub mod security;
 pub mod session;
 pub mod setup;
 pub mod stealth;
+pub mod structured;
 pub mod visibility;
 
 pub use action_probe::{
@@ -50,6 +51,7 @@ pub use session::{
 };
 pub use setup::{install_headless_shell, probe_shell_version};
 pub use stealth::{PlatformOs, StealthProfile};
+pub use structured::{extract_structured_from_html, StructuredPageData};
 pub use visibility::{
     BoundingRect, ElementVisibility, HtmlExtractOptions, HtmlExtractionResult, VisibilityState,
     VisibleExtractOptions, VisibleExtractionStats, VisibleLink, VisibleOverlaySection,

@@ -42,11 +42,11 @@ async fn main() -> Result<()> {
             println!("Usage:");
             println!("  anthobrowse setup [--dir <path>] [--force] [--check]");
             println!("  anthobrowse --version");
-            println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--metrics-http 127.0.0.1:9877] [--workers 2] [--recycle-every 500] [--max-contexts-per-worker 4] [--js-max-heap-mb 256] [--asset-cache-mb 64] [--asset-cache-dir <path>] [--asset-cache-disk-mb 512] [--asset-cache-ttl-secs 86400] [--fallback-proxy <url>] [--fallback-proxy-ttl-secs 3600] [--strict-isolation] [--headed] [--display :99] [--chrome-bin <path>]");
-            println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--no-cross-origin-iframes] [--http-first] [--actions] [--force-dynamic] [--flush-timers-ms <ms>] [--dismiss-cookies] [--no-dismiss-cookies] [--expand-clicks <N>] [--accelerate-timers] [--bandwidth-saver] [--asset-cache] [--asset-cache-dir <path>] [--stub-blocked] [--block-analytics] [--block-social-widgets] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--block-private-net] [--strict-isolation] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--viewport-width <px>] [--output-width <px>] [--proxy <url>] [--fallback-proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--metrics-http 127.0.0.1:9877] [--workers 2] [--recycle-every 500] [--max-contexts-per-worker 4] [--prewarm-tabs 1] [--js-max-heap-mb 256] [--asset-cache-mb 64] [--asset-cache-dir <path>] [--asset-cache-disk-mb 512] [--asset-cache-ttl-secs 86400] [--fallback-proxy <url>] [--fallback-proxy-ttl-secs 3600] [--strict-isolation] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--extract-structured] [--no-cross-origin-iframes] [--http-first] [--actions] [--force-dynamic] [--flush-timers-ms <ms>] [--dismiss-cookies] [--no-dismiss-cookies] [--expand-clicks <N>] [--accelerate-timers] [--bandwidth-saver] [--asset-cache] [--asset-cache-dir <path>] [--stub-blocked] [--block-analytics] [--block-social-widgets] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--block-private-net] [--strict-isolation] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--viewport-width <px>] [--output-width <px>] [--proxy <url>] [--fallback-proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
             #[cfg(feature = "decision")]
             println!("  anthobrowse investigate [<url> | --batch <urls.txt>] [--goal <text>] [--check <id=question>]... [--checks-file <checks.json>] [--input <key=value>]... [--extract <prompt>] [--extract-schema <schema.json>] [--extract-model gemini-flash-lite-latest] [--max-steps 6] [--concurrency 4] [--workers 2] [--max-contexts-per-worker 4] [--rpm <N>] [--tpm <N>] [--max-tokens <N>] [--timeout-ms <ms>] [--no-backtrack] [--no-multimodal] [--no-xhr] [--allow-private-net] [--strict-isolation] [--provider gemini|openai-compat] [--model gemini-decision-2] [--proxy <url>] [--out <report.json>] [--jsonl <out.jsonl>] [--resume] [--headed] [--display :99] [--chrome-bin <path>]");
-            println!("  anthobrowse batch [urls.txt] [--workers 2] [--concurrency 16] [--recycle-every 40] [--screenshots 4]");
+            println!("  anthobrowse batch [urls.txt] [--workers 2] [--concurrency 16] [--per-domain-concurrency 2] [--recycle-every 40] [--retries 1] [--timeout 15] [--screenshots 4] [--bandwidth-saver] [--http-first] [--visible-only] [--extract-structured] [--proxy <url>] [--fallback-proxy <url>] [--out <out.jsonl>] [--resume]");
             println!("  cargo run --release --example verify");
             Ok(())
         }
@@ -405,10 +405,19 @@ async fn run_batch_cli(args: &[String]) -> Result<()> {
         urls_file: "examples/urls.example.txt".to_string(),
         workers: 2,
         concurrency: 16,
+        per_domain_concurrency: 2,
         recycle_every: 35,
         timeout_secs: 15,
+        retries: 1,
         sample_screenshots: 4,
         proxy: None,
+        fallback_proxy: None,
+        bandwidth_saver: false,
+        http_first: false,
+        visible_only: false,
+        extract_structured: false,
+        out_jsonl: None,
+        resume: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -421,12 +430,20 @@ async fn run_batch_cli(args: &[String]) -> Result<()> {
                 cfg.concurrency = args[i + 1].parse().unwrap_or(16);
                 i += 1;
             }
+            "--per-domain-concurrency" if i + 1 < args.len() => {
+                cfg.per_domain_concurrency = args[i + 1].parse().unwrap_or(2);
+                i += 1;
+            }
             "--recycle-every" if i + 1 < args.len() => {
                 cfg.recycle_every = args[i + 1].parse().unwrap_or(35);
                 i += 1;
             }
             "--timeout" if i + 1 < args.len() => {
                 cfg.timeout_secs = args[i + 1].parse().unwrap_or(15);
+                i += 1;
+            }
+            "--retries" if i + 1 < args.len() => {
+                cfg.retries = args[i + 1].parse().unwrap_or(1);
                 i += 1;
             }
             "--screenshots" if i + 1 < args.len() => {
@@ -437,6 +454,19 @@ async fn run_batch_cli(args: &[String]) -> Result<()> {
                 cfg.proxy = Some(args[i + 1].clone());
                 i += 1;
             }
+            "--fallback-proxy" if i + 1 < args.len() => {
+                cfg.fallback_proxy = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--out" | "--jsonl" if i + 1 < args.len() => {
+                cfg.out_jsonl = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--resume" => cfg.resume = true,
+            "--bandwidth-saver" => cfg.bandwidth_saver = true,
+            "--http-first" => cfg.http_first = true,
+            "--visible-only" => cfg.visible_only = true,
+            "--extract-structured" => cfg.extract_structured = true,
             arg if !arg.starts_with('-') => cfg.urls_file = arg.to_string(),
             _ => {}
         }
@@ -453,6 +483,7 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
     let mut workers = 2usize;
     let mut recycle_every = 500u64;
     let mut max_contexts_per_worker = 4usize;
+    let mut prewarm_tabs_per_worker = 1usize;
     let mut js_max_old_space_mb = 256u32;
     let mut asset_cache_mb = 64usize;
     let mut asset_cache_dir: Option<std::path::PathBuf> = None;
@@ -490,6 +521,10 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
             }
             "--max-contexts-per-worker" if i + 1 < args.len() => {
                 max_contexts_per_worker = args[i + 1].parse().unwrap_or(4);
+                i += 1;
+            }
+            "--prewarm-tabs" if i + 1 < args.len() => {
+                prewarm_tabs_per_worker = args[i + 1].parse().unwrap_or(1);
                 i += 1;
             }
             "--js-max-heap-mb" if i + 1 < args.len() => {
@@ -551,6 +586,7 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
         browser_mode,
         js_max_old_space_mb,
         max_contexts_per_worker,
+        prewarm_tabs_per_worker,
         strict_site_isolation,
         asset_cache_mb,
         asset_cache_dir,
@@ -615,6 +651,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     let mut proxy_raw: Option<String> = None;
     let mut fallback_proxy_raw: Option<String> = None;
     let mut visible_only = false;
+    let mut extract_structured = false;
     let mut include_cross_origin_iframes = true;
     let mut http_first = false;
     let mut include_actions = false;
@@ -667,6 +704,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
             "--visible-html" => include_visible_html = true,
             "--compact-html" => compact_html = true,
             "--visible-only" => visible_only = true,
+            "--extract-structured" => extract_structured = true,
             "--force-dynamic" => force_dynamic = true,
             "--accelerate-timers" => accelerate_timers = true,
             "--flush-timers-ms" if i + 1 < args.len() => {
@@ -787,6 +825,8 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
                     visible_page,
                     encoded_bytes,
                 } => {
+                    let structured_data = extract_structured
+                        .then(|| anthobrowse::extract_structured_from_html(&html));
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&json!({
@@ -794,6 +834,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
                             "title": title.unwrap_or_default(),
                             "html": if include_html { Some(html) } else { None },
                             "visible_page": if visible_only { Some(visible_page) } else { None },
+                            "structured_data": structured_data,
                             "telemetry": {
                                 "main_status_code": status,
                                 "network_requests": 1,
@@ -824,6 +865,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
         binary_path: chrome_bin,
         strict_site_isolation,
         asset_cache_dir,
+        prewarm_tabs_per_worker: 0,
         browser_mode: if headed {
             BrowserMode::HeadedChrome { display }
         } else {
@@ -938,6 +980,11 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     } else {
         None
     };
+    let structured_data = if extract_structured {
+        Some(session.extract_structured().await?)
+    } else {
+        None
+    };
     let actions = if include_actions {
         Some(
             session
@@ -1000,6 +1047,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
         "visible_html": html_res.as_ref().and_then(|r| r.visible_html.as_ref()),
         "visibility": visibility,
         "visible_page": visible_page,
+        "structured_data": structured_data,
         "actions": actions,
         "captured_responses": captured_responses,
         "screenshot": saved_screenshot,

@@ -246,6 +246,10 @@ pub struct DaemonCrawlRequest {
     /// the already-fetched HTML into `goto_document` when browser JS/screenshots are needed.
     #[serde(default)]
     pub http_first: bool,
+    /// Extract JSON-LD, OpenGraph/Twitter meta, canonical URL, `__NEXT_DATA__`, and small
+    /// embedded hydration globals at zero extra network/paint cost.
+    #[serde(default)]
+    pub extract_structured: bool,
     #[serde(default)]
     pub proxy_bypass_list: Option<String>,
     #[serde(default)]
@@ -307,6 +311,7 @@ impl Default for DaemonCrawlRequest {
             proxy: None,
             fallback_proxy: None,
             http_first: false,
+            extract_structured: false,
             proxy_bypass_list: None,
             proxy_connect_timeout_ms: None,
             context_key: None,
@@ -336,6 +341,8 @@ pub struct DaemonCrawlMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible_page: Option<VisiblePageExtraction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_data: Option<crate::structured::StructuredPageData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_snapshot: Option<ActionSnapshot>,
     #[cfg(feature = "decision")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -361,6 +368,7 @@ impl DaemonCrawlMeta {
             visible_html: None,
             extracted: None,
             visible_page: None,
+            structured_data: None,
             action_snapshot: None,
             #[cfg(feature = "decision")]
             investigation: None,
@@ -685,6 +693,7 @@ async fn execute_crawl_attempt(
                     visible_html: None,
                     extracted: report.extraction.as_ref().map(|e| e.data.clone()),
                     visible_page: None,
+                    structured_data: None,
                     action_snapshot: None,
                     investigation: Some(report),
                     visibility: Vec::new(),
@@ -739,6 +748,9 @@ async fn execute_crawl_attempt(
                         .as_ref()
                         .map(|o| o.include_html)
                         .unwrap_or(true);
+                    let structured_data = req
+                        .extract_structured
+                        .then(|| crate::structured::extract_structured_from_html(&html));
                     let tel = SessionTelemetry {
                         worker_seq: 0,
                         worker_pid: 0,
@@ -774,6 +786,7 @@ async fn execute_crawl_attempt(
                             visible_html: None,
                             extracted: None,
                             visible_page: req.extract_visible.as_ref().map(|_| visible_page),
+                            structured_data,
                             action_snapshot: None,
                             #[cfg(feature = "decision")]
                             investigation: None,
@@ -986,6 +999,12 @@ async fn execute_crawl_attempt(
             .ok()
             .and_then(|v| v.as_str().map(str::to_string));
 
+        let structured_data = if req.extract_structured {
+            sess.extract_structured().await.ok()
+        } else {
+            None
+        };
+
         let captured_responses = if has_captures {
             sess.take_captured_responses().await?
         } else {
@@ -998,6 +1017,7 @@ async fn execute_crawl_attempt(
             visible_html,
             extracted,
             visible_page,
+            structured_data,
             action_snapshot,
             visibility,
             captured_responses,
@@ -1014,6 +1034,7 @@ async fn execute_crawl_attempt(
             visible_html,
             extracted,
             visible_page,
+            structured_data,
             action_snapshot,
             visibility,
             captured_responses,
@@ -1041,6 +1062,7 @@ async fn execute_crawl_attempt(
                     visible_html,
                     extracted,
                     visible_page,
+                    structured_data,
                     action_snapshot,
                     #[cfg(feature = "decision")]
                     investigation: None,
