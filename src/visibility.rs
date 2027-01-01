@@ -226,9 +226,15 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
 
   function round1(n) { return Math.round(n * 10) / 10; }
 
+  const styleCache = new WeakMap();
   function getStyle(el) {
-    const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-    return win.getComputedStyle(el);
+    let s = styleCache.get(el);
+    if (!s) {
+      const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      s = win.getComputedStyle(el);
+      styleCache.set(el, s);
+    }
+    return s;
   }
 
   function isTransparentBg(bg) {
@@ -281,10 +287,15 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
     return info ? { ox: info.ox, oy: info.oy } : { ox: 0, oy: 0 };
   }
 
+  const rectCache = new WeakMap();
   function rectInViewport(el) {
+    let cached = rectCache.get(el);
+    if (cached) return cached;
     const r = el.getBoundingClientRect();
     const { ox, oy } = getDocOffset(el.ownerDocument);
-    return { left: r.left + ox, top: r.top + oy, right: r.right + ox, bottom: r.bottom + oy, width: r.width, height: r.height };
+    cached = { left: r.left + ox, top: r.top + oy, right: r.right + ox, bottom: r.bottom + oy, width: r.width, height: r.height };
+    rectCache.set(el, cached);
+    return cached;
   }
 
   function parentVisual(el) {
@@ -815,14 +826,15 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
     let permBlocked = false;
     let overlayBlocked = false;
     const overlayHints = [];
+    const hasOverlays = scene.overlayMap && scene.overlayMap.size > 0;
 
     for (const cand of scene.opaqueBoxes) {
-      const other = cand.node;
-      if (other === targetEl || visualContains(targetEl, other) || visualContains(other, targetEl)) continue;
       const r = cand.rect;
       if (px < r.left || px > r.right || py < r.top || py > r.bottom) continue;
+      const other = cand.node;
+      if (other === targetEl || visualContains(targetEl, other) || visualContains(other, targetEl)) continue;
       if (compareStacking(other, targetEl, scene.domIndexMap) > 0) {
-        if ((!activeOverlayRoot || !visualContains(activeOverlayRoot, other)) && isTransientOverlay(other, targetEl)) {
+        if (hasOverlays && (!activeOverlayRoot || !visualContains(activeOverlayRoot, other)) && isTransientOverlay(other, targetEl)) {
           overlayBlocked = true;
           overlayHints.push(other.id ? ('#' + other.id) : other.tagName.toLowerCase());
         } else {
@@ -839,7 +851,7 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
         const opaqueHit = !isTransparentBg(hs.backgroundColor)
           || ['IMG', 'CANVAS', 'VIDEO', 'IFRAME', 'SVG'].includes(hit.tagName);
         if (opaqueHit && compareStacking(hit, targetEl, scene.domIndexMap) >= 0) {
-          if ((!activeOverlayRoot || !visualContains(activeOverlayRoot, hit)) && isTransientOverlay(hit, targetEl)) {
+          if (hasOverlays && (!activeOverlayRoot || !visualContains(activeOverlayRoot, hit)) && isTransientOverlay(hit, targetEl)) {
             overlayBlocked = true;
             overlayHints.push(hit.id ? ('#' + hit.id) : hit.tagName.toLowerCase());
           } else {

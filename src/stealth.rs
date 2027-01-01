@@ -123,8 +123,8 @@ pub async fn apply_stealth_to_session(
         PlatformOs::MacArm64 => ("macOS", "14.5.0", "MacIntel", "arm", "64"),
     };
 
-    // 1. Align HTTP User-Agent, Accept-Language, and Sec-CH-UA Client Hints inside Blink's network stack
-    cdp.call(
+    // 1–3. Pipeline User-Agent/Client Hints, viewport metrics, timezone/locale, and pre-document JS shims concurrently.
+    let ua_fut = cdp.call(
         "Emulation.setUserAgentOverride",
         json!({
             "userAgent": profile.user_agent(),
@@ -152,34 +152,24 @@ pub async fn apply_stealth_to_session(
             }
         }),
         Some(session_id),
-    )
-    .await?;
-
-    // 2. Align viewport AND screen dimensions (fixes headless 800x600 screen leak)
-    set_device_viewport(
+    );
+    let vp_fut = set_device_viewport(
         cdp,
         session_id,
         profile.viewport_width,
         profile.viewport_height,
-    )
-    .await?;
+    );
+    let tz_fut = cdp.call(
+        "Emulation.setTimezoneOverride",
+        json!({ "timezoneId": profile.timezone_id }),
+        Some(session_id),
+    );
+    let loc_fut = cdp.call(
+        "Emulation.setLocaleOverride",
+        json!({ "locale": profile.locale }),
+        Some(session_id),
+    );
 
-    let _ = cdp
-        .call(
-            "Emulation.setTimezoneOverride",
-            json!({ "timezoneId": profile.timezone_id }),
-            Some(session_id),
-        )
-        .await;
-    let _ = cdp
-        .call(
-            "Emulation.setLocaleOverride",
-            json!({ "locale": profile.locale }),
-            Some(session_id),
-        )
-        .await;
-
-    // 3. Inject pre-document JS environment alignment shims
     let init_script = format!(
         r#"(() => {{
   // Clean webdriver getter on Navigator.prototype
@@ -255,13 +245,17 @@ pub async fn apply_stealth_to_session(
         renderer = profile.webgl_renderer,
     );
 
-    cdp.call(
+    let script_fut = cdp.call(
         "Page.addScriptToEvaluateOnNewDocument",
         json!({ "source": init_script }),
         Some(session_id),
-    )
-    .await?;
+    );
 
+    let (ua_res, vp_res, _tz_res, _loc_res, script_res) =
+        tokio::join!(ua_fut, vp_fut, tz_fut, loc_fut, script_fut);
+    ua_res?;
+    vp_res?;
+    script_res?;
     Ok(())
 }
 

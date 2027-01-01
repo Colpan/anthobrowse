@@ -47,6 +47,7 @@ struct TrackerState {
 pub struct SessionNetworkTracker {
     document_pause: Mutex<Option<oneshot::Sender<Value>>>,
     fetch_pause_tx: Mutex<Option<mpsc::UnboundedSender<Value>>>,
+    activity_notify: Arc<Notify>,
     state: Mutex<TrackerState>,
 }
 
@@ -56,6 +57,7 @@ impl SessionNetworkTracker {
         Self {
             document_pause: Mutex::new(None),
             fetch_pause_tx: Mutex::new(None),
+            activity_notify: Arc::new(Notify::new()),
             state: Mutex::new(TrackerState {
                 in_flight: HashSet::new(),
                 critical_in_flight: HashSet::new(),
@@ -189,6 +191,7 @@ impl SessionNetworkTracker {
             guard.stubbed_requests = 0;
             guard.local_fulfilled.clear();
         }
+        self.activity_notify.notify_waiters();
     }
 
     fn update(
@@ -239,6 +242,9 @@ impl SessionNetworkTracker {
                 }
             }
             guard.last_activity = now;
+        }
+        if !started {
+            self.activity_notify.notify_waiters();
         }
     }
 
@@ -343,17 +349,29 @@ impl SessionNetworkTracker {
     ) {
         let start = Instant::now();
         loop {
+            let notified = self.activity_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             let (inflight, quiet_for) = self
                 .state
                 .lock()
                 .map(|g| (g.in_flight.len(), g.last_activity.elapsed()))
                 .unwrap_or((0, Duration::ZERO));
-            if (inflight <= max_inflight && quiet_for >= quiet_window)
-                || start.elapsed() >= max_wait
-            {
+            let elapsed = start.elapsed();
+            if (inflight <= max_inflight && quiet_for >= quiet_window) || elapsed >= max_wait {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            let max_remaining = max_wait.saturating_sub(elapsed);
+            let wait_dur = if inflight <= max_inflight {
+                quiet_window.saturating_sub(quiet_for).min(max_remaining)
+            } else {
+                max_remaining
+            };
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(wait_dur) => {}
+            }
         }
     }
 }
