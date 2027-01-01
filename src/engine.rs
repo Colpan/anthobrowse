@@ -74,6 +74,9 @@ pub struct EngineConfig {
     /// Optional JSON file path to persist learned per-domain profiles (proxy escalation, static/SPA
     /// hints, settle stats) across daemon restarts.
     pub domain_profiles_path: Option<PathBuf>,
+    /// Optional JSON file path to persist `context_key` [`crate::SessionHandoff`] cookies and
+    /// `User-Agent` across daemon restarts (flushed atomically on `shutdown()` with `0600` perms).
+    pub session_store_path: Option<PathBuf>,
     /// Number of clean, pre-stealthed `about:blank` tabs kept pre-warmed per worker in the
     /// background so default crawls skip tab creation & stealth setup (default `1`, max `2`, `0` disables).
     pub prewarm_tabs_per_worker: usize,
@@ -99,6 +102,7 @@ impl Default for EngineConfig {
             fallback_proxy: None,
             fallback_proxy_ttl_secs: 3_600,
             domain_profiles_path: None,
+            session_store_path: None,
             prewarm_tabs_per_worker: 1,
         }
     }
@@ -231,6 +235,7 @@ pub struct AnthoEngine {
     workers: RwLock<Vec<Arc<ShellWorker>>>,
     cached_contexts: Mutex<HashMap<String, CachedContext>>,
     session_handoffs: std::sync::Mutex<HashMap<String, crate::session::SessionHandoff>>,
+    session_store_path: Option<PathBuf>,
     asset_cache: Option<Arc<SharedAssetCache>>,
     fallback_proxy: Option<UpstreamProxy>,
     fallback_proxy_ttl_secs: u64,
@@ -286,6 +291,12 @@ impl AnthoEngine {
         };
 
         let domain_profiles = Arc::new(DomainProfileStore::load_or_new(cfg.domain_profiles_path));
+        let loaded_handoffs: HashMap<String, crate::session::SessionHandoff> = cfg
+            .session_store_path
+            .as_deref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
 
         let engine = Arc::new(Self {
             bin_path,
@@ -301,7 +312,8 @@ impl AnthoEngine {
             strict_site_isolation,
             workers: RwLock::new(workers.clone()),
             cached_contexts: Mutex::new(HashMap::new()),
-            session_handoffs: std::sync::Mutex::new(HashMap::new()),
+            session_handoffs: std::sync::Mutex::new(loaded_handoffs),
+            session_store_path: cfg.session_store_path,
             asset_cache,
             fallback_proxy: cfg.fallback_proxy,
             fallback_proxy_ttl_secs: cfg.fallback_proxy_ttl_secs.max(60),
@@ -502,6 +514,33 @@ impl AnthoEngine {
         }
     }
 
+    /// Atomically persists cached `context_key` session handoffs to `session_store_path` (if configured).
+    pub fn flush_session_store(&self) {
+        let Some(ref path) = self.session_store_path else {
+            return;
+        };
+        let snapshot: HashMap<String, crate::session::SessionHandoff> =
+            match self.session_handoffs.lock() {
+                Ok(g) => g.clone(),
+                Err(_) => return,
+            };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let Ok(json_bytes) = serde_json::to_vec_pretty(&snapshot) else {
+            return;
+        };
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json_bytes).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
     /// Gracefully drains active sessions (up to 5s), clears cached contexts and pre-warmed tabs,
     /// and explicitly kills/reaps every Chrome worker child process so container stops leave zero
     /// orphaned processes or temp profile dirs.
@@ -532,6 +571,7 @@ impl AnthoEngine {
         }
         self.cached_contexts.lock().await.clear();
         self.domain_profiles.flush();
+        self.flush_session_store();
 
         let _ = tokio::task::spawn_blocking(move || {
             for w in &workers {

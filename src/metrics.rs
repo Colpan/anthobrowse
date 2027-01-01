@@ -10,19 +10,34 @@ use tokio::net::{TcpListener, TcpStream};
 /// - `GET /metrics` — Prometheus text exposition format (`workers`, `active_sessions`, `recycles`, `escalated_hosts`, `asset_cache_*`)
 /// - `GET /metrics.json` / `GET /stats` — full JSON [`EngineMetricsSnapshot`]
 /// - `POST /crawl` — JSON API accepting [`crate::daemon::DaemonCrawlRequest`] and returning [`crate::daemon::DaemonCrawlMeta`] (+ optional `screenshot_base64`)
-/// - `POST /crawl/batch` — Concurrent batch JSON API accepting `[DaemonCrawlRequest, ...]` or `{"requests": [...], "concurrency": N}`
+/// - `POST /crawl/batch` — Concurrent batch JSON API accepting `[DaemonCrawlRequest, ...]` or `{"requests": [...], "concurrency": N, "stream": false}` (set `"stream": true` for chunked `application/x-ndjson`)
 pub async fn serve_metrics_http(bind_addr: &str, engine: Arc<AnthoEngine>) -> Result<SocketAddr> {
+    serve_metrics_http_with_token(bind_addr, engine, None).await
+}
+
+/// Same as [`serve_metrics_http`] with an optional Bearer token (`Authorization: Bearer <token>`)
+/// required on `POST /crawl` and `POST /crawl/batch` (while keeping `GET /healthz` & `/metrics` open).
+pub async fn serve_metrics_http_with_token(
+    bind_addr: &str,
+    engine: Arc<AnthoEngine>,
+    api_token: Option<String>,
+) -> Result<SocketAddr> {
     let listener = TcpListener::bind(bind_addr)
         .await
         .with_context(|| format!("Failed binding metrics HTTP listener on {bind_addr}"))?;
     let local = listener.local_addr()?;
+    let token: Option<Arc<str>> = api_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(Arc::from);
 
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let _ = stream.set_nodelay(true);
             let eng = engine.clone();
+            let tok = token.clone();
             tokio::spawn(async move {
-                let _ = handle_metrics_conn(stream, eng).await;
+                let _ = handle_metrics_conn(stream, eng, tok).await;
             });
         }
     });
@@ -32,10 +47,18 @@ pub async fn serve_metrics_http(bind_addr: &str, engine: Arc<AnthoEngine>) -> Re
 
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
+struct ParsedHttpRequest {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+    keep_alive: bool,
+    authorization: Option<String>,
+}
+
 async fn read_http_request(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
-) -> Result<Option<(String, String, Vec<u8>, bool)>> {
+) -> Result<Option<ParsedHttpRequest>> {
     let mut tmp = [0u8; 4096];
     let header_end = loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -70,17 +93,21 @@ async fn read_http_request(
 
     let mut content_length: usize = 0;
     let mut keep_alive = version.eq_ignore_ascii_case("HTTP/1.1");
+    let mut authorization: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
+            let kt = k.trim();
+            if kt.eq_ignore_ascii_case("content-length") {
                 content_length = v.trim().parse().unwrap_or(0);
-            } else if k.trim().eq_ignore_ascii_case("connection") {
+            } else if kt.eq_ignore_ascii_case("connection") {
                 let lv = v.trim().to_ascii_lowercase();
                 if lv.contains("close") {
                     keep_alive = false;
                 } else if lv.contains("keep-alive") {
                     keep_alive = true;
                 }
+            } else if kt.eq_ignore_ascii_case("authorization") {
+                authorization = Some(v.trim().to_string());
             }
         }
     }
@@ -116,7 +143,36 @@ async fn read_http_request(
     let body = buf[body_start..total_end].to_vec();
     buf.drain(..total_end);
 
-    Ok(Some((method, path, body, keep_alive)))
+    Ok(Some(ParsedHttpRequest {
+        method,
+        path,
+        body,
+        keep_alive,
+        authorization,
+    }))
+}
+
+fn check_bearer_auth(expected: Option<&str>, header: Option<&str>) -> bool {
+    let Some(tok) = expected else {
+        return true;
+    };
+    let Some(hdr) = header else {
+        return false;
+    };
+    let provided = hdr
+        .strip_prefix("Bearer ")
+        .or_else(|| hdr.strip_prefix("bearer "))
+        .map(str::trim)
+        .unwrap_or("");
+    // Constant-time byte comparison to avoid timing leaks on API tokens.
+    if provided.len() != tok.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in provided.bytes().zip(tok.bytes()) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 fn crawl_result_to_json(
@@ -137,14 +193,41 @@ fn crawl_result_to_json(
     val
 }
 
-async fn handle_metrics_conn(mut stream: TcpStream, engine: Arc<AnthoEngine>) -> Result<()> {
+async fn handle_metrics_conn(
+    mut stream: TcpStream,
+    engine: Arc<AnthoEngine>,
+    api_token: Option<Arc<str>>,
+) -> Result<()> {
     let mut read_buf = Vec::with_capacity(4096);
     for _ in 0..100 {
-        let Some((method, path, body, keep_alive)) =
-            read_http_request(&mut stream, &mut read_buf).await?
+        let Some(ParsedHttpRequest {
+            method,
+            path,
+            body,
+            keep_alive,
+            authorization,
+        }) = read_http_request(&mut stream, &mut read_buf).await?
         else {
             break;
         };
+
+        if method == "POST"
+            && (path == "/crawl" || path == "/crawl/batch")
+            && !check_bearer_auth(api_token.as_deref(), authorization.as_deref())
+        {
+            write_http(
+                &mut stream,
+                "401 Unauthorized",
+                "application/json",
+                br#"{"ok":false,"error":"Unauthorized: missing or invalid Bearer token"}"#,
+                keep_alive,
+            )
+            .await?;
+            if !keep_alive {
+                break;
+            }
+            continue;
+        }
 
         if method == "POST" && path == "/crawl" {
             let req: crate::daemon::DaemonCrawlRequest = match serde_json::from_slice(&body) {
@@ -188,11 +271,11 @@ async fn handle_metrics_conn(mut stream: TcpStream, engine: Arc<AnthoEngine>) ->
 
         if method == "POST" && path == "/crawl/batch" {
             use futures_util::StreamExt as _;
-            let parsed: Result<(Vec<crate::daemon::DaemonCrawlRequest>, usize), String> =
+            let parsed: Result<(Vec<crate::daemon::DaemonCrawlRequest>, usize, bool), String> =
                 match serde_json::from_slice::<serde_json::Value>(&body) {
                     Ok(serde_json::Value::Array(arr)) => {
                         serde_json::from_value(serde_json::Value::Array(arr))
-                            .map(|reqs| (reqs, 8usize))
+                            .map(|reqs| (reqs, 8usize, false))
                             .map_err(|e| format!("Invalid batch array: {e}"))
                     }
                     Ok(serde_json::Value::Object(mut obj)) => {
@@ -202,15 +285,17 @@ async fn handle_metrics_conn(mut stream: TcpStream, engine: Arc<AnthoEngine>) ->
                             .map(|v| v as usize)
                             .unwrap_or(8)
                             .clamp(1, 32);
+                        let stream_ndjson =
+                            obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
                         let reqs_val = obj.remove("requests").unwrap_or(serde_json::Value::Null);
                         serde_json::from_value(reqs_val)
-                            .map(|reqs| (reqs, conc))
+                            .map(|reqs| (reqs, conc, stream_ndjson))
                             .map_err(|e| format!("Invalid `requests` array: {e}"))
                     }
                     Ok(_) => Err("Expected JSON array or {\"requests\": [...]}".to_string()),
                     Err(e) => Err(format!("Invalid JSON body: {e}")),
                 };
-            let (reqs, conc) = match parsed {
+            let (reqs, conc, stream_ndjson) = match parsed {
                 Ok(v) => v,
                 Err(msg) => {
                     let err_body = serde_json::json!({ "ok": false, "error": msg }).to_string();
@@ -230,6 +315,38 @@ async fn handle_metrics_conn(mut stream: TcpStream, engine: Arc<AnthoEngine>) ->
             };
             let indexed: Vec<(usize, crate::daemon::DaemonCrawlRequest)> =
                 reqs.into_iter().enumerate().collect();
+
+            if stream_ndjson {
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n";
+                stream.write_all(hdr.as_bytes()).await?;
+                let mut futs = futures_util::stream::iter(indexed)
+                    .map(|(idx, req)| {
+                        let eng = engine.clone();
+                        async move {
+                            let (meta, img_bytes) =
+                                crate::daemon::execute_crawl_request(&eng, req).await;
+                            let mut val = crawl_result_to_json(&meta, &img_bytes);
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("index".to_string(), serde_json::json!(idx));
+                            }
+                            val
+                        }
+                    })
+                    .buffer_unordered(conc);
+                while let Some(val) = futs.next().await {
+                    let mut line = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
+                    line.push('\n');
+                    let chunk_hdr = format!("{:x}\r\n", line.len());
+                    stream.write_all(chunk_hdr.as_bytes()).await?;
+                    stream.write_all(line.as_bytes()).await?;
+                    stream.write_all(b"\r\n").await?;
+                    stream.flush().await?;
+                }
+                stream.write_all(b"0\r\n\r\n").await?;
+                stream.flush().await?;
+                break;
+            }
+
             let mut results: Vec<(usize, serde_json::Value)> = futures_util::stream::iter(indexed)
                 .map(|(idx, req)| {
                     let eng = engine.clone();

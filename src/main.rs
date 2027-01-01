@@ -517,6 +517,10 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
     let mut max_workers: Option<usize> = None;
     let mut idle_scale_down_secs = 120u64;
     let mut domain_profiles_path: Option<std::path::PathBuf> = None;
+    let mut session_store_path: Option<std::path::PathBuf> = None;
+    let mut api_token: Option<String> = std::env::var("ANTHOBROWSE_API_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let mut recycle_every = 500u64;
     let mut max_contexts_per_worker = 4usize;
     let mut prewarm_tabs_per_worker = 1usize;
@@ -547,6 +551,10 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
                 metrics_http = Some(args[i + 1].clone());
                 i += 1;
             }
+            "--api-token" if i + 1 < args.len() => {
+                api_token = Some(args[i + 1].clone());
+                i += 1;
+            }
             "--workers" if i + 1 < args.len() => {
                 workers = args[i + 1].parse().unwrap_or(2);
                 i += 1;
@@ -561,6 +569,10 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
             }
             "--domain-profiles" if i + 1 < args.len() => {
                 domain_profiles_path = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--session-store" if i + 1 < args.len() => {
+                session_store_path = Some(std::path::PathBuf::from(&args[i + 1]));
                 i += 1;
             }
             "--recycle-every" if i + 1 < args.len() => {
@@ -633,6 +645,7 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
         max_worker_processes: max_workers.unwrap_or(0),
         idle_scale_down_secs,
         domain_profiles_path,
+        session_store_path,
         max_crawls_per_worker: recycle_every,
         browser_mode,
         js_max_old_space_mb,
@@ -655,9 +668,11 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
         max_workers.unwrap_or(workers)
     );
     if let Some(ref m_addr) = metrics_http {
-        let m_bound = anthobrowse::serve_metrics_http(m_addr, engine.clone()).await?;
+        let auth_enabled = api_token.as_deref().is_some_and(|t| !t.trim().is_empty());
+        let m_bound =
+            anthobrowse::serve_metrics_http_with_token(m_addr, engine.clone(), api_token).await?;
         println!(
-            "Anthobrowse Observability & HTTP API listening on http://{m_bound} (GET /healthz, /metrics, /metrics.json; POST /crawl)"
+            "Anthobrowse Observability & HTTP API listening on http://{m_bound} (GET /healthz, /metrics, /metrics.json; POST /crawl, /crawl/batch; bearer_auth={auth_enabled})"
         );
     }
 
