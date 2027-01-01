@@ -29,6 +29,7 @@ async fn main() -> Result<()> {
         "serve" => run_serve_cli(&args[1..]).await,
         "crawl" => run_crawl_cli(&args[1..]).await,
         "batch" => run_batch_cli(&args[1..]).await,
+        "mcp" => run_mcp_cli(&args[1..]).await,
         #[cfg(feature = "decision")]
         "investigate" => run_investigate_cli(&args[1..]).await,
         "verify" => {
@@ -45,8 +46,9 @@ async fn main() -> Result<()> {
             println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--metrics-http 127.0.0.1:9877] [--workers 2] [--max-workers <N>] [--idle-scale-down-secs 120] [--domain-profiles <path>] [--recycle-every 500] [--max-contexts-per-worker 4] [--prewarm-tabs 1] [--js-max-heap-mb 256] [--asset-cache-mb 64] [--asset-cache-dir <path>] [--asset-cache-disk-mb 512] [--asset-cache-ttl-secs 86400] [--fallback-proxy <url>] [--fallback-proxy-ttl-secs 3600] [--strict-isolation] [--headed] [--display :99] [--chrome-bin <path>]");
             println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--extract-structured] [--no-cross-origin-iframes] [--http-first] [--if-none-match <etag>] [--if-modified-since <date>] [--previous-content-hash <hash>] [--actions] [--force-dynamic] [--flush-timers-ms <ms>] [--dismiss-cookies] [--no-dismiss-cookies] [--expand-clicks <N>] [--accelerate-timers] [--bandwidth-saver] [--asset-cache] [--asset-cache-dir <path>] [--stub-blocked] [--block-analytics] [--block-social-widgets] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--block-private-net] [--strict-isolation] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--viewport-width <px>] [--output-width <px>] [--proxy <url>] [--fallback-proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
             #[cfg(feature = "decision")]
-            println!("  anthobrowse investigate [<url> | --batch <urls.txt>] [--goal <text>] [--check <id=question>]... [--checks-file <checks.json>] [--input <key=value>]... [--extract <prompt>] [--extract-schema <schema.json>] [--extract-model gemini-flash-lite-latest] [--max-steps 6] [--concurrency 4] [--workers 2] [--max-contexts-per-worker 4] [--rpm <N>] [--tpm <N>] [--max-tokens <N>] [--timeout-ms <ms>] [--no-backtrack] [--no-multimodal] [--no-xhr] [--allow-private-net] [--strict-isolation] [--provider gemini|openai-compat] [--model gemini-decision-2] [--proxy <url>] [--out <report.json>] [--jsonl <out.jsonl>] [--resume] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse investigate [<url> | --batch <urls.txt>] [--goal <text>] [--check <id=question>]... [--checks-file <checks.json>] [--input <key=value>]... [--extract <prompt>] [--extract-schema <schema.json>] [--extract-model gemini-flash-lite-latest] [--max-steps 6] [--parallel-branches 1] [--no-hybrid-deterministic] [--concurrency 4] [--workers 2] [--max-contexts-per-worker 4] [--rpm <N>] [--tpm <N>] [--max-tokens <N>] [--timeout-ms <ms>] [--no-backtrack] [--no-multimodal] [--no-xhr] [--allow-private-net] [--strict-isolation] [--provider gemini|openai-compat] [--model gemini-decision-2] [--proxy <url>] [--out <report.json>] [--jsonl <out.jsonl>] [--resume] [--headed] [--display :99] [--chrome-bin <path>]");
             println!("  anthobrowse batch [urls.txt] [--workers 2] [--concurrency 16] [--per-domain-concurrency 2] [--recycle-every 40] [--retries 1] [--timeout 15] [--screenshots 4] [--bandwidth-saver] [--http-first] [--visible-only] [--extract-structured] [--proxy <url>] [--fallback-proxy <url>] [--out <out.jsonl>] [--resume]");
+            println!("  anthobrowse mcp [--workers 1] [--no-bandwidth-saver] [--no-http-first] [--chrome-bin <path>]");
             println!("  cargo run --release --example verify");
             Ok(())
         }
@@ -85,6 +87,28 @@ fn run_setup_cli(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+async fn run_mcp_cli(args: &[String]) -> Result<()> {
+    let mut cfg = anthobrowse::McpServerConfig::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workers" if i + 1 < args.len() => {
+                cfg.engine_config.worker_processes = args[i + 1].parse().unwrap_or(1);
+                i += 1;
+            }
+            "--no-bandwidth-saver" => cfg.default_bandwidth_saver = false,
+            "--no-http-first" => cfg.default_http_first = false,
+            "--chrome-bin" if i + 1 < args.len() => {
+                cfg.engine_config.binary_path = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    anthobrowse::run_mcp_stdio(cfg).await
+}
+
 #[cfg(feature = "decision")]
 async fn run_investigate_cli(args: &[String]) -> Result<()> {
     use std::io::Write as _;
@@ -99,6 +123,8 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
     let mut extract_schema_path: Option<String> = None;
     let mut extract_model = anthobrowse::decision::DEFAULT_EXTRACTION_MODEL.to_string();
     let mut max_steps = 6usize;
+    let mut parallel_branches = 1usize;
+    let mut hybrid_deterministic_first = true;
     let mut concurrency = 4usize;
     let mut workers = 2usize;
     let mut max_contexts_per_worker = 4usize;
@@ -186,6 +212,11 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
                 max_steps = args[i + 1].parse().unwrap_or(6);
                 i += 1;
             }
+            "--parallel-branches" if i + 1 < args.len() => {
+                parallel_branches = args[i + 1].parse().unwrap_or(1);
+                i += 1;
+            }
+            "--no-hybrid-deterministic" => hybrid_deterministic_first = false,
             "--concurrency" | "-c" if i + 1 < args.len() => {
                 concurrency = args[i + 1].parse().unwrap_or(4);
                 i += 1;
@@ -340,6 +371,8 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
     let proxy = proxy_raw.as_deref().map(UpstreamProxy::parse).transpose()?;
     let opts = anthobrowse::InvestigationOptions {
         max_steps,
+        hybrid_deterministic_first,
+        parallel_branches,
         enable_backtracking,
         multimodal_fallback,
         capture_xhr_json,

@@ -7,6 +7,7 @@ pub mod decision;
 pub mod domain_profile;
 pub mod engine;
 pub mod http_first;
+pub mod mcp;
 pub mod metrics;
 pub mod pdf;
 pub mod proxy;
@@ -48,6 +49,7 @@ pub use http_first::{
     compute_content_hash, fetch_http_first, fetch_http_first_conditional, ConditionalHeaders,
     HttpFirstOutcome,
 };
+pub use mcp::{handle_mcp_request, mcp_tools_schema, run_mcp_stdio, McpServerConfig};
 pub use metrics::{render_prometheus, serve_metrics_http};
 pub use pdf::{extract_pdf_text_from_bytes, fetch_and_extract_pdf, PdfExtraction};
 pub use proxy::UpstreamProxy;
