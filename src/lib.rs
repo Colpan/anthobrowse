@@ -56,7 +56,8 @@ pub use proxy::UpstreamProxy;
 pub use security::{is_non_public_ip, validate_navigation_url_async, validate_navigation_url_sync};
 pub use session::{
     CapturedNetworkResponse, CrawlSession, CrawlStep, DynamicLoadOptions, ImageFormat,
-    ScreenshotOptions, ScrollTarget, SessionOptions, SessionTelemetry, StepOutput,
+    ScreenshotOptions, ScrollTarget, SessionCookie, SessionHandoff, SessionOptions,
+    SessionTelemetry, StepOutput,
 };
 pub use setup::{install_headless_shell, probe_shell_version};
 pub use stealth::{PlatformOs, StealthProfile};

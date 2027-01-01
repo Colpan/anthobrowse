@@ -1883,8 +1883,99 @@ async fn verify_real_world_fixes(
         bail!("Unexpected POST /crawl/batch response: {batch_raw}");
     }
 
+    // 11g) Two-way Browser <-> HTTP Session Handoff (HttpOnly cookies + User-Agent + extra_headers)
+    let login_res = d_client
+        .crawl(&DaemonCrawlRequest {
+            url: format!("{base_url}/auth-login"),
+            context_key: Some("auth-handoff".to_string()),
+            export_session: true,
+            ..Default::default()
+        })
+        .await?;
+    let exported = login_res
+        .meta
+        .session_state
+        .as_ref()
+        .context("Missing session_state on export_session=true")?;
+    if !login_res.meta.ok
+        || !exported
+            .cookies
+            .iter()
+            .any(|c| c.name == "ab_auth" && c.value == "secret_token_99" && c.http_only)
+    {
+        bail!("Expected exported HttpOnly ab_auth cookie, got: {exported:?}");
+    }
+
+    // Automatic Browser -> HTTP handoff via shared context_key + extra_headers (0 Chrome CPU!)
+    let mut auth_hdrs = std::collections::BTreeMap::new();
+    auth_hdrs.insert("X-Api-Key".to_string(), "handoff-ok".to_string());
+    let http_handoff = d_client
+        .crawl(&DaemonCrawlRequest {
+            url: format!("{base_url}/auth-api"),
+            context_key: Some("auth-handoff".to_string()),
+            http_first: true,
+            extra_headers: auth_hdrs.clone(),
+            extract_visible: Some(VisibleExtractOptions::default()),
+            ..Default::default()
+        })
+        .await?;
+    let http_text: String = http_handoff
+        .meta
+        .visible_page
+        .as_ref()
+        .map(|vp| {
+            vp.main_blocks
+                .iter()
+                .map(|b| b.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    if !http_handoff.meta.ok
+        || !http_handoff
+            .meta
+            .telemetry
+            .as_ref()
+            .is_some_and(|t| t.http_first_hit)
+        || !http_text.contains("Authenticated Dashboard: Balance $4,200")
+    {
+        bail!(
+            "Expected Browser -> HTTP handoff via context_key to hit http_first=true with auth text, got text={http_text:?}, meta={:?}",
+            http_handoff.meta
+        );
+    }
+
+    // Explicit HTTP -> Browser injection into a fresh isolated Chrome context
+    let browser_handoff = d_client
+        .crawl(&DaemonCrawlRequest {
+            url: format!("{base_url}/auth-api"),
+            cookies: exported.cookies.clone(),
+            extra_headers: auth_hdrs,
+            extract_visible: Some(VisibleExtractOptions::default()),
+            ..Default::default()
+        })
+        .await?;
+    let br_text: String = browser_handoff
+        .meta
+        .visible_page
+        .as_ref()
+        .map(|vp| {
+            vp.main_blocks
+                .iter()
+                .map(|b| b.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    if !browser_handoff.meta.ok || !br_text.contains("Authenticated Dashboard: Balance $4,200") {
+        bail!(
+            "Expected HTTP -> Browser cookie/header injection to render auth page, got text={br_text:?}, meta={:?}",
+            browser_handoff.meta
+        );
+    }
+
     println!(
-        "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok | deferred popovers + click settle ok ({def_ms}ms) | stacked-overlay + fixed-escape + anim-settle ok ({edge_ms}ms) | cookie-dismiss + monotonic dynamic-disclosures ok | shared-cache + single-flight + 200-stubbing ok (1/3 bundle hits, 0 img/analytics/iframe hits, {}B -> {}B gzip) | xorigin-iframe + proxy-escalation + /healthz+/metrics + POST /crawl + 304/hash + PDF + noisy-carousel ({noisy_ms}ms) ok",
+        "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok | deferred popovers + click settle ok ({def_ms}ms) | stacked-overlay + fixed-escape + anim-settle ok ({edge_ms}ms) | cookie-dismiss + monotonic dynamic-disclosures ok | shared-cache + single-flight + 200-stubbing ok (1/3 bundle hits, 0 img/analytics/iframe hits, {}B -> {}B gzip) | xorigin-iframe + proxy-escalation + /healthz+/metrics + POST /crawl+/batch + 304/hash + PDF + Browser<->HTTP handoff + noisy-carousel ({noisy_ms}ms) ok",
         cache_stats.uncompressed_bytes,
         cache_stats.compressed_bytes
     );

@@ -352,6 +352,52 @@ async fn serve_conn(
             let pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /Page >>\nendobj\n2 0 obj\n<< /Length 74 >>\nstream\nBT\n/F1 12 Tf\n(Move-In Special: $500 Off First Month) Tj\nET\nendstream\nendobj\n%%EOF\n";
             write_resp(&mut stream, "200 OK", "application/pdf", None, pdf).await?;
         }
+        "/auth-login" => {
+            let doc = br#"<!DOCTYPE html><html><head><title>Login Complete</title></head><body><h1>Signed In</h1><p>Session cookie issued.</p></body></html>"#;
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                Some("Set-Cookie: ab_auth=secret_token_99; Path=/; HttpOnly\r\n"),
+                doc,
+            )
+            .await?;
+        }
+        "/auth-api" => {
+            let has_cookie = req.lines().any(|l| {
+                l.split_once(':').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("cookie") && v.contains("ab_auth=secret_token_99")
+                })
+            });
+            let has_key = req.lines().any(|l| {
+                l.split_once(':').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("x-api-key") && v.trim() == "handoff-ok"
+                })
+            });
+            if has_cookie && has_key {
+                let filler = "Authenticated resident portal data and leasing summary. ".repeat(10);
+                let doc = format!(
+                    "<!DOCTYPE html><html><head><title>Member Dashboard</title></head><body><h1>Authenticated Dashboard: Balance $4,200</h1><p>{filler}</p><p>Next payment due on the 1st of the month with autopay enabled.</p><p>Lease term: 12 months with zero outstanding fees.</p></body></html>"
+                );
+                write_resp(
+                    &mut stream,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    None,
+                    doc.as_bytes(),
+                )
+                .await?;
+            } else {
+                write_resp(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "text/plain; charset=utf-8",
+                    None,
+                    b"Unauthorized",
+                )
+                .await?;
+            }
+        }
         "/noisy-carousel" => {
             let doc = br#"<!DOCTYPE html><html><head><title>Noisy Carousel</title></head><body>
                 <main><h1>Stable Main Heading</h1><p>Stable pricing: $1,950/mo.</p></main>

@@ -38,6 +38,9 @@ export interface CrawlRequest {
   proxy?: string;
   fallback_proxy?: string;
   context_key?: string;
+  export_session?: boolean;
+  extra_headers?: Record<string, string>;
+  cookies?: SessionCookie[];
   steps?: Record<string, unknown>[];
   screenshot?: {
     full_page?: boolean;
@@ -45,6 +48,24 @@ export interface CrawlRequest {
     format?: string;
     output_width?: number;
   };
+}
+
+export interface SessionCookie {
+  name: string;
+  value: string;
+  domain?: string;
+  path?: string;
+  secure?: boolean;
+  http_only?: boolean;
+  same_site?: string;
+  expires?: number;
+}
+
+export interface SessionHandoff {
+  cookies: SessionCookie[];
+  cookie_header: string;
+  user_agent: string;
+  extra_headers?: Record<string, string>;
 }
 
 export interface CrawlResponse {
@@ -59,6 +80,7 @@ export interface CrawlResponse {
   content_hash?: string;
   etag?: string;
   last_modified?: string;
+  session_state?: SessionHandoff;
   screenshot_base64?: string;
   telemetry?: Record<string, unknown>;
   [key: string]: unknown;

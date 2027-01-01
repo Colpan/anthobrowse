@@ -736,6 +736,10 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     let mut if_none_match: Option<String> = None;
     let mut if_modified_since: Option<String> = None;
     let mut previous_content_hash: Option<String> = None;
+    let mut export_session = false;
+    let mut extra_headers: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    let mut cli_cookies: Vec<(String, String)> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -784,6 +788,19 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
             }
             "--previous-content-hash" if i + 1 < args.len() => {
                 previous_content_hash = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--export-session" => export_session = true,
+            "--header" | "-H" if i + 1 < args.len() => {
+                if let Some((k, v)) = args[i + 1].split_once(':') {
+                    extra_headers.insert(k.trim().to_string(), v.trim().to_string());
+                }
+                i += 1;
+            }
+            "--cookie" if i + 1 < args.len() => {
+                if let Some((k, v)) = args[i + 1].split_once('=') {
+                    cli_cookies.push((k.trim().to_string(), v.trim().to_string()));
+                }
                 i += 1;
             }
             "--bandwidth-saver" => {
@@ -878,9 +895,19 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
             || !selectors.is_empty()
             || ready_selector.is_some()
             || expand_clicks.is_some_and(|c| c > 0);
+        let cookie_header = (!cli_cookies.is_empty()).then(|| {
+            cli_cookies
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        });
         let cond = anthobrowse::ConditionalHeaders {
             if_none_match: if_none_match.clone(),
             if_modified_since: if_modified_since.clone(),
+            cookie_header,
+            user_agent: None,
+            extra_headers: extra_headers.clone(),
         };
         if let Ok(outcome) = anthobrowse::fetch_http_first_conditional(
             &target_url,
@@ -1000,6 +1027,28 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     };
     let proxy = active_proxy_raw.map(UpstreamProxy::parse).transpose()?;
     let has_captures = !capture_url_patterns.is_empty();
+    let target_host = target_url
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(&target_url)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let initial_cookies: Vec<anthobrowse::SessionCookie> = cli_cookies
+        .iter()
+        .map(|(k, v)| anthobrowse::SessionCookie {
+            name: k.clone(),
+            value: v.clone(),
+            domain: target_host.clone(),
+            path: "/".to_string(),
+            secure: target_url.starts_with("https://"),
+            ..Default::default()
+        })
+        .collect();
     let make_opts = |p: Option<UpstreamProxy>| SessionOptions {
         proxy: p,
         accelerate_timers,
@@ -1017,6 +1066,8 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
         extra_blocked_urls: extra_blocked_urls.clone(),
         capture_url_patterns: capture_url_patterns.clone(),
         viewport_width,
+        extra_headers: extra_headers.clone(),
+        initial_cookies: initial_cookies.clone(),
         ..defaults.clone()
     };
 
@@ -1154,6 +1205,11 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
         Vec::new()
     };
 
+    let session_state = if export_session {
+        session.export_session_handoff(None).await.ok()
+    } else {
+        None
+    };
     let telemetry = session.telemetry();
     session.close().await?;
 
@@ -1174,6 +1230,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
         "content_hash": content_hash,
         "etag": prefetched_etag,
         "last_modified": prefetched_last_modified,
+        "session_state": session_state,
         "telemetry": telemetry,
         "html": html_res.as_ref().and_then(|r| r.html.as_ref()),
         "visible_html": html_res.as_ref().and_then(|r| r.visible_html.as_ref()),
