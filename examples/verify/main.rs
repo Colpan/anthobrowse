@@ -50,7 +50,7 @@ async fn run_verify_suite() -> Result<()> {
     verify_shadow_iframe_capture_and_steps(&engine, &server, &base_url).await?;
     verify_context_reuse_and_telemetry(&base_url, &proxy_url).await?;
     verify_block_fast_fail_and_adaptive_settle(&base_url).await?;
-    verify_real_world_fixes(&engine, &server, &base_url).await?;
+    verify_real_world_fixes(&engine, &server, &base_url, &proxy_url).await?;
 
     println!("\nALL CHECKS PASSED!");
     Ok(())
@@ -1161,6 +1161,7 @@ async fn verify_real_world_fixes(
     engine: &Arc<AnthoEngine>,
     server: &VerifyServer,
     base_url: &str,
+    proxy_url: &str,
 ) -> Result<()> {
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 
@@ -1552,8 +1553,133 @@ async fn verify_real_world_fixes(
         bail!("Expected gzip compression in SharedAssetCache: {cache_stats:?}");
     }
 
+    // 11) Cross-origin iframe extraction, two-tier proxy escalation + domain memory,
+    //     observability HTTP (/healthz & /metrics), and built-in http_first fast path:
+    // 11a) Cross-origin iframe: 127.0.0.1 page embeds localhost child iframe.
+    let x_sess = engine.new_session(SessionOptions::default()).await?;
+    x_sess
+        .goto_ready(&format!("{base_url}/xorigin-host"), None, None)
+        .await?;
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let x_vis = x_sess
+        .extract_visible(VisibleExtractOptions::default())
+        .await?;
+    x_sess.close().await?;
+    let x_from_child = x_vis.main_blocks.iter().any(|b| {
+        b.text.contains("Unit 412 - 1 Bed / 1 Bath - $2,150/mo")
+            && b.frame_url
+                .as_deref()
+                .is_some_and(|u| u.contains("/xorigin-child"))
+    });
+    if !x_from_child {
+        bail!(
+            "Expected cross-origin iframe text with frame_url, got: {:?}",
+            x_vis.main_blocks
+        );
+    }
+
+    // 11b) Two-tier proxy escalation + per-domain memory + /healthz & /metrics + http_first:
+    let d_addr = serve_tcp("127.0.0.1:0", engine.clone()).await?;
+    let d_client = DaemonClient::connect_tcp(d_addr).await?;
+    let m_addr = anthobrowse::serve_metrics_http("127.0.0.1:0", engine.clone()).await?;
+
+    // First crawl of /proxy-gated hits 403 direct -> auto-escalates to fallback_proxy -> 200 OK.
+    let esc1 = d_client
+        .crawl(&DaemonCrawlRequest {
+            url: format!("{base_url}/proxy-gated"),
+            fallback_proxy: Some(proxy_url.to_string()),
+            proxy_bypass_list: Some("<-loopback>".to_string()),
+            extract_visible: Some(VisibleExtractOptions::default()),
+            ..Default::default()
+        })
+        .await?;
+    if !esc1.meta.ok {
+        bail!(
+            "Expected fallback_proxy escalation to succeed: {:?}",
+            esc1.meta.error
+        );
+    }
+    let esc1_tel = esc1.meta.telemetry.context("Missing telemetry on esc1")?;
+    if !esc1_tel.proxy_escalated
+        || !engine.should_use_fallback_proxy(&format!("{base_url}/proxy-gated"))
+    {
+        bail!("Expected proxy_escalated=true and host memorized: {esc1_tel:?}");
+    }
+
+    // Built-in http_first: static rich page returns without launching Chrome (http_first_hit=true).
+    let hf_static = d_client
+        .crawl(&DaemonCrawlRequest {
+            url: format!("{base_url}/static-rich"),
+            http_first: true,
+            extract_visible: Some(VisibleExtractOptions::default()),
+            ..Default::default()
+        })
+        .await?;
+    if !hf_static.meta.ok
+        || !hf_static
+            .meta
+            .telemetry
+            .as_ref()
+            .is_some_and(|t| t.http_first_hit)
+    {
+        bail!(
+            "Expected /static-rich to hit http_first static fast path: {:?}",
+            hf_static.meta
+        );
+    }
+
+    // Built-in http_first on SPA shell: fetches /spa-shell ONCE and feeds into goto_document.
+    let spa_before = server.spa_shell_hits.load(Ordering::Relaxed);
+    let hf_spa = d_client
+        .crawl(&DaemonCrawlRequest {
+            url: format!("{base_url}/spa-shell"),
+            http_first: true,
+            extract_visible: Some(VisibleExtractOptions::default()),
+            ..Default::default()
+        })
+        .await?;
+    let spa_after = server.spa_shell_hits.load(Ordering::Relaxed);
+    let spa_text: String = hf_spa
+        .meta
+        .visible_page
+        .as_ref()
+        .map(|vp| {
+            vp.main_blocks
+                .iter()
+                .map(|b| b.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    if !hf_spa.meta.ok
+        || (spa_after - spa_before) != 1
+        || !spa_text.contains("Hydrated SPA Unit #508: $2,499/mo")
+    {
+        bail!(
+            "Expected http_first SPA -> goto_document with 1 server hit and hydrated text (hits={}, text={spa_text:?})",
+            spa_after - spa_before
+        );
+    }
+
+    // Verify /healthz and /metrics HTTP observability endpoints.
+    let health_resp = ureq::get(&format!("http://{m_addr}/healthz"))
+        .call()?
+        .body_mut()
+        .read_to_string()?;
+    let prom_resp = ureq::get(&format!("http://{m_addr}/metrics"))
+        .call()?
+        .body_mut()
+        .read_to_string()?;
+    if !health_resp.contains("\"ok\":true")
+        || !prom_resp.contains("anthobrowse_workers_healthy 1")
+        || !prom_resp.contains("anthobrowse_escalated_hosts 1")
+        || !prom_resp.contains("anthobrowse_asset_cache_hits_total")
+    {
+        bail!("Unexpected /healthz or /metrics output: health={health_resp} prom={prom_resp}");
+    }
+
     println!(
-        "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok | deferred popovers + click settle ok ({def_ms}ms) | stacked-overlay + fixed-escape + anim-settle ok ({edge_ms}ms) | cookie-dismiss + monotonic dynamic-disclosures ok | shared-cache + single-flight + 200-stubbing ok (1/3 bundle hits, 0 img/analytics/iframe hits, {}B -> {}B gzip)",
+        "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok | deferred popovers + click settle ok ({def_ms}ms) | stacked-overlay + fixed-escape + anim-settle ok ({edge_ms}ms) | cookie-dismiss + monotonic dynamic-disclosures ok | shared-cache + single-flight + 200-stubbing ok (1/3 bundle hits, 0 img/analytics/iframe hits, {}B -> {}B gzip) | xorigin-iframe + proxy-escalation + /healthz+/metrics + http_first(static+SPA->goto_document) ok",
         cache_stats.uncompressed_bytes,
         cache_stats.compressed_bytes
     );

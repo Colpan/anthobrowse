@@ -238,6 +238,14 @@ pub struct DaemonCrawlRequest {
     pub block_private_network: bool,
     #[serde(default)]
     pub proxy: Option<String>,
+    /// Optional tier-2 fallback proxy (overrides `EngineConfig::fallback_proxy`) used automatically
+    /// when a direct/primary crawl hits a `401`/`403`/`429` or anti-bot block.
+    #[serde(default)]
+    pub fallback_proxy: Option<String>,
+    /// Try plain HTTP GET first: returns immediately on rich static HTML (0 browser CPU), or feeds
+    /// the already-fetched HTML into `goto_document` when browser JS/screenshots are needed.
+    #[serde(default)]
+    pub http_first: bool,
     #[serde(default)]
     pub proxy_bypass_list: Option<String>,
     #[serde(default)]
@@ -297,6 +305,8 @@ impl Default for DaemonCrawlRequest {
             fail_fast_on_not_found: false,
             block_private_network: false,
             proxy: None,
+            fallback_proxy: None,
+            http_first: false,
             proxy_bypass_list: None,
             proxy_connect_timeout_ms: None,
             context_key: None,
@@ -472,13 +482,71 @@ async fn execute_crawl_request(
     engine: &Arc<AnthoEngine>,
     req: DaemonCrawlRequest,
 ) -> (DaemonCrawlMeta, Vec<u8>) {
-    let proxy = match req.proxy.as_deref().map(UpstreamProxy::parse).transpose() {
+    let primary_proxy = match req.proxy.as_deref().map(UpstreamProxy::parse).transpose() {
         Ok(p) => p,
         Err(e) => return (DaemonCrawlMeta::err(e.to_string()), Vec::new()),
     };
+    let fallback_proxy = match req
+        .fallback_proxy
+        .as_deref()
+        .map(UpstreamProxy::parse)
+        .transpose()
+    {
+        Ok(Some(p)) => Some(p),
+        Ok(None) => engine.fallback_proxy(),
+        Err(e) => return (DaemonCrawlMeta::err(e.to_string()), Vec::new()),
+    };
+
+    let target_url = if !req.url.is_empty() {
+        req.url.as_str()
+    } else {
+        req.steps
+            .iter()
+            .find_map(|s| match s {
+                CrawlStep::Goto { url, .. } | CrawlStep::GotoDocument { url, .. } => {
+                    Some(url.as_str())
+                }
+                _ => None,
+            })
+            .unwrap_or("")
+    };
+
+    let pre_escalated = primary_proxy.is_none()
+        && fallback_proxy.is_some()
+        && engine.should_use_fallback_proxy(target_url);
+    let initial_proxy = if pre_escalated {
+        fallback_proxy.clone()
+    } else {
+        primary_proxy
+    };
+
+    let (meta, img) =
+        execute_crawl_attempt(engine, req.clone(), initial_proxy, pre_escalated).await;
+
+    let should_escalate = !pre_escalated
+        && fallback_proxy.is_some()
+        && !meta.ok
+        && meta
+            .telemetry
+            .as_ref()
+            .and_then(|t| t.blocked_by.as_ref())
+            .is_some();
+    if should_escalate {
+        engine.mark_host_escalated(target_url);
+        return execute_crawl_attempt(engine, req, fallback_proxy, true).await;
+    }
+    (meta, img)
+}
+
+async fn execute_crawl_attempt(
+    engine: &Arc<AnthoEngine>,
+    req: DaemonCrawlRequest,
+    proxy: Option<UpstreamProxy>,
+    proxy_escalated: bool,
+) -> (DaemonCrawlMeta, Vec<u8>) {
     let defaults = SessionOptions::default();
     let sess_opts = SessionOptions {
-        proxy,
+        proxy: proxy.clone(),
         stealth: None,
         block_media_during_crawl: req.block_media_during_crawl,
         block_video: req.block_video,
@@ -630,6 +698,146 @@ async fn execute_crawl_request(
         }
     }
 
+    // Optional built-in HTTP-first fast path: returns immediately on rich static HTML
+    // (0 browser CPU), or hands already-fetched HTML into `goto_document` without fetching twice.
+    type PrefetchedDoc = (String, Vec<(String, String)>, String);
+    let mut prefetched_doc: Option<PrefetchedDoc> = None;
+    if req.http_first && req.steps.is_empty() && !req.url.is_empty() {
+        let force_browser = req.screenshot.is_some()
+            || req.probe_actions.is_some()
+            || req.force_dynamic.is_some()
+            || req.extract_js.is_some()
+            || !req.selectors.is_empty()
+            || req.ready_js.is_some()
+            || req.ready_selector.is_some()
+            || req.expand_disclosures_clicks.is_some_and(|c| c > 0);
+        let http_proxy = if proxy_escalated {
+            req.fallback_proxy.clone()
+        } else {
+            req.proxy.clone()
+        };
+        if let Ok(outcome) = crate::http_first::fetch_http_first(
+            &req.url,
+            http_proxy,
+            !req.block_private_network,
+            sess_opts.navigation_timeout_ms,
+            force_browser,
+        )
+        .await
+        {
+            match outcome {
+                crate::http_first::HttpFirstOutcome::StaticReady {
+                    final_url,
+                    status,
+                    title,
+                    html,
+                    visible_page,
+                    encoded_bytes,
+                } => {
+                    let include_html = req
+                        .extract_html
+                        .as_ref()
+                        .map(|o| o.include_html)
+                        .unwrap_or(true);
+                    let tel = SessionTelemetry {
+                        worker_seq: 0,
+                        worker_pid: 0,
+                        paintless_ticks: 0,
+                        painted_frames: 0,
+                        main_status_code: Some(status),
+                        final_url: Some(final_url),
+                        network_requests: 1,
+                        network_encoded_bytes: encoded_bytes,
+                        cache_hits: 0,
+                        cache_bytes_saved: 0,
+                        stubbed_requests: 0,
+                        bytes_by_type: std::collections::BTreeMap::from([(
+                            "Document".to_string(),
+                            encoded_bytes,
+                        )]),
+                        top_hosts_by_bytes: Vec::new(),
+                        proxy_connect_ms: None,
+                        proxy_errors: 0,
+                        proxy_last_error: None,
+                        context_reused: false,
+                        context_key: None,
+                        blocked_by: None,
+                        proxy_escalated,
+                        http_first_hit: true,
+                    };
+                    return (
+                        DaemonCrawlMeta {
+                            ok: true,
+                            error: None,
+                            title,
+                            html: if include_html { Some(html) } else { None },
+                            visible_html: None,
+                            extracted: None,
+                            visible_page: req.extract_visible.as_ref().map(|_| visible_page),
+                            action_snapshot: None,
+                            #[cfg(feature = "decision")]
+                            investigation: None,
+                            visibility: Vec::new(),
+                            captured_responses: Vec::new(),
+                            step_results: Vec::new(),
+                            step_screenshots: Vec::new(),
+                            telemetry: Some(tel),
+                        },
+                        Vec::new(),
+                    );
+                }
+                crate::http_first::HttpFirstOutcome::Blocked {
+                    final_url,
+                    status,
+                    reason,
+                } => {
+                    if req.fail_fast_on_block {
+                        let tel = SessionTelemetry {
+                            worker_seq: 0,
+                            worker_pid: 0,
+                            paintless_ticks: 0,
+                            painted_frames: 0,
+                            main_status_code: Some(status),
+                            final_url: Some(final_url.clone()),
+                            network_requests: 1,
+                            network_encoded_bytes: 0,
+                            cache_hits: 0,
+                            cache_bytes_saved: 0,
+                            stubbed_requests: 0,
+                            bytes_by_type: std::collections::BTreeMap::new(),
+                            top_hosts_by_bytes: Vec::new(),
+                            proxy_connect_ms: None,
+                            proxy_errors: 0,
+                            proxy_last_error: None,
+                            context_reused: false,
+                            context_key: None,
+                            blocked_by: Some(reason.clone()),
+                            proxy_escalated,
+                            http_first_hit: false,
+                        };
+                        return (
+                            DaemonCrawlMeta {
+                                telemetry: Some(tel),
+                                ..DaemonCrawlMeta::err(format!(
+                                    "Blocked by {reason} (status=Some({status})) on {final_url}"
+                                ))
+                            },
+                            Vec::new(),
+                        );
+                    }
+                }
+                crate::http_first::HttpFirstOutcome::NeedsBrowser {
+                    final_url,
+                    headers,
+                    body_base64,
+                    ..
+                } => {
+                    prefetched_doc = Some((final_url, headers, body_base64));
+                }
+            }
+        }
+    }
+
     let has_captures = !sess_opts.capture_url_patterns.is_empty();
     let sess = match engine.new_session(sess_opts).await {
         Ok(s) => s,
@@ -648,12 +856,16 @@ async fn execute_crawl_request(
             step_screenshots,
             img_bytes,
         ) = if req.steps.is_empty() {
-            sess.goto_ready(
-                &req.url,
-                req.ready_js.as_deref(),
-                req.ready_selector.as_deref(),
-            )
-            .await?;
+            if let Some((final_url, headers, body_b64)) = prefetched_doc.take() {
+                sess.goto_document(&final_url, &headers, &body_b64).await?;
+            } else {
+                sess.goto_ready(
+                    &req.url,
+                    req.ready_js.as_deref(),
+                    req.ready_selector.as_deref(),
+                )
+                .await?;
+            }
 
             if let Some(ref dl_opts) = req.force_dynamic {
                 let mut opts = dl_opts.clone();
@@ -809,7 +1021,8 @@ async fn execute_crawl_request(
             step_screenshots,
             img_bytes,
         )) => {
-            let telemetry = sess.telemetry();
+            let mut telemetry = sess.telemetry();
+            telemetry.proxy_escalated = proxy_escalated;
             if let Err(e) = sess.close().await {
                 return (
                     DaemonCrawlMeta {
@@ -841,7 +1054,8 @@ async fn execute_crawl_request(
             )
         }
         Err(e) => {
-            let telemetry = sess.telemetry();
+            let mut telemetry = sess.telemetry();
+            telemetry.proxy_escalated = proxy_escalated;
             let _ = sess.close().await;
             if telemetry.blocked_by.is_some() {
                 if let Some(ref key) = telemetry.context_key {

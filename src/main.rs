@@ -42,10 +42,10 @@ async fn main() -> Result<()> {
             println!("Usage:");
             println!("  anthobrowse setup [--dir <path>] [--force] [--check]");
             println!("  anthobrowse --version");
-            println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--workers 2] [--recycle-every 500] [--max-contexts-per-worker 4] [--js-max-heap-mb 256] [--asset-cache-mb 64] [--asset-cache-dir <path>] [--asset-cache-disk-mb 512] [--asset-cache-ttl-secs 86400] [--strict-isolation] [--headed] [--display :99] [--chrome-bin <path>]");
-            println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--actions] [--force-dynamic] [--flush-timers-ms <ms>] [--dismiss-cookies] [--no-dismiss-cookies] [--expand-clicks <N>] [--accelerate-timers] [--bandwidth-saver] [--asset-cache] [--asset-cache-dir <path>] [--stub-blocked] [--block-analytics] [--block-social-widgets] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--block-private-net] [--strict-isolation] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--viewport-width <px>] [--output-width <px>] [--proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--metrics-http 127.0.0.1:9877] [--workers 2] [--recycle-every 500] [--max-contexts-per-worker 4] [--js-max-heap-mb 256] [--asset-cache-mb 64] [--asset-cache-dir <path>] [--asset-cache-disk-mb 512] [--asset-cache-ttl-secs 86400] [--fallback-proxy <url>] [--fallback-proxy-ttl-secs 3600] [--strict-isolation] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--no-cross-origin-iframes] [--http-first] [--actions] [--force-dynamic] [--flush-timers-ms <ms>] [--dismiss-cookies] [--no-dismiss-cookies] [--expand-clicks <N>] [--accelerate-timers] [--bandwidth-saver] [--asset-cache] [--asset-cache-dir <path>] [--stub-blocked] [--block-analytics] [--block-social-widgets] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--block-private-net] [--strict-isolation] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--viewport-width <px>] [--output-width <px>] [--proxy <url>] [--fallback-proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
             #[cfg(feature = "decision")]
-            println!("  anthobrowse investigate [<url> | --batch <urls.txt>] [--goal <text>] [--check <id=question>]... [--checks-file <checks.json>] [--input <key=value>]... [--extract <prompt>] [--extract-schema <schema.json>] [--extract-model gemini-flash-lite-latest] [--max-steps 6] [--concurrency 4] [--workers 2] [--max-contexts-per-worker 4] [--rpm <N>] [--tpm <N>] [--max-tokens <N>] [--timeout-ms <ms>] [--no-backtrack] [--no-multimodal] [--no-xhr] [--allow-private-net] [--strict-isolation] [--provider gemini] [--model gemini-decision-2] [--proxy <url>] [--out <report.json>] [--jsonl <out.jsonl>] [--resume] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse investigate [<url> | --batch <urls.txt>] [--goal <text>] [--check <id=question>]... [--checks-file <checks.json>] [--input <key=value>]... [--extract <prompt>] [--extract-schema <schema.json>] [--extract-model gemini-flash-lite-latest] [--max-steps 6] [--concurrency 4] [--workers 2] [--max-contexts-per-worker 4] [--rpm <N>] [--tpm <N>] [--max-tokens <N>] [--timeout-ms <ms>] [--no-backtrack] [--no-multimodal] [--no-xhr] [--allow-private-net] [--strict-isolation] [--provider gemini|openai-compat] [--model gemini-decision-2] [--proxy <url>] [--out <report.json>] [--jsonl <out.jsonl>] [--resume] [--headed] [--display :99] [--chrome-bin <path>]");
             println!("  anthobrowse batch [urls.txt] [--workers 2] [--concurrency 16] [--recycle-every 40] [--screenshots 4]");
             println!("  cargo run --release --example verify");
             Ok(())
@@ -449,6 +449,7 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
     let mut tcp_bind = "127.0.0.1:9876".to_string();
     #[allow(unused_mut)]
     let mut unix_sock: Option<String> = None;
+    let mut metrics_http: Option<String> = None;
     let mut workers = 2usize;
     let mut recycle_every = 500u64;
     let mut max_contexts_per_worker = 4usize;
@@ -457,6 +458,8 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
     let mut asset_cache_dir: Option<std::path::PathBuf> = None;
     let mut asset_cache_disk_mb = 512usize;
     let mut asset_cache_ttl_secs = 86_400u64;
+    let mut fallback_proxy_raw: Option<String> = None;
+    let mut fallback_proxy_ttl_secs = 3_600u64;
     let mut strict_site_isolation = false;
     let mut headed = false;
     let mut display: Option<String> = None;
@@ -471,6 +474,10 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
             }
             "--unix" if i + 1 < args.len() => {
                 unix_sock = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--metrics-http" if i + 1 < args.len() => {
+                metrics_http = Some(args[i + 1].clone());
                 i += 1;
             }
             "--workers" if i + 1 < args.len() => {
@@ -505,6 +512,14 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
                 asset_cache_ttl_secs = args[i + 1].parse().unwrap_or(86_400);
                 i += 1;
             }
+            "--fallback-proxy" if i + 1 < args.len() => {
+                fallback_proxy_raw = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--fallback-proxy-ttl-secs" if i + 1 < args.len() => {
+                fallback_proxy_ttl_secs = args[i + 1].parse().unwrap_or(3_600);
+                i += 1;
+            }
             "--strict-isolation" => strict_site_isolation = true,
             "--headed" => headed = true,
             "--display" if i + 1 < args.len() => {
@@ -520,6 +535,10 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
         i += 1;
     }
 
+    let fallback_proxy = fallback_proxy_raw
+        .as_deref()
+        .map(UpstreamProxy::parse)
+        .transpose()?;
     let browser_mode = if headed {
         BrowserMode::HeadedChrome { display }
     } else {
@@ -537,6 +556,8 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
         asset_cache_dir,
         asset_cache_disk_mb,
         asset_cache_ttl_secs,
+        fallback_proxy,
+        fallback_proxy_ttl_secs,
         ..Default::default()
     })
     .await?;
@@ -545,6 +566,12 @@ async fn run_serve_cli(args: &[String]) -> Result<()> {
     println!(
         "Anthobrowse Binary Multiplexed Daemon listening on tcp://{bound} (workers={workers}, max_contexts_per_worker={max_contexts_per_worker}, recycle_every={recycle_every}, asset_cache_mb={asset_cache_mb})"
     );
+    if let Some(ref m_addr) = metrics_http {
+        let m_bound = anthobrowse::serve_metrics_http(m_addr, engine.clone()).await?;
+        println!(
+            "Anthobrowse Observability HTTP listening on http://{m_bound} (/healthz, /metrics, /metrics.json)"
+        );
+    }
 
     #[cfg(unix)]
     if let Some(ref sock) = unix_sock {
@@ -586,7 +613,10 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     let mut viewport_width: Option<u32> = None;
     let mut output_width: Option<u32> = None;
     let mut proxy_raw: Option<String> = None;
+    let mut fallback_proxy_raw: Option<String> = None;
     let mut visible_only = false;
+    let mut include_cross_origin_iframes = true;
+    let mut http_first = false;
     let mut include_actions = false;
     let mut include_html = false;
     let mut include_visible_html = false;
@@ -705,6 +735,12 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
                 proxy_raw = Some(args[i + 1].clone());
                 i += 1;
             }
+            "--fallback-proxy" if i + 1 < args.len() => {
+                fallback_proxy_raw = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--http-first" => http_first = true,
+            "--no-cross-origin-iframes" => include_cross_origin_iframes = false,
             "--headed" => headed = true,
             "--display" if i + 1 < args.len() => {
                 display = Some(args[i + 1].clone());
@@ -721,6 +757,69 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     }
 
     let target_url = url.context("Missing <url> for `anthobrowse crawl <url>`")?;
+    let defaults = SessionOptions::default();
+
+    type PrefetchedDoc = (String, Vec<(String, String)>, String);
+    let mut prefetched_doc: Option<PrefetchedDoc> = None;
+    let mut use_fallback = false;
+    if http_first {
+        let force_browser = screenshot_path.is_some()
+            || include_actions
+            || force_dynamic
+            || !selectors.is_empty()
+            || ready_selector.is_some()
+            || expand_clicks.is_some_and(|c| c > 0);
+        if let Ok(outcome) = anthobrowse::fetch_http_first(
+            &target_url,
+            proxy_raw.clone(),
+            !block_private_network,
+            nav_timeout_ms.unwrap_or(defaults.navigation_timeout_ms),
+            force_browser,
+        )
+        .await
+        {
+            match outcome {
+                anthobrowse::HttpFirstOutcome::StaticReady {
+                    final_url,
+                    status,
+                    title,
+                    html,
+                    visible_page,
+                    encoded_bytes,
+                } => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "url": final_url,
+                            "title": title.unwrap_or_default(),
+                            "html": if include_html { Some(html) } else { None },
+                            "visible_page": if visible_only { Some(visible_page) } else { None },
+                            "telemetry": {
+                                "main_status_code": status,
+                                "network_requests": 1,
+                                "network_encoded_bytes": encoded_bytes,
+                                "http_first_hit": true
+                            }
+                        }))?
+                    );
+                    return Ok(());
+                }
+                anthobrowse::HttpFirstOutcome::Blocked { .. } if fallback_proxy_raw.is_some() => {
+                    use_fallback = true;
+                }
+                anthobrowse::HttpFirstOutcome::NeedsBrowser {
+                    final_url,
+                    headers,
+                    body_base64,
+                    ..
+                } => {
+                    prefetched_doc = Some((final_url, headers, body_base64));
+                }
+                _ => {}
+            }
+        }
+    }
+
     let engine = AnthoEngine::launch(EngineConfig {
         binary_path: chrome_bin,
         strict_site_isolation,
@@ -734,34 +833,57 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     })
     .await?;
 
-    let proxy = proxy_raw.as_deref().map(UpstreamProxy::parse).transpose()?;
+    let active_proxy_raw = if use_fallback {
+        fallback_proxy_raw.as_deref()
+    } else {
+        proxy_raw.as_deref()
+    };
+    let proxy = active_proxy_raw.map(UpstreamProxy::parse).transpose()?;
     let has_captures = !capture_url_patterns.is_empty();
-    let defaults = SessionOptions::default();
-    let session = engine
-        .new_session(SessionOptions {
-            proxy,
-            accelerate_timers,
-            block_media_during_crawl,
-            block_video,
-            block_fonts,
-            block_trackers,
-            block_analytics_keep_gtm,
-            block_social_and_widgets,
-            stub_blocked_resources,
-            use_shared_cache,
-            block_private_network,
-            navigation_timeout_ms: nav_timeout_ms.unwrap_or(defaults.navigation_timeout_ms),
-            ready_timeout_ms: ready_timeout_ms.unwrap_or(defaults.ready_timeout_ms),
-            extra_blocked_urls,
-            capture_url_patterns,
-            viewport_width,
-            ..defaults
-        })
-        .await?;
+    let make_opts = |p: Option<UpstreamProxy>| SessionOptions {
+        proxy: p,
+        accelerate_timers,
+        block_media_during_crawl,
+        block_video,
+        block_fonts,
+        block_trackers,
+        block_analytics_keep_gtm,
+        block_social_and_widgets,
+        stub_blocked_resources,
+        use_shared_cache,
+        block_private_network,
+        navigation_timeout_ms: nav_timeout_ms.unwrap_or(defaults.navigation_timeout_ms),
+        ready_timeout_ms: ready_timeout_ms.unwrap_or(defaults.ready_timeout_ms),
+        extra_blocked_urls: extra_blocked_urls.clone(),
+        capture_url_patterns: capture_url_patterns.clone(),
+        viewport_width,
+        ..defaults.clone()
+    };
 
-    session
-        .goto_ready(&target_url, None, ready_selector.as_deref())
-        .await?;
+    let mut session = engine.new_session(make_opts(proxy)).await?;
+    let nav_res = if let Some((final_url, headers, body_b64)) = prefetched_doc.take() {
+        session.goto_document(&final_url, &headers, &body_b64).await
+    } else {
+        session
+            .goto_ready(&target_url, None, ready_selector.as_deref())
+            .await
+    };
+    if let Err(err) = nav_res {
+        if !use_fallback && fallback_proxy_raw.is_some() && session.telemetry().blocked_by.is_some()
+        {
+            let _ = session.close().await;
+            let fb = fallback_proxy_raw
+                .as_deref()
+                .map(UpstreamProxy::parse)
+                .transpose()?;
+            session = engine.new_session(make_opts(fb)).await?;
+            session
+                .goto_ready(&target_url, None, ready_selector.as_deref())
+                .await?;
+        } else {
+            return Err(err);
+        }
+    }
     if force_dynamic {
         let mut dl = DynamicLoadOptions::default();
         if let Some(ms) = flush_timers_ms {
@@ -807,7 +929,10 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     let visible_page = if visible_only {
         Some(
             session
-                .extract_visible(VisibleExtractOptions::default())
+                .extract_visible(VisibleExtractOptions {
+                    include_cross_origin_iframes,
+                    ..Default::default()
+                })
                 .await?,
         )
     } else {
