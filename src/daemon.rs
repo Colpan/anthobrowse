@@ -294,6 +294,17 @@ pub struct DaemonCrawlRequest {
     pub viewport_width: Option<u32>,
     #[serde(default)]
     pub screenshot: Option<DaemonScreenshotSpec>,
+    /// When `true`, exports Chrome cookies (including `HttpOnly`), matching `User-Agent`, and
+    /// `extra_headers` in `DaemonCrawlMeta::session_state` for Browser → HTTP handoff.
+    #[serde(default)]
+    pub export_session: bool,
+    /// Extra HTTP headers (`Authorization`, `X-Api-Key`, etc.) injected into both `--http-first`
+    /// and Chrome (`Network.setExtraHTTPHeaders`).
+    #[serde(default)]
+    pub extra_headers: std::collections::BTreeMap<String, String>,
+    /// Optional cookies injected into `--http-first` (`Cookie` header) or Chrome (`Network.setCookies`).
+    #[serde(default)]
+    pub cookies: Vec<crate::session::SessionCookie>,
 }
 
 impl Default for DaemonCrawlRequest {
@@ -347,6 +358,9 @@ impl Default for DaemonCrawlRequest {
             strict_steps: false,
             viewport_width: None,
             screenshot: None,
+            export_session: false,
+            extra_headers: std::collections::BTreeMap::new(),
+            cookies: Vec::new(),
         }
     }
 }
@@ -388,6 +402,9 @@ pub struct DaemonCrawlMeta {
     pub etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_modified: Option<String>,
+    /// Exported cookies, matching `User-Agent`, and `extra_headers` when `export_session: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_state: Option<crate::session::SessionHandoff>,
     pub telemetry: Option<SessionTelemetry>,
 }
 
@@ -413,6 +430,7 @@ impl DaemonCrawlMeta {
             content_hash: None,
             etag: None,
             last_modified: None,
+            session_state: None,
             telemetry: None,
         }
     }
@@ -617,10 +635,12 @@ async fn execute_crawl_attempt(
         viewport_width: req.viewport_width,
         extra_blocked_urls: req.extra_blocked_urls,
         capture_url_patterns: req.capture_url_patterns,
-        context_key: req.context_key,
+        context_key: req.context_key.clone(),
         context_ttl_secs: req.context_ttl_secs.unwrap_or(defaults.context_ttl_secs),
         clear_cookies_on_reuse: req.clear_cookies_on_reuse,
         reset_context: req.reset_context,
+        extra_headers: req.extra_headers.clone(),
+        initial_cookies: req.cookies.clone(),
     };
 
     if let Some(inv_spec) = req.investigate {
@@ -743,6 +763,7 @@ async fn execute_crawl_attempt(
                     content_hash: None,
                     etag: None,
                     last_modified: None,
+                    session_state: None,
                     telemetry: None,
                 },
                 Vec::new(),
@@ -778,6 +799,41 @@ async fn execute_crawl_attempt(
         } else {
             req.proxy.clone()
         };
+        // Merge cached `context_key` browser session handoff (cookies + User-Agent + headers)
+        // with any explicit `cookies` / `extra_headers` supplied on this request.
+        let cached_handoff = req
+            .context_key
+            .as_deref()
+            .filter(|_| !req.reset_context && !req.clear_cookies_on_reuse)
+            .and_then(|k| engine.get_session_handoff(k));
+        let mut merged_headers = cached_handoff
+            .as_ref()
+            .map(|h| h.extra_headers.clone())
+            .unwrap_or_default();
+        for (k, v) in &req.extra_headers {
+            merged_headers.insert(k.clone(), v.clone());
+        }
+        let mut cookie_parts: Vec<String> = Vec::new();
+        if let Some(ref h) = cached_handoff {
+            if let Some(ch) = h.cookie_header_for_url(&req.url) {
+                cookie_parts.push(ch);
+            }
+        }
+        if !req.cookies.is_empty() {
+            let explicit_handoff = crate::session::SessionHandoff {
+                cookies: req.cookies.clone(),
+                ..Default::default()
+            };
+            if let Some(ch) = explicit_handoff.cookie_header_for_url(&req.url) {
+                cookie_parts.push(ch);
+            }
+        }
+        let cookie_header = (!cookie_parts.is_empty()).then(|| cookie_parts.join("; "));
+        let user_agent = cached_handoff
+            .as_ref()
+            .map(|h| h.user_agent.clone())
+            .filter(|s| !s.is_empty());
+
         if let Ok(outcome) = crate::http_first::fetch_http_first_conditional(
             &req.url,
             http_proxy,
@@ -787,6 +843,9 @@ async fn execute_crawl_attempt(
             crate::http_first::ConditionalHeaders {
                 if_none_match: req.if_none_match.clone(),
                 if_modified_since: req.if_modified_since.clone(),
+                cookie_header,
+                user_agent,
+                extra_headers: merged_headers,
             },
         )
         .await
@@ -842,6 +901,7 @@ async fn execute_crawl_attempt(
                             content_hash: req.previous_content_hash.clone(),
                             etag,
                             last_modified,
+                            session_state: None,
                             telemetry: Some(tel),
                         },
                         Vec::new(),
@@ -920,6 +980,7 @@ async fn execute_crawl_attempt(
                             content_hash,
                             etag,
                             last_modified,
+                            session_state: None,
                             telemetry: Some(tel),
                         },
                         Vec::new(),
@@ -1177,6 +1238,19 @@ async fn execute_crawl_attempt(
         )) => {
             let mut telemetry = sess.telemetry();
             telemetry.proxy_escalated = proxy_escalated;
+            let exported_handoff = if req.export_session || req.context_key.is_some() {
+                sess.export_session_handoff(None).await.ok()
+            } else {
+                None
+            };
+            if let (Some(ref key), Some(ref handoff)) = (&req.context_key, &exported_handoff) {
+                engine.store_session_handoff(key, handoff.clone());
+            }
+            let session_state = if req.export_session {
+                exported_handoff
+            } else {
+                None
+            };
             if let Err(e) = sess.close().await {
                 return (
                     DaemonCrawlMeta {
@@ -1214,6 +1288,7 @@ async fn execute_crawl_attempt(
                     content_hash,
                     etag: doc_etag,
                     last_modified: doc_last_modified,
+                    session_state,
                     telemetry: Some(telemetry),
                 },
                 img_bytes,

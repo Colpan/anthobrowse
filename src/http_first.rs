@@ -53,11 +53,15 @@ pub enum HttpFirstOutcome {
     },
 }
 
-/// Optional conditional-fetch validators (`If-None-Match` / `If-Modified-Since`) for `--http-first`.
+/// Optional conditional-fetch validators (`If-None-Match` / `If-Modified-Since`) and
+/// Browser → HTTP session handoff headers (`Cookie`, matching `User-Agent`, `Authorization`, etc.).
 #[derive(Clone, Debug, Default)]
 pub struct ConditionalHeaders {
     pub if_none_match: Option<String>,
     pub if_modified_since: Option<String>,
+    pub cookie_header: Option<String>,
+    pub user_agent: Option<String>,
+    pub extra_headers: std::collections::BTreeMap<String, String>,
 }
 
 /// Computes a stable 64-bit hex fingerprint over normalized visible text (and optional structured
@@ -131,7 +135,18 @@ pub async fn fetch_http_first(
     .await
 }
 
-/// Same as [`fetch_http_first`] with optional `If-None-Match` / `If-Modified-Since` headers.
+fn origin_key(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+    format!(
+        "{}://{}",
+        scheme.to_ascii_lowercase(),
+        auth.to_ascii_lowercase()
+    )
+}
+
+/// Same as [`fetch_http_first`] with optional `If-None-Match` / `If-Modified-Since` headers
+/// and optional Browser → HTTP session handoff (`Cookie`, `User-Agent`, `extra_headers`).
 pub async fn fetch_http_first_conditional(
     url: &str,
     proxy_url: Option<String>,
@@ -141,6 +156,7 @@ pub async fn fetch_http_first_conditional(
     cond: ConditionalHeaders,
 ) -> Result<HttpFirstOutcome> {
     let initial = url.to_string();
+    let initial_origin = origin_key(&initial);
     let timeout = Duration::from_millis(timeout_ms.clamp(2_000, 60_000));
     tokio::task::spawn_blocking(move || -> Result<HttpFirstOutcome> {
         let resolve_dns = proxy_url.is_none();
@@ -160,6 +176,13 @@ pub async fn fetch_http_first_conditional(
         }
         let agent: ureq::Agent = builder.build().into();
 
+        let ua = cond
+            .user_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+
         let mut current = initial;
         for hop in 0..=MAX_REDIRECTS {
             crate::security::validate_navigation_url_sync(
@@ -167,12 +190,10 @@ pub async fn fetch_http_first_conditional(
                 allow_private_network,
                 resolve_dns,
             )?;
+            let same_origin = origin_key(&current) == initial_origin;
             let mut req = agent
                 .get(&current)
-                .header(
-                    "User-Agent",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                )
+                .header("User-Agent", ua)
                 .header(
                     "Accept",
                     "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf;q=0.8,*/*;q=0.7",
@@ -193,6 +214,27 @@ pub async fn fetch_http_first_conditional(
                 if !ims.trim().is_empty() {
                     req = req.header("If-Modified-Since", ims.trim());
                 }
+            }
+            if same_origin {
+                if let Some(ref cookie) = cond.cookie_header {
+                    if !cookie.trim().is_empty() {
+                        req = req.header("Cookie", cookie.trim());
+                    }
+                }
+            }
+            for (k, v) in &cond.extra_headers {
+                let kt = k.trim();
+                if kt.is_empty() {
+                    continue;
+                }
+                // Never leak Authorization or Cookie across cross-origin redirects.
+                if !same_origin
+                    && (kt.eq_ignore_ascii_case("authorization")
+                        || kt.eq_ignore_ascii_case("cookie"))
+                {
+                    continue;
+                }
+                req = req.header(kt, v);
             }
             let mut resp = req
                 .call()

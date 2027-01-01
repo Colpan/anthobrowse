@@ -230,6 +230,7 @@ pub struct AnthoEngine {
     strict_site_isolation: bool,
     workers: RwLock<Vec<Arc<ShellWorker>>>,
     cached_contexts: Mutex<HashMap<String, CachedContext>>,
+    session_handoffs: std::sync::Mutex<HashMap<String, crate::session::SessionHandoff>>,
     asset_cache: Option<Arc<SharedAssetCache>>,
     fallback_proxy: Option<UpstreamProxy>,
     fallback_proxy_ttl_secs: u64,
@@ -300,6 +301,7 @@ impl AnthoEngine {
             strict_site_isolation,
             workers: RwLock::new(workers.clone()),
             cached_contexts: Mutex::new(HashMap::new()),
+            session_handoffs: std::sync::Mutex::new(HashMap::new()),
             asset_cache,
             fallback_proxy: cfg.fallback_proxy,
             fallback_proxy_ttl_secs: cfg.fallback_proxy_ttl_secs.max(60),
@@ -469,8 +471,35 @@ impl AnthoEngine {
     }
 
     pub async fn evict_context(&self, key: &str) -> bool {
+        self.clear_session_handoff(key);
         let removed = self.cached_contexts.lock().await.remove(key);
         removed.is_some()
+    }
+
+    /// Caches exported browser cookies + User-Agent + extra headers for `context_key` so
+    /// subsequent `--http-first` requests with the same `context_key` inherit the session.
+    pub fn store_session_handoff(&self, key: &str, handoff: crate::session::SessionHandoff) {
+        if let Ok(mut guard) = self.session_handoffs.lock() {
+            if guard.len() >= self.max_cached_contexts.max(64) && !guard.contains_key(key) {
+                if let Some(first) = guard.keys().next().cloned() {
+                    guard.remove(&first);
+                }
+            }
+            guard.insert(key.to_string(), handoff);
+        }
+    }
+
+    pub fn get_session_handoff(&self, key: &str) -> Option<crate::session::SessionHandoff> {
+        self.session_handoffs
+            .lock()
+            .ok()
+            .and_then(|g| g.get(key).cloned())
+    }
+
+    pub fn clear_session_handoff(&self, key: &str) {
+        if let Ok(mut guard) = self.session_handoffs.lock() {
+            guard.remove(key);
+        }
     }
 
     /// Gracefully drains active sessions (up to 5s), clears cached contexts and pre-warmed tabs,

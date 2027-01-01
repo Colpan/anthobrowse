@@ -133,6 +133,97 @@ pub struct SessionOptions {
     pub block_private_network: bool,
     /// Optional initial viewport width in CSS pixels (`None` uses `StealthProfile::viewport_width`, default `1920`).
     pub viewport_width: Option<u32>,
+    /// Optional extra HTTP headers (`Authorization`, `X-Api-Key`, etc.) injected via CDP
+    /// `Network.setExtraHTTPHeaders` on browser sessions.
+    pub extra_headers: std::collections::BTreeMap<String, String>,
+    /// Optional cookies injected via CDP `Network.setCookies` before navigation (HTTP → Browser handoff).
+    pub initial_cookies: Vec<SessionCookie>,
+}
+
+/// Serializable browser/HTTP cookie for two-way Browser ↔ HTTP session handoff.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct SessionCookie {
+    pub name: String,
+    pub value: String,
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default = "default_cookie_path")]
+    pub path: String,
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default)]
+    pub http_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_site: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<f64>,
+}
+
+fn default_cookie_path() -> String {
+    "/".to_string()
+}
+
+/// Exported browser session state (full cookies including `HttpOnly`, matching `User-Agent`,
+/// and any extra headers) ready for handoff to plain HTTP (`--http-first` or external clients).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SessionHandoff {
+    #[serde(default)]
+    pub cookies: Vec<SessionCookie>,
+    /// Convenience `Cookie` header string (`name=value; ...`) for the exported cookies.
+    #[serde(default)]
+    pub cookie_header: String,
+    #[serde(default)]
+    pub user_agent: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub extra_headers: std::collections::BTreeMap<String, String>,
+}
+
+impl SessionHandoff {
+    /// Builds a domain- and path-matched `Cookie` header value for `url`, respecting the `Secure` flag.
+    pub fn cookie_header_for_url(&self, url: &str) -> Option<String> {
+        let is_https = url.starts_with("https://");
+        let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+        let (authority, raw_path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        };
+        let path = raw_path.split(['?', '#']).next().unwrap_or("/");
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let host = host_port
+            .split(':')
+            .next()
+            .unwrap_or(host_port)
+            .to_ascii_lowercase();
+
+        let mut pairs: Vec<String> = Vec::new();
+        for c in &self.cookies {
+            if c.name.is_empty() {
+                continue;
+            }
+            if c.secure && !is_https {
+                continue;
+            }
+            let cdom = c.domain.trim_start_matches('.').to_ascii_lowercase();
+            let domain_ok = cdom.is_empty()
+                || host == cdom
+                || (host.len() > cdom.len()
+                    && host.ends_with(&cdom)
+                    && host.as_bytes()[host.len() - cdom.len() - 1] == b'.');
+            if !domain_ok {
+                continue;
+            }
+            let cpath = if c.path.is_empty() {
+                "/"
+            } else {
+                c.path.as_str()
+            };
+            if !path.starts_with(cpath) {
+                continue;
+            }
+            pairs.push(format!("{}={}", c.name, c.value));
+        }
+        (!pairs.is_empty()).then(|| pairs.join("; "))
+    }
 }
 
 impl Default for SessionOptions {
@@ -164,6 +255,8 @@ impl Default for SessionOptions {
             fail_fast_on_not_found: false,
             block_private_network: false,
             viewport_width: None,
+            extra_headers: std::collections::BTreeMap::new(),
+            initial_cookies: Vec::new(),
         }
     }
 }
@@ -533,6 +626,8 @@ pub struct CrawlSession {
     context_key: Option<String>,
     context_reused: bool,
     dispose_context_on_close: bool,
+    user_agent: String,
+    extra_headers: std::collections::BTreeMap<String, String>,
     blocked_by: Mutex<Option<String>>,
     visible_snapshots: Mutex<Vec<VisiblePageExtraction>>,
     paintless_ticks: AtomicU64,
@@ -548,6 +643,7 @@ pub(crate) struct WarmTab {
     pub(crate) session_id: String,
     pub(crate) viewport_width: u32,
     pub(crate) viewport_height: u32,
+    pub(crate) user_agent: String,
 }
 
 impl CrawlSession {
@@ -656,6 +752,7 @@ impl CrawlSession {
             session_id,
             viewport_width: profile.viewport_width,
             viewport_height: profile.viewport_height,
+            user_agent: profile.user_agent(),
         })
     }
 
@@ -782,12 +879,21 @@ impl CrawlSession {
             context_key: opts.context_key,
             context_reused: false,
             dispose_context_on_close: true,
+            user_agent: warm.user_agent,
+            extra_headers: opts.extra_headers.clone(),
             blocked_by: Mutex::new(None),
             visible_snapshots: Mutex::new(Vec::new()),
             paintless_ticks: AtomicU64::new(0),
             painted_frames: AtomicU64::new(0),
             closed: false,
         };
+        apply_session_headers_and_cookies(
+            &sess.worker.cdp,
+            &sess.session_id,
+            &opts.extra_headers,
+            &opts.initial_cookies,
+        )
+        .await?;
         if cache_active || use_fetch_stub {
             sess.sync_fetch_interception(false, true).await?;
         }
@@ -1084,16 +1190,85 @@ impl CrawlSession {
             context_key: opts.context_key,
             context_reused,
             dispose_context_on_close,
+            user_agent: profile.user_agent(),
+            extra_headers: opts.extra_headers.clone(),
             blocked_by: Mutex::new(None),
             visible_snapshots: Mutex::new(Vec::new()),
             paintless_ticks: AtomicU64::new(0),
             painted_frames: AtomicU64::new(0),
             closed: false,
         };
+        apply_session_headers_and_cookies(
+            &sess.worker.cdp,
+            &sess.session_id,
+            &opts.extra_headers,
+            &opts.initial_cookies,
+        )
+        .await?;
         if cache_active || use_fetch_stub {
             sess.sync_fetch_interception(false, true).await?;
         }
         Ok(sess)
+    }
+
+    /// Exports all cookies in this session's `BrowserContext` (including `HttpOnly` and `Secure`
+    /// cookies via CDP `Network.getCookies`), plus the matching stealth `User-Agent` and any
+    /// configured extra headers, ready for handoff to `--http-first` or external HTTP clients.
+    pub async fn export_session_handoff(&self, url: Option<&str>) -> Result<SessionHandoff> {
+        let params = match url {
+            Some(u) if !u.is_empty() => json!({ "urls": [u] }),
+            _ => json!({}),
+        };
+        let res = self
+            .worker
+            .cdp
+            .call("Network.getCookies", params, Some(&self.session_id))
+            .await?;
+        let mut cookies = Vec::new();
+        if let Some(arr) = res.get("cookies").and_then(Value::as_array) {
+            for item in arr {
+                let Some(name) = item.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let value = item.get("value").and_then(Value::as_str).unwrap_or("");
+                let domain = item.get("domain").and_then(Value::as_str).unwrap_or("");
+                let path = item.get("path").and_then(Value::as_str).unwrap_or("/");
+                let secure = item.get("secure").and_then(Value::as_bool).unwrap_or(false);
+                let http_only = item
+                    .get("httpOnly")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let same_site = item
+                    .get("sameSite")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let expires = item
+                    .get("expires")
+                    .and_then(Value::as_f64)
+                    .filter(|&e| e > 0.0);
+                cookies.push(SessionCookie {
+                    name: name.to_string(),
+                    value: value.to_string(),
+                    domain: domain.to_string(),
+                    path: path.to_string(),
+                    secure,
+                    http_only,
+                    same_site,
+                    expires,
+                });
+            }
+        }
+        let cookie_header = cookies
+            .iter()
+            .map(|c| format!("{}={}", c.name, c.value))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Ok(SessionHandoff {
+            cookies,
+            cookie_header,
+            user_agent: self.user_agent.clone(),
+            extra_headers: self.extra_headers.clone(),
+        })
     }
 
     async fn sync_fetch_interception(
@@ -4783,9 +4958,113 @@ fn build_blocked_urls(
     urls
 }
 
+async fn apply_session_headers_and_cookies(
+    cdp: &crate::cdp::CdpConnection,
+    session_id: &str,
+    extra_headers: &std::collections::BTreeMap<String, String>,
+    initial_cookies: &[SessionCookie],
+) -> Result<()> {
+    if !extra_headers.is_empty() {
+        let mut hdr_obj = serde_json::Map::new();
+        for (k, v) in extra_headers {
+            if !k.trim().is_empty() {
+                hdr_obj.insert(k.clone(), Value::String(v.clone()));
+            }
+        }
+        if !hdr_obj.is_empty() {
+            cdp.call(
+                "Network.setExtraHTTPHeaders",
+                json!({ "headers": Value::Object(hdr_obj) }),
+                Some(session_id),
+            )
+            .await?;
+        }
+    }
+    if !initial_cookies.is_empty() {
+        let cdp_cookies: Vec<Value> = initial_cookies
+            .iter()
+            .filter(|c| !c.name.is_empty() && !c.domain.is_empty())
+            .map(|c| {
+                let mut obj = json!({
+                    "name": c.name,
+                    "value": c.value,
+                    "domain": c.domain,
+                    "path": if c.path.is_empty() { "/" } else { c.path.as_str() },
+                    "secure": c.secure,
+                    "httpOnly": c.http_only,
+                });
+                if let Some(ref ss) = c.same_site {
+                    obj["sameSite"] = Value::String(ss.clone());
+                }
+                if let Some(exp) = c.expires {
+                    obj["expires"] = json!(exp);
+                }
+                obj
+            })
+            .collect();
+        if !cdp_cookies.is_empty() {
+            cdp.call(
+                "Network.setCookies",
+                json!({ "cookies": cdp_cookies }),
+                Some(session_id),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_handoff_matches_cookie_domain_path_and_secure_flag() {
+        let handoff = SessionHandoff {
+            cookies: vec![
+                SessionCookie {
+                    name: "sid".into(),
+                    value: "abc".into(),
+                    domain: ".example.com".into(),
+                    path: "/".into(),
+                    secure: true,
+                    http_only: true,
+                    ..Default::default()
+                },
+                SessionCookie {
+                    name: "pub".into(),
+                    value: "123".into(),
+                    domain: "app.example.com".into(),
+                    path: "/api".into(),
+                    secure: false,
+                    http_only: false,
+                    ..Default::default()
+                },
+                SessionCookie {
+                    name: "other".into(),
+                    value: "zzz".into(),
+                    domain: "evil.com".into(),
+                    path: "/".into(),
+                    secure: false,
+                    http_only: false,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            handoff
+                .cookie_header_for_url("https://app.example.com/api/v1")
+                .as_deref(),
+            Some("sid=abc; pub=123")
+        );
+        // Secure cookie omitted on plain HTTP; path /home skips /api cookie
+        assert_eq!(
+            handoff.cookie_header_for_url("http://app.example.com/home"),
+            None
+        );
+        assert_eq!(handoff.cookie_header_for_url("https://other.org/api"), None);
+    }
 
     #[test]
     fn screenshot_defaults_to_jpeg_82() {

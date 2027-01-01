@@ -122,6 +122,9 @@ class AnthobrowseClient:
         strict_steps: bool = False,
         screenshot: Optional[Dict[str, Any]] = None,
         viewport_width: Optional[int] = None,
+        export_session: bool = False,
+        extra_headers: Optional[Dict[str, str]] = None,
+        cookies: Optional[List[Dict[str, Any]]] = None,
     ) -> CrawlResponse:
         return await self._send_raw(
             {
@@ -173,6 +176,9 @@ class AnthobrowseClient:
                 "strict_steps": strict_steps,
                 "viewport_width": viewport_width,
                 "screenshot": screenshot,
+                "export_session": export_session,
+                "extra_headers": extra_headers or {},
+                "cookies": cookies or [],
             }
         )
 
