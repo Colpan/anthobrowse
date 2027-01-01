@@ -99,4 +99,21 @@ export class AnthobrowseClient {
     }
     return (await res.json()) as CrawlResponse;
   }
+
+  async crawlBatch(
+    requests: CrawlRequest[],
+    concurrency = 8,
+    signal?: AbortSignal,
+  ): Promise<CrawlResponse[]> {
+    const res = await fetch(`${this.baseUrl}/crawl/batch`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ requests, concurrency }),
+      signal,
+    });
+    if (!res.ok) {
+      throw new Error(`Anthobrowse HTTP ${res.status}: ${await res.text()}`);
+    }
+    return (await res.json()) as CrawlResponse[];
+  }
 }

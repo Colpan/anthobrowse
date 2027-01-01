@@ -146,21 +146,20 @@ pub async fn fetch_and_extract_pdf(
     .context("PDF extraction blocking task panicked")?
 }
 
-/// Extracts readable text from a PDF byte slice by decompressing `/FlateDecode` content streams
-/// and interpreting PDF text-showing operators (`BT..ET`, `Tj`, `TJ`, `'`, `"`).
+/// Extracts readable text from a PDF byte slice by decompressing `/FlateDecode` content streams,
+/// parsing any embedded `ToUnicode` CMap (`beginbfchar`/`beginbfrange`) tables, and interpreting
+/// PDF text-showing operators (`BT..ET`, `Tj`, `TJ`, `'`, `"`).
 pub fn extract_pdf_text_from_bytes(bytes: &[u8]) -> Result<PdfExtraction> {
     if !bytes.windows(5).take(1024).any(|w| w == b"%PDF-") {
         bail!("Input does not have a valid %PDF- header");
     }
 
-    let mut pages: Vec<String> = Vec::new();
-    let mut total_chars = 0usize;
+    let mut decoded_streams: Vec<Vec<u8>> = Vec::new();
+    let mut cmap = ToUnicodeMap::default();
     let mut pos = 0usize;
 
     while let Some(stream_rel) = find_subslice(&bytes[pos..], b"stream") {
         let stream_kw = pos + stream_rel;
-        // Look back up to 512 bytes for the stream dictionary to detect /FlateDecode and skip
-        // non-content binary streams (images, fonts, XRef).
         let dict_start = stream_kw.saturating_sub(512);
         let dict_slice = &bytes[dict_start..stream_kw];
         let is_image = find_subslice(dict_slice, b"/Subtype /Image").is_some()
@@ -173,7 +172,6 @@ pub fn extract_pdf_text_from_bytes(bytes: &[u8]) -> Result<PdfExtraction> {
         } else if bytes.get(data_start) == Some(&b'\n') {
             data_start += 1;
         } else {
-            // False positive (e.g. "endstream" or identifier containing "stream")
             pos = stream_kw + b"stream".len();
             continue;
         }
@@ -187,7 +185,7 @@ pub fn extract_pdf_text_from_bytes(bytes: &[u8]) -> Result<PdfExtraction> {
         }
         pos = data_start + end_rel + b"endstream".len();
 
-        if is_image || total_chars >= MAX_EXTRACTED_CHARS {
+        if is_image || decoded_streams.len() >= 256 {
             continue;
         }
 
@@ -202,7 +200,22 @@ pub fn extract_pdf_text_from_bytes(bytes: &[u8]) -> Result<PdfExtraction> {
             raw_stream.to_vec()
         };
 
-        let text = extract_text_from_content_stream(&decompressed);
+        if find_subslice(&decompressed, b"beginbfchar").is_some()
+            || find_subslice(&decompressed, b"beginbfrange").is_some()
+        {
+            cmap.parse_cmap_stream(&decompressed);
+        } else {
+            decoded_streams.push(decompressed);
+        }
+    }
+
+    let mut pages: Vec<String> = Vec::new();
+    let mut total_chars = 0usize;
+    for stream in &decoded_streams {
+        if total_chars >= MAX_EXTRACTED_CHARS {
+            break;
+        }
+        let text = extract_text_from_content_stream(stream, &cmap);
         if !text.is_empty() {
             let remaining = MAX_EXTRACTED_CHARS.saturating_sub(total_chars);
             let clipped: String = text.chars().take(remaining).collect();
@@ -218,6 +231,156 @@ pub fn extract_pdf_text_from_bytes(bytes: &[u8]) -> Result<PdfExtraction> {
         pages,
         full_text,
     })
+}
+
+#[derive(Default)]
+struct ToUnicodeMap {
+    /// Maps `(byte_len, code)` -> decoded Unicode string so both 1-byte and 2-byte font encodings work.
+    entries: std::collections::HashMap<(u8, u32), String>,
+}
+
+impl ToUnicodeMap {
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn parse_cmap_stream(&mut self, data: &[u8]) {
+        let text = String::from_utf8_lossy(data);
+        let mut lines = text.lines();
+        while let Some(line) = lines.next() {
+            let trimmed = line.trim();
+            if trimmed.ends_with("beginbfchar") {
+                for l in lines.by_ref() {
+                    let lt = l.trim();
+                    if lt.starts_with("endbfchar") {
+                        break;
+                    }
+                    let toks = extract_hex_tokens(lt);
+                    if toks.len() >= 2 {
+                        let code_bytes = (toks[0].len().div_ceil(2)).clamp(1, 4) as u8;
+                        if let Ok(code) = u32::from_str_radix(&toks[0], 16) {
+                            let val = decode_hex_utf16be(&toks[1]);
+                            if !val.is_empty() {
+                                self.entries.insert((code_bytes, code), val);
+                            }
+                        }
+                    }
+                }
+            } else if trimmed.ends_with("beginbfrange") {
+                for l in lines.by_ref() {
+                    let lt = l.trim();
+                    if lt.starts_with("endbfrange") {
+                        break;
+                    }
+                    let toks = extract_hex_tokens(lt);
+                    if toks.len() >= 3 {
+                        let code_bytes = (toks[0].len().div_ceil(2)).clamp(1, 4) as u8;
+                        if let (Ok(start), Ok(end)) = (
+                            u32::from_str_radix(&toks[0], 16),
+                            u32::from_str_radix(&toks[1], 16),
+                        ) {
+                            let span = end.saturating_sub(start).min(512);
+                            if lt.contains('[') {
+                                for (offset, tok) in toks[2..].iter().enumerate() {
+                                    if offset as u32 > span {
+                                        break;
+                                    }
+                                    let val = decode_hex_utf16be(tok);
+                                    if !val.is_empty() {
+                                        self.entries
+                                            .insert((code_bytes, start + offset as u32), val);
+                                    }
+                                }
+                            } else if let Ok(base_cp) = u32::from_str_radix(&toks[2], 16) {
+                                for offset in 0..=span {
+                                    if let Some(ch) = char::from_u32(base_cp + offset) {
+                                        self.entries
+                                            .insert((code_bytes, start + offset), ch.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn decode_raw(&self, raw: &[u8]) -> Option<String> {
+        if self.is_empty() || raw.is_empty() {
+            return None;
+        }
+        // Try 2-byte glyph codes first when length is even, then 1-byte glyph codes.
+        if raw.len().is_multiple_of(2) {
+            let mut out = String::new();
+            let mut hits = 0usize;
+            for pair in raw.as_chunks::<2>().0 {
+                let code = u32::from(u16::from_be_bytes(*pair));
+                if let Some(s) = self.entries.get(&(2, code)) {
+                    out.push_str(s);
+                    hits += 1;
+                }
+            }
+            if hits > 0 && hits * 2 >= raw.len() / 2 {
+                return Some(out);
+            }
+        }
+        let mut out = String::new();
+        let mut hits = 0usize;
+        for &b in raw {
+            if let Some(s) = self.entries.get(&(1, u32::from(b))) {
+                out.push_str(s);
+                hits += 1;
+            }
+        }
+        if hits > 0 && hits * 2 >= raw.len() {
+            return Some(out);
+        }
+        None
+    }
+}
+
+fn extract_hex_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(open) = rest.find('<') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('>') else { break };
+        let hex: String = after[..close]
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .collect();
+        if !hex.is_empty() {
+            out.push(hex);
+        }
+        rest = &after[close + 1..];
+    }
+    out
+}
+
+fn decode_hex_utf16be(hex: &str) -> String {
+    let mut padded = hex.to_string();
+    if padded.len() % 2 == 1 {
+        padded.push('0');
+    }
+    let bytes: Vec<u8> = padded
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .filter_map(|p| std::str::from_utf8(p).ok())
+        .filter_map(|s| u8::from_str_radix(s, 16).ok())
+        .collect();
+    if bytes.len() >= 2 && bytes.len().is_multiple_of(2) {
+        let u16s: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| u16::from_be_bytes(*p))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    bytes.iter().map(|&b| b as char).collect()
 }
 
 fn trim_stream_newlines(s: &[u8]) -> &[u8] {
@@ -254,7 +417,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn extract_text_from_content_stream(stream: &[u8]) -> String {
+fn extract_text_from_content_stream(stream: &[u8], cmap: &ToUnicodeMap) -> String {
     let mut out = String::new();
     let mut in_text = false;
     let mut i = 0usize;
@@ -315,7 +478,7 @@ fn extract_text_from_content_stream(stream: &[u8]) -> String {
                 i = next_i;
             }
             b'<' if stream.get(i + 1) != Some(&b'<') => {
-                let (decoded, next_i) = parse_pdf_hex_string(stream, i);
+                let (decoded, next_i) = parse_pdf_hex_string(stream, i, cmap);
                 if !decoded.is_empty() {
                     out.push_str(&decoded);
                 }
@@ -323,7 +486,7 @@ fn extract_text_from_content_stream(stream: &[u8]) -> String {
             }
             b'[' => {
                 // TJ array: strings interspersed with kerning adjustments
-                let (decoded, next_i) = parse_pdf_tj_array(stream, i);
+                let (decoded, next_i) = parse_pdf_tj_array(stream, i, cmap);
                 if !decoded.is_empty() {
                     out.push_str(&decoded);
                 }
@@ -405,7 +568,7 @@ fn parse_pdf_literal_string(buf: &[u8], start: usize) -> (String, usize) {
     (decode_pdf_bytes(&raw), i)
 }
 
-fn parse_pdf_hex_string(buf: &[u8], start: usize) -> (String, usize) {
+fn parse_pdf_hex_string(buf: &[u8], start: usize, cmap: &ToUnicodeMap) -> (String, usize) {
     let mut i = start + 1;
     let mut hex_digits: Vec<u8> = Vec::new();
     while i < buf.len() && buf[i] != b'>' {
@@ -428,10 +591,13 @@ fn parse_pdf_hex_string(buf: &[u8], start: usize) -> (String, usize) {
             }
         }
     }
-    (decode_pdf_bytes(&raw), i)
+    let text = cmap
+        .decode_raw(&raw)
+        .unwrap_or_else(|| decode_pdf_bytes(&raw));
+    (text, i)
 }
 
-fn parse_pdf_tj_array(buf: &[u8], start: usize) -> (String, usize) {
+fn parse_pdf_tj_array(buf: &[u8], start: usize, cmap: &ToUnicodeMap) -> (String, usize) {
     let mut i = start + 1;
     let mut out = String::new();
     let mut num_buf = String::new();
@@ -456,7 +622,7 @@ fn parse_pdf_tj_array(buf: &[u8], start: usize) -> (String, usize) {
                     }
                 }
                 num_buf.clear();
-                let (s, next_i) = parse_pdf_hex_string(buf, i);
+                let (s, next_i) = parse_pdf_hex_string(buf, i, cmap);
                 out.push_str(&s);
                 i = next_i;
             }
@@ -541,5 +707,21 @@ mod tests {
         );
         let vp = ext.to_visible_page();
         assert_eq!(vp.main_blocks.len(), 2);
+    }
+
+    #[test]
+    fn decodes_tounicode_cmap_bfchar_and_bfrange_pdf() {
+        // Custom glyph IDs: 0x0001='$', 0x0002..0x0004='5','6','7', 0x0005='0'
+        let cmap_stream = b"1 beginbfchar\n<0001> <0024>\n<0005> <0030>\nendbfchar\n1 beginbfrange\n<0002> <0004> <0035>\nendbfrange\n";
+        let page_stream = b"BT /F1 12 Tf <0001000200050005> Tj ET";
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n1 0 obj\n<< /Length 100 >>\nstream\n");
+        pdf.extend_from_slice(cmap_stream);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n2 0 obj\n<< /Length 40 >>\nstream\n");
+        pdf.extend_from_slice(page_stream);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+        let ext = extract_pdf_text_from_bytes(&pdf).expect("cmap pdf extraction");
+        assert_eq!(ext.full_text.trim(), "$500");
     }
 }
