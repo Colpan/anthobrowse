@@ -1974,8 +1974,68 @@ async fn verify_real_world_fixes(
         );
     }
 
+    // 11h) NDJSON streaming on POST /crawl/batch + Bearer token enforcement
+    let stream_body = serde_json::json!({
+        "concurrency": 2,
+        "stream": true,
+        "requests": [
+            { "url": format!("{base_url}/static-rich"), "http_first": true },
+            { "url": format!("{base_url}/sample.pdf"), "http_first": true, "extract_visible": {} }
+        ]
+    })
+    .to_string();
+    let stream_raw = ureq::post(&format!("http://{m_addr}/crawl/batch"))
+        .header("Content-Type", "application/json")
+        .send(stream_body.as_bytes())?
+        .body_mut()
+        .read_to_string()?;
+    let ndjson_lines: Vec<serde_json::Value> = stream_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<_>, _>>()?;
+    if ndjson_lines.len() != 2
+        || !ndjson_lines
+            .iter()
+            .all(|v| v["ok"] == serde_json::Value::Bool(true) && v["index"].is_u64())
+    {
+        bail!("Unexpected NDJSON streaming /crawl/batch output: {stream_raw}");
+    }
+
+    let authed_addr = anthobrowse::serve_metrics_http_with_token(
+        "127.0.0.1:0",
+        engine.clone(),
+        Some("top-secret-tok".to_string()),
+    )
+    .await?;
+    let authed_agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let unauth_resp = authed_agent
+        .post(&format!("http://{authed_addr}/crawl"))
+        .header("Content-Type", "application/json")
+        .send(post_body.as_bytes())?;
+    if unauth_resp.status().as_u16() != 401 {
+        bail!(
+            "Expected 401 without Bearer token, got {}",
+            unauth_resp.status()
+        );
+    }
+    let ok_auth_resp = authed_agent
+        .post(&format!("http://{authed_addr}/crawl"))
+        .header("Content-Type", "application/json")
+        .header("Authorization", "Bearer top-secret-tok")
+        .send(post_body.as_bytes())?;
+    if ok_auth_resp.status().as_u16() != 200 {
+        bail!(
+            "Expected 200 with valid Bearer token, got {}",
+            ok_auth_resp.status()
+        );
+    }
+
     println!(
-        "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok | deferred popovers + click settle ok ({def_ms}ms) | stacked-overlay + fixed-escape + anim-settle ok ({edge_ms}ms) | cookie-dismiss + monotonic dynamic-disclosures ok | shared-cache + single-flight + 200-stubbing ok (1/3 bundle hits, 0 img/analytics/iframe hits, {}B -> {}B gzip) | xorigin-iframe + proxy-escalation + /healthz+/metrics + POST /crawl+/batch + 304/hash + PDF + Browser<->HTTP handoff + noisy-carousel ({noisy_ms}ms) ok",
+        "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok | deferred popovers + click settle ok ({def_ms}ms) | stacked-overlay + fixed-escape + anim-settle ok ({edge_ms}ms) | cookie-dismiss + monotonic dynamic-disclosures ok | shared-cache + single-flight + 200-stubbing ok (1/3 bundle hits, 0 img/analytics/iframe hits, {}B -> {}B gzip) | xorigin-iframe + proxy-escalation + /healthz+/metrics + POST /crawl+/batch+ndjson+auth + 304/hash + PDF + Browser<->HTTP handoff + noisy-carousel ({noisy_ms}ms) ok",
         cache_stats.uncompressed_bytes,
         cache_stats.compressed_bytes
     );

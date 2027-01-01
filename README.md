@@ -208,23 +208,26 @@ For high-volume or proxy-metered crawls, Anthobrowse ships an opt-in bandwidth-s
 # CLI: enable all bandwidth savers + optional disk cache persistence
 anthobrowse crawl "https://example.com" --bandwidth-saver --asset-cache-dir /tmp/ab-cache
 
-# Daemon: configure shared compressed RAM + disk cache, HTTP API/metrics, autoscaling, domain profiles, and fallback proxy
+# Daemon: configure shared compressed RAM + disk cache, HTTP API/metrics + Bearer auth, autoscaling, domain profiles, persistent sessions, and fallback proxy
 anthobrowse serve --tcp 127.0.0.1:9876 --metrics-http 127.0.0.1:9877 \
+  --api-token "$ANTHOBROWSE_API_TOKEN" \
   --workers 2 --max-workers 6 --idle-scale-down-secs 120 \
   --domain-profiles /data/domain_profiles.json \
+  --session-store /data/sessions.json \
   --asset-cache-mb 128 --asset-cache-dir /data/cache \
   --fallback-proxy "http://user:pass@residential.example.com:8080"
 ```
 
 ---
 
-## Orchestration, HTTP API, MCP Server & SDKs
+## Orchestration, HTTP API, Session Handoff, MCP Server & SDKs
 
 * **Cross-Origin Iframe Extraction (`include_cross_origin_iframes: true`, default on):** `extract_visible` automatically traverses non-junk cross-origin `<iframe>` documents (e.g. embedded SightMap, RentCafe, Entrata, and booking widgets) via CDP `Page.createIsolatedWorld` (with OOPIF `Target.attachToTarget` fallback under `--strict-isolation`) and tags extracted blocks with `frame_url`. Pass `--no-cross-origin-iframes` to opt out.
 * **Two-Tier Proxy Escalation & Persistent Domain Profiles (`--fallback-proxy`, `--domain-profiles <path>`):** Tries direct/primary crawls first and automatically retries once via `fallback_proxy` on `401`/`403`/`429` or WAF blocks, persisting per-host escalation TTL, static vs. SPA history, and settle timings to JSON on `SIGTERM`/`SIGINT` shutdown.
-* **HTTP/JSON `POST /crawl` + Observability (`--metrics-http 127.0.0.1:9877`):** Zero-dependency HTTP server exposing `POST /crawl` (JSON request/response with optional `screenshot_base64`), `GET /healthz`, `GET /metrics` (Prometheus), and `GET /metrics.json`.
+* **HTTP/1.1 Keep-Alive `POST /crawl` + Streaming `POST /crawl/batch` (`--metrics-http`, `--api-token`):** Zero-dependency HTTP server exposing `POST /crawl`, `POST /crawl/batch` (set `"stream": true` for chunked `application/x-ndjson` streaming as each URL finishes), `GET /healthz`, `GET /metrics` (Prometheus), and `GET /metrics.json`. Set `--api-token` / `ANTHOBROWSE_API_TOKEN` to require `Authorization: Bearer <token>` on crawl endpoints while keeping `/healthz` open.
+* **Two-Way Browser ↔ HTTP Session Handoff (`export_session: true`, `context_key`, `--session-store`):** Log in or clear a JS challenge once in Chrome (exporting full `HttpOnly`/`Secure` cookies + matching `User-Agent`), then run subsequent `http_first: true` crawls on the same `context_key` over plain HTTP with **0 Chrome CPU** — or inject `cookies` & `extra_headers` directly into fresh Chrome sessions. Persist sessions across daemon restarts with `--session-store <path>` (`0600` permissions).
 * **Worker Autoscaling (`--max-workers <N>`, `--idle-scale-down-secs 120`):** Spawns burst Chrome workers on demand when existing workers are saturated and reaps idle burst workers back down to `--workers`.
-* **Built-In HTTP-First, Change Detection & Pure-Rust PDF Extraction (`--http-first`, `--if-none-match`, `--previous-content-hash`):** Fetches over plain HTTP first (with per-hop SSRF validation), short-circuits on `304 Not Modified` or matching `content_hash` (`not_modified: true`), extracts text from `application/pdf` responses in pure Rust with **0 browser CPU**, or feeds prefetched HTML straight into `goto_document`.
+* **Built-In HTTP-First, Change Detection & Pure-Rust PDF Extraction (`--http-first`, `--if-none-match`, `--previous-content-hash`):** Fetches over plain HTTP first (with per-hop SSRF validation), short-circuits on `304 Not Modified` or matching `content_hash` (`not_modified: true`), extracts text from `application/pdf` (including `FlateDecode` + `ToUnicode` CMap) in pure Rust with **0 browser CPU**, or feeds prefetched HTML straight into `goto_document`.
 * **MCP Server Mode (`anthobrowse mcp`):** Zero-dependency JSON-RPC 2.0 stdio server exposing `anthobrowse_crawl`, `anthobrowse_extract_pdf`, `anthobrowse_screenshot`, and `anthobrowse_investigate` (under `--features decision`) for AI coding agents and LLM clients.
 * **Python & TypeScript SDKs:** Zero-dependency async socket + HTTP Python package ([`clients/python/`](clients/python/pyproject.toml), [`clients/anthobrowse_client.py`](clients/anthobrowse_client.py)) and zero-dependency TypeScript/Node 18+ `fetch` client ([`clients/ts/anthobrowse.ts`](clients/ts/anthobrowse.ts)).
 * **OpenAI-Compatible & Hybrid Parallel Decision Driver (`--provider openai-compat`, `--parallel-branches <N>`):** Plugs OpenAI, LiteLLM, OpenRouter, Ollama, or vLLM into `anthobrowse investigate`, pre-resolves clear deterministic signals before calling the LLM, and optionally scouts multiple frontier links concurrently in parallel tabs.

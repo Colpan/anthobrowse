@@ -50,7 +50,7 @@ pub use http_first::{
     HttpFirstOutcome,
 };
 pub use mcp::{handle_mcp_request, mcp_tools_schema, run_mcp_stdio, McpServerConfig};
-pub use metrics::{render_prometheus, serve_metrics_http};
+pub use metrics::{render_prometheus, serve_metrics_http, serve_metrics_http_with_token};
 pub use pdf::{extract_pdf_text_from_bytes, fetch_and_extract_pdf, PdfExtraction};
 pub use proxy::UpstreamProxy;
 pub use security::{is_non_public_ip, validate_navigation_url_async, validate_navigation_url_sync};
