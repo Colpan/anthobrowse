@@ -11,6 +11,7 @@ pub mod mcp;
 pub mod metrics;
 pub mod pdf;
 pub mod proxy;
+pub(crate) mod screenshot;
 pub mod security;
 pub mod session;
 pub mod setup;

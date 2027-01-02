@@ -1051,10 +1051,12 @@ async fn execute_crawl_attempt(
 
     let run = async {
         let (
+            title,
             html,
             visible_html,
             extracted,
             visible_page,
+            structured_data,
             action_snapshot,
             visibility,
             step_results,
@@ -1102,45 +1104,90 @@ async fn execute_crawl_attempt(
                 }
             }
 
-            let html_res = match req.extract_html {
-                Some(ref opts) if opts.include_html || opts.include_visible_html => {
-                    Some(sess.extract_html(opts.clone()).await?)
+            let html_fut = async {
+                match req.extract_html {
+                    Some(ref opts) if opts.include_html || opts.include_visible_html => {
+                        Ok(Some(sess.extract_html(opts.clone()).await?))
+                    }
+                    _ => Ok::<_, anyhow::Error>(None),
                 }
-                _ => None,
+            };
+            let extracted_fut = async {
+                match req.extract_js {
+                    Some(ref expr) => Ok(Some(sess.evaluate(expr).await?)),
+                    None => Ok::<_, anyhow::Error>(None),
+                }
+            };
+            let visible_fut = async {
+                match req.extract_visible {
+                    Some(ref opts) => Ok(Some(sess.extract_visible(opts.clone()).await?)),
+                    None => Ok::<_, anyhow::Error>(None),
+                }
+            };
+            let action_fut = async {
+                match req.probe_actions {
+                    Some(ref opts) => Ok(Some(sess.probe_actions(opts).await?)),
+                    None => Ok::<_, anyhow::Error>(None),
+                }
+            };
+            let visibility_fut = async {
+                if req.selectors.is_empty() {
+                    Ok::<_, anyhow::Error>(Vec::new())
+                } else {
+                    let refs: Vec<&str> = req.selectors.iter().map(String::as_str).collect();
+                    sess.query_visibility(&refs).await
+                }
+            };
+            let title_fut = async {
+                sess.evaluate("document.title")
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+            };
+            let structured_fut = async {
+                if req.extract_structured {
+                    sess.extract_structured().await.ok()
+                } else {
+                    None
+                }
             };
 
-            let extracted = match req.extract_js {
-                Some(ref expr) => Some(sess.evaluate(expr).await?),
-                None => None,
-            };
+            let (
+                html_res,
+                extracted,
+                visible_page,
+                action_snapshot,
+                visibility,
+                title,
+                structured_data,
+            ) = tokio::join!(
+                html_fut,
+                extracted_fut,
+                visible_fut,
+                action_fut,
+                visibility_fut,
+                title_fut,
+                structured_fut,
+            );
+            let html_res = html_res?;
+            let extracted = extracted?;
+            let visible_page = visible_page?;
+            let action_snapshot = action_snapshot?;
+            let visibility = visibility?;
 
-            let visible_page = match req.extract_visible {
-                Some(ref opts) => Some(sess.extract_visible(opts.clone()).await?),
-                None => None,
-            };
-
-            let action_snapshot = match req.probe_actions {
-                Some(ref opts) => Some(sess.probe_actions(opts).await?),
-                None => None,
-            };
-
-            let visibility = if req.selectors.is_empty() {
-                Vec::new()
-            } else {
-                let refs: Vec<&str> = req.selectors.iter().map(String::as_str).collect();
-                sess.query_visibility(&refs).await?
-            };
-
+            // Capture screenshot after read-only extractions so strip_overlays cannot alter them.
             let img_bytes = match req.screenshot {
                 Some(ref spec) => sess.capture_screenshot(spec.to_options()).await?,
                 None => Vec::new(),
             };
 
             (
+                title,
                 html_res.as_ref().and_then(|r| r.html.clone()),
                 html_res.and_then(|r| r.visible_html),
                 extracted,
                 visible_page,
+                structured_data,
                 action_snapshot,
                 visibility,
                 Vec::new(),
@@ -1169,34 +1216,43 @@ async fn execute_crawl_attempt(
                 }
             }
 
-            let action_snapshot = match req.probe_actions {
-                Some(ref opts) => Some(sess.probe_actions(opts).await?),
-                None => None,
+            let action_fut = async {
+                match req.probe_actions {
+                    Some(ref opts) => Ok(Some(sess.probe_actions(opts).await?)),
+                    None => Ok::<_, anyhow::Error>(None),
+                }
+            };
+            let title_fut = async {
+                sess.evaluate("document.title")
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+            };
+            let structured_fut = async {
+                if req.extract_structured {
+                    sess.extract_structured().await.ok()
+                } else {
+                    None
+                }
             };
 
+            let (action_snapshot, title, structured_data) =
+                tokio::join!(action_fut, title_fut, structured_fut);
+            let action_snapshot = action_snapshot?;
+
             (
+                title,
                 None,
                 None,
                 None,
                 None,
+                structured_data,
                 action_snapshot,
                 Vec::new(),
                 steps_out,
                 slices,
                 packed,
             )
-        };
-
-        let title = sess
-            .evaluate("document.title")
-            .await
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_string));
-
-        let structured_data = if req.extract_structured {
-            sess.extract_structured().await.ok()
-        } else {
-            None
         };
 
         let captured_responses = if has_captures {
