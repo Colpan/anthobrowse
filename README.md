@@ -32,8 +32,9 @@ Anthobrowse eliminates Chromium's continuous 60 Hz pixel-rendering loop during n
   * By default each concurrent session uses an isolated `Target.createBrowserContext` (separate cookie jar, `localStorage`, `IndexedDB`, and cache) paired with an ephemeral pure-Rust TCP `CONNECT` / `SOCKS5` bridge supporting `http://[user:pass@]host:port` and `socks5://[user:pass@]host:port`.
   * Pass `context_key` (with optional `context_ttl_secs`, `clear_cookies_on_reuse`, and `reset_context`) to pin and reuse a warm `BrowserContext` + `LocalProxyBridge` across crawls on a stable proxy IP—preserving TLS/HTTP2 sockets, Blink's JS/font/asset cache, and cookies (or wiping cookies between domains while keeping the warm cache), auto-evicting burned keys on anti-bot block, and returning `proxy_connect_ms`, `main_status_code`, `blocked_by`, and `context_reused` telemetry in `meta["telemetry"]` (even on failed crawls).
   - Preserves native Chrome BoringSSL TLS (JA3/JA4) + HTTP/2 fingerprints end-to-end, enforces remote proxy DNS resolution, bounds proxy handshakes with fast timeouts + `TCP_NODELAY`, and disables non-proxied WebRTC UDP (`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`).
-* **Stealth Alignment (`stealth.rs`):**
-  * Version-matched `User-Agent` and `Sec-CH-UA` Client Hints, aligned `1920x1080` screen/outer dimensions, `navigator.webdriver = false`, `window.chrome`, PDF plugins, and clean WebGL vendor/renderer strings.
+* **Stealth Alignment, Multi-Engine Profiles & TLS Impersonation (`stealth.rs`, `bidi.rs`, `http_first.rs`):**
+  * Passes **22/22 (`isBot: false`)** on `deviceandbrowserinfo.com/are_you_a_bot` on stock `chrome-headless-shell` (omitting `Runtime.enable`, clean BCP-47 `acceptLanguage`, WebRTC proxy-leak guards, realistic `PluginArray.prototype`, and humanized `isTrusted: true` CDP `Click`/`Fill`).
+  * Ships with **21 desktop/laptop/Android mobile browser presets** (`--profile <name|random>`), **15 modern `--http-first` TLS/HTTP2 profiles + family randomizers** (`--http-profile`, `--features tls-impersonate`), **native zero-`geckodriver` Firefox/Camoufox WebDriver BiDi** (`--engine firefox` / daemon `"engine": "firefox"`), **3-tier timezone handling** (`--timezone <IANA|auto>`), **`--locale <BCP-47>`**, and deterministic **`--fingerprint-noise`**.
 * **Zero-Base64 Multiplexed Binary Daemon (`daemon.rs`), Least-Loaded Pool & Crash Recovery (`engine.rs`):**
   * Persistent **Unix Domain Socket** (`--unix /tmp/anthobrowse.sock` on Linux/macOS) and **`TCP_NODELAY`** server (`--tcp 127.0.0.1:9876`) with zero Base64 image bloat (`[u32 req_id][u32 meta_len][u32 img_len][json_meta][raw_image_bytes]`) and `spawn_blocking` offloaded RGB JPEG stitching.
   * Routes new sessions to the least-loaded healthy worker capped at `--max-contexts-per-worker` (default `4`, queuing excess requests cleanly before starting navigation timers), automatically detects and replaces crashed CDP workers, and recycles workers cleanly after `--recycle-every` crawls with configurable V8 heap (`--js-max-heap-mb`, default `256` MiB). Includes [`clients/anthobrowse_client.py`](clients/anthobrowse_client.py).
@@ -216,6 +217,44 @@ anthobrowse serve --tcp 127.0.0.1:9876 --metrics-http 127.0.0.1:9877 \
   --session-store /data/sessions.json \
   --asset-cache-mb 128 --asset-cache-dir /data/cache \
   --fallback-proxy "http://user:pass@residential.example.com:8080"
+```
+
+---
+
+## Stealth, Multi-Engine Profiles & TLS Impersonation
+
+Anthobrowse passes **22/22 (`isBot: false`)** on `deviceandbrowserinfo.com/are_you_a_bot` on stock `chrome-headless-shell` (without forking or patching Chromium): unused `Runtime.enable` calls are omitted (eliminating `isAutomatedWithCDP`), `acceptLanguage` uses clean BCP-47 tags so main-thread and WebWorker `navigator.languages` match, WebRTC proxy-leak guards are enabled on both Chrome and Firefox, and interactive `Click` / `Fill` steps dispatch genuine `isTrusted: true` CDP `Input.dispatchMouseEvent` (Bezier curve + hover/press dwell) and `Input.dispatchKeyEvent` events.
+
+* **21 Browser Stealth Presets (`--profile <name|random>` / daemon `profile`):**
+  * **Linux (10):** `linux_intel_1080`, `linux_amd_1440`, `linux_nvidia_1080`, `linux_laptop_1366`, `linux_intel_1440`, `linux_nvidia_1440`, `linux_amd_1080`, `linux_laptop_1536`, `linux_workstation_1920x1200`, `linux_laptop_1600`
+  * **Windows (4):** `win11_desktop_1080`, `win11_desktop_1440`, `win11_laptop_1366`, `win11_laptop_1536`
+  * **macOS (4):** `mac_m3_air`, `mac_m3_pro`, `mac_m2_mini`, `mac_m4_studio`
+  * **Android Mobile (3):** `android_pixel_9`, `android_galaxy_s24`, `android_pixel_8a` (`mobile: true`, `hasTouch: true`, HiDPI `deviceScaleFactor` 2.625–3.0)
+  * **Dynamic selectors:** `random` / `random_host` (randomly picks from the host-OS pool so WebWorker `navigator.platform` stays 22/22 consistent), `random_all`, `random_win`, `random_mac`, `random_linux`, `random_mobile`.
+* **15 Modern `--http-first` TLS/HTTP2 Profiles + Family Randomizers (`--http-profile`, `--features tls-impersonate`):**
+  * Compile with `--features tls-impersonate` (enabled in the published Docker image) for full BoringSSL JA3/JA4 + Akamai HTTP/2 frame emulation via `wreq` + `wreq-util`.
+  * **Family randomizers:** `chrome` (and `auto`), `edge`, `firefox`, `safari`, and `random` (all 15) pick a concrete profile from their pool per request while keeping TLS, HTTP/2, `User-Agent`, `Accept`, and `Sec-CH-UA` consistent.
+  * **Explicit pinned profiles:** `chrome_149_win`, `chrome_149_mac`, `chrome_149_linux`, `chrome_146_win`, `chrome_142_win`, `edge_148_win`, `edge_148_mac`, `firefox_151_win`, `firefox_151_mac`, `firefox_151_linux`, `firefox_146_win`, `safari_26_4_mac`, `safari_18_5_mac`, `safari_ios_26_2`, `opera_131_win`.
+* **Native Zero-`geckodriver` Firefox / Camoufox WebDriver BiDi (`--engine firefox` / daemon `"engine": "firefox"`):**
+  * Pass `--engine firefox [--firefox-bin /path/to/firefox]` on the CLI or `"engine": "firefox"` in daemon requests (set `ANTHOBROWSE_FIREFOX_BIN` to pin a custom Firefox/Camoufox binary; lazy-launched with zero idle RAM when unused).
+* **3-Tier Timezone (`--timezone`), Locale (`--locale`) & Deterministic Micro-Noise (`--fingerprint-noise`):**
+  * **Timezone:** Unset inherits the host OS / `TZ` (0 external calls, \$0); `--timezone Europe/London` applies an explicit IANA override; `--timezone auto` (strictly opt-in) performs a 1-hour cached GeoIP lookup through the session's proxy bridge.
+  * **Locale:** `--locale de-DE` aligns `Emulation.setLocaleOverride` and `acceptLanguage` with non-US proxies.
+  * **Fingerprint noise:** `--fingerprint-noise` / `fingerprint_noise: true` injects deterministic ±1 LSB Canvas & `1e-7` AudioContext micro-noise (stable per `context_key`, unique per unkeyed session).
+
+```bash
+# Chrome 0-FPS with randomized host-OS profile, locale/timezone, and deterministic micro-noise
+anthobrowse crawl "https://example.com" --visible-only \
+  --profile random --locale en-GB --timezone Europe/London --fingerprint-noise
+
+# Mobile Android Chrome emulation
+anthobrowse crawl "https://example.com" --visible-only --profile android_pixel_9
+
+# Native Firefox / Camoufox WebDriver BiDi engine
+anthobrowse crawl "https://example.com" --visible-only --engine firefox --profile linux_amd_1440
+
+# HTTP-first with Safari/Firefox/Chrome TLS + HTTP/2 impersonation (requires --features tls-impersonate)
+anthobrowse crawl "https://example.com" --http-first --http-profile safari --visible-only
 ```
 
 ---

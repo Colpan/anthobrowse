@@ -29,7 +29,29 @@ export interface CrawlRequest {
   force_dynamic?: Record<string, unknown>;
   bandwidth_saver?: boolean;
   http_first?: boolean;
-  http_profile?: "auto" | "chrome" | "firefox" | "safari";
+  http_profile?:
+    | "auto"
+    | "random"
+    | "chrome"
+    | "edge"
+    | "firefox"
+    | "safari"
+    | "chrome_149_win"
+    | "chrome_149_mac"
+    | "chrome_149_linux"
+    | "chrome_146_win"
+    | "chrome_142_win"
+    | "edge_148_win"
+    | "edge_148_mac"
+    | "firefox_151_win"
+    | "firefox_151_mac"
+    | "firefox_151_linux"
+    | "firefox_146_win"
+    | "safari_26_4_mac"
+    | "safari_18_5_mac"
+    | "safari_ios_26_2"
+    | "opera_131_win"
+    | (string & {});
   timezone?: string;
   if_none_match?: string;
   if_modified_since?: string;
