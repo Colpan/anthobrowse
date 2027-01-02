@@ -701,10 +701,9 @@ impl CrawlSession {
             "behavior": "deny",
             "browserContextId": browser_context_id,
         });
+        // Deliberately omit `Runtime.enable`: `Runtime.evaluate` and `Page.createIsolatedWorld`
+        // work without it, and skipping it prevents the `console.debug(err)` CDP stack leak.
         let page_fut = worker.cdp.call("Page.enable", json!({}), Some(&session_id));
-        let runtime_fut = worker
-            .cdp
-            .call("Runtime.enable", json!({}), Some(&session_id));
         let net_fut = worker
             .cdp
             .call("Network.enable", json!({}), Some(&session_id));
@@ -736,10 +735,9 @@ impl CrawlSession {
                 Ok(())
             }
         };
-        let (page_res, runtime_res, net_res, (), headless_res) =
-            tokio::join!(page_fut, runtime_fut, net_fut, dl_fut, headless_fut);
+        let (page_res, net_res, (), headless_res) =
+            tokio::join!(page_fut, net_fut, dl_fut, headless_fut);
         page_res?;
-        runtime_res?;
         net_res?;
         headless_res?;
 
@@ -1016,10 +1014,9 @@ impl CrawlSession {
         if !browser_context_id.is_empty() {
             dl_params["browserContextId"] = Value::String(browser_context_id.clone());
         }
+        // Deliberately omit `Runtime.enable`: `Runtime.evaluate` and `Page.createIsolatedWorld`
+        // work without it, and skipping it prevents the `console.debug(err)` CDP stack leak.
         let page_fut = worker.cdp.call("Page.enable", json!({}), Some(&session_id));
-        let runtime_fut = worker
-            .cdp
-            .call("Runtime.enable", json!({}), Some(&session_id));
         let net_fut = worker
             .cdp
             .call("Network.enable", json!({}), Some(&session_id));
@@ -1059,16 +1056,9 @@ impl CrawlSession {
                 Ok(())
             }
         };
-        let (page_res, runtime_res, net_res, (), (), headless_res) = tokio::join!(
-            page_fut,
-            runtime_fut,
-            net_fut,
-            dl_fut,
-            cookie_fut,
-            headless_fut
-        );
+        let (page_res, net_res, (), (), headless_res) =
+            tokio::join!(page_fut, net_fut, dl_fut, cookie_fut, headless_fut);
         page_res?;
-        runtime_res?;
         net_res?;
         headless_res?;
 
