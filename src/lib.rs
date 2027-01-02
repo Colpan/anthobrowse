@@ -71,8 +71,9 @@ pub use session::{
 pub use setup::{install_headless_shell, probe_shell_version};
 pub use stealth::{PlatformOs, StealthProfile};
 pub use structured::{
-    extract_structured_from_html, reconcile_embedded_with_visible, EmbeddedFact, FactVisibility,
-    ReconciliationSummary, StructuredPageData, VisibilityReconciliation,
+    extract_structured_from_html, is_borderline_static_html, reconcile_embedded_with_visible,
+    EmbeddedFact, FactVisibility, ReconciliationSummary, StructuredPageData,
+    VisibilityReconciliation,
 };
 pub use visibility::{
     render_visible_markdown, BoundingRect, ElementVisibility, HtmlExtractOptions,

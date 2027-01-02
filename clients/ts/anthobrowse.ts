@@ -52,6 +52,9 @@ export interface CrawlRequest {
     | "safari_ios_26_2"
     | "opera_131_win"
     | (string & {});
+  decision_escalate?: boolean;
+  escalation_goal?: string;
+  escalation_threshold?: number;
   timezone?: string;
   if_none_match?: string;
   if_modified_since?: string;

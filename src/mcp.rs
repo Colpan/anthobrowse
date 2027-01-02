@@ -110,6 +110,9 @@ pub fn mcp_tools_schema() -> Value {
                     "extract_structured": { "type": "boolean", "default": true, "description": "Extract JSON-LD, OpenGraph, canonical, and __NEXT_DATA__." },
                     "http_first": { "type": "boolean", "default": true, "description": "Try plain HTTP/PDF fast path before spawning Chrome." },
                     "http_profile": { "type": "string", "description": "HTTP/TLS profile (auto, random, chrome, edge, firefox, safari, chrome_149_win, safari_26_4_mac, etc.)." },
+                    "decision_escalate": { "type": "boolean", "default": false, "description": "Opt-in second-stage decision-model gate on borderline HTTP-first pages (dynamic hints or non-visible embedded JSON) to decide whether to escalate to a real browser." },
+                    "escalation_goal": { "type": "string", "description": "Optional target goal for decision_escalate (e.g. 'pricing and move-in specials')." },
+                    "escalation_threshold": { "type": "number", "default": 0.55, "description": "Optional probability threshold (0.1..0.99) for decision_escalate." },
                     "engine": { "type": "string", "enum": ["chrome", "firefox"], "description": "Browser engine (default chrome)." },
                     "profile": { "type": "string", "description": "Browser stealth preset (e.g. random, random_host, linux_amd_1440, win11_desktop_1080, mac_m3_pro, android_pixel_9)." },
                     "timezone": { "type": "string", "description": "Optional IANA timezone (e.g. Europe/London) or 'auto' for cached proxy GeoIP." },
@@ -488,6 +491,12 @@ async fn dispatch_tool_call(
                     .as_deref()
                     .map(crate::http_first::HttpProfile::parse)
                     .transpose()?,
+                decision_escalate: args
+                    .get("decision_escalate")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                escalation_goal: opt_str("escalation_goal"),
+                escalation_threshold: args.get("escalation_threshold").and_then(Value::as_f64),
                 engine: opt_str("engine"),
                 profile: opt_str("profile"),
                 timezone: opt_str("timezone"),

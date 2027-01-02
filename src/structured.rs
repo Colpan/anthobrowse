@@ -639,6 +639,38 @@ pub fn reconcile_embedded_with_visible(
     }
 }
 
+/// Fast (<1 ms) pure-Rust gate that checks whether a `StaticReady` HTTP-first HTML document has
+/// borderline dynamic signals (delayed timers, embedded widgets, loading placeholders, or relevant
+/// non-visible embedded JSON facts) warranting a second-stage decision-model escalation check.
+pub fn is_borderline_static_html(
+    html: &str,
+    visible_text: &str,
+    structured: &StructuredPageData,
+    goal: Option<&str>,
+) -> bool {
+    let lower = html.to_ascii_lowercase();
+    const BORDERLINE_HINTS: &[&str] = &[
+        "settimeout",
+        "sightmap",
+        "rentcafe",
+        "loading...",
+        "enable javascript",
+        "modal",
+        "popup",
+        "popover",
+    ];
+    if BORDERLINE_HINTS.iter().any(|h| lower.contains(h)) {
+        return true;
+    }
+    if !structured.is_empty() {
+        let rec = reconcile_embedded_with_visible(structured, &[], visible_text, goal, 8);
+        if rec.summary.embedded_only_count > 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn flatten_json_leaves(
     source: &str,
     prefix: &str,

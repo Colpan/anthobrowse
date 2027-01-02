@@ -261,6 +261,18 @@ pub struct DaemonCrawlRequest {
     /// `--features tls-impersonate`; default builds apply matching browser headers + Brotli.
     #[serde(default)]
     pub http_profile: Option<crate::http_first::HttpProfile>,
+    /// Opt-in per-request second-stage decision-model browser escalation for `--http-first`.
+    /// When `true` and `--http-first` returns `StaticReady` on a borderline page (dynamic hints
+    /// or non-visible embedded JSON), asks the configured `DecisionBackend` whether to escalate
+    /// to a real browser. Clean static pages still cost $0 and 0 extra ms. Default `false`.
+    #[serde(default)]
+    pub decision_escalate: bool,
+    /// Optional goal passed to the decision-model escalation gate (e.g. `"pricing and specials"`).
+    #[serde(default)]
+    pub escalation_goal: Option<String>,
+    /// Optional probability threshold (`0.1..=0.99`, default `0.55`) for `decision_escalate`.
+    #[serde(default)]
+    pub escalation_threshold: Option<f64>,
     /// Optional IANA timezone override (e.g. `"Europe/London"`), or `"auto"` (opt-in cached GeoIP
     /// lookup through the session's proxy). `None` inherits the host OS / `TZ` timezone.
     #[serde(default)]
@@ -367,6 +379,9 @@ impl Default for DaemonCrawlRequest {
             fallback_proxy: None,
             http_first: false,
             http_profile: None,
+            decision_escalate: false,
+            escalation_goal: None,
+            escalation_threshold: None,
             if_none_match: None,
             if_modified_since: None,
             previous_content_hash: None,
@@ -1164,78 +1179,124 @@ async fn execute_crawl_attempt(
                     etag,
                     last_modified,
                 } => {
-                    engine.record_http_first_outcome(&req.url, true);
-                    let include_html = req
-                        .extract_html
-                        .as_ref()
-                        .map(|o| o.include_html)
-                        .unwrap_or(true);
-                    let structured_data = req
-                        .extract_structured
-                        .then(|| crate::structured::extract_structured_from_html(&html));
-                    let content_hash = crate::http_first::compute_content_hash(
-                        Some(&visible_page),
-                        structured_data.as_ref(),
-                        Some(&html),
-                    );
-                    let not_modified = req.previous_content_hash.is_some()
-                        && req.previous_content_hash == content_hash;
-                    let tel = SessionTelemetry {
-                        worker_seq: 0,
-                        worker_pid: 0,
-                        paintless_ticks: 0,
-                        painted_frames: 0,
-                        main_status_code: Some(status),
-                        final_url: Some(final_url),
-                        network_requests: 1,
-                        network_encoded_bytes: encoded_bytes,
-                        cache_hits: 0,
-                        cache_bytes_saved: 0,
-                        stubbed_requests: 0,
-                        bytes_by_type: std::collections::BTreeMap::from([(
-                            "Document".to_string(),
-                            encoded_bytes,
-                        )]),
-                        top_hosts_by_bytes: Vec::new(),
-                        proxy_connect_ms: None,
-                        proxy_errors: 0,
-                        proxy_last_error: None,
-                        context_reused: false,
-                        context_key: None,
-                        blocked_by: None,
-                        proxy_escalated,
-                        http_first_hit: true,
+                    let structured_for_gate = if req.extract_structured || req.decision_escalate {
+                        Some(crate::structured::extract_structured_from_html(&html))
+                    } else {
+                        None
                     };
-                    let markdown = req.extract_markdown.then(|| {
-                        visible_page.to_markdown(title.as_deref(), tel.final_url.as_deref())
-                    });
-                    return (
-                        DaemonCrawlMeta {
-                            ok: true,
-                            error: None,
-                            title,
-                            html: if include_html { Some(html) } else { None },
-                            visible_html: None,
-                            extracted: None,
-                            visible_page: req.extract_visible.as_ref().map(|_| visible_page),
-                            markdown,
-                            structured_data,
-                            action_snapshot: None,
-                            #[cfg(feature = "decision")]
-                            investigation: None,
-                            visibility: Vec::new(),
-                            captured_responses: Vec::new(),
-                            step_results: Vec::new(),
-                            step_screenshots: Vec::new(),
-                            not_modified,
-                            content_hash,
-                            etag,
-                            last_modified,
-                            session_state: None,
-                            telemetry: Some(tel),
-                        },
-                        Vec::new(),
-                    );
+                    #[allow(unused_mut)]
+                    let mut escalated_by_decision = false;
+                    #[cfg(feature = "decision")]
+                    if req.decision_escalate {
+                        let vis_text = visible_page.to_markdown(title.as_deref(), Some(&final_url));
+                        let sd_ref = structured_for_gate.as_ref().cloned().unwrap_or_default();
+                        if crate::structured::is_borderline_static_html(
+                            &html,
+                            &vis_text,
+                            &sd_ref,
+                            req.escalation_goal.as_deref(),
+                        ) {
+                            if let Ok(backend) =
+                                crate::decision::build_backend_from_env(None, None, None, None)
+                            {
+                                let threshold = req.escalation_threshold.unwrap_or(0.55);
+                                if let Ok(dec) = crate::decision::decide_browser_escalation(
+                                    &backend,
+                                    &final_url,
+                                    &html,
+                                    &vis_text,
+                                    &sd_ref,
+                                    req.escalation_goal.as_deref(),
+                                    threshold,
+                                )
+                                .await
+                                {
+                                    if dec.escalate {
+                                        engine.record_http_first_outcome(&req.url, false);
+                                        doc_etag = etag.clone();
+                                        doc_last_modified = last_modified.clone();
+                                        escalated_by_decision = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !escalated_by_decision {
+                        engine.record_http_first_outcome(&req.url, true);
+                        let include_html = req
+                            .extract_html
+                            .as_ref()
+                            .map(|o| o.include_html)
+                            .unwrap_or(true);
+                        let structured_data = if req.extract_structured {
+                            structured_for_gate
+                        } else {
+                            None
+                        };
+                        let content_hash = crate::http_first::compute_content_hash(
+                            Some(&visible_page),
+                            structured_data.as_ref(),
+                            Some(&html),
+                        );
+                        let not_modified = req.previous_content_hash.is_some()
+                            && req.previous_content_hash == content_hash;
+                        let tel = SessionTelemetry {
+                            worker_seq: 0,
+                            worker_pid: 0,
+                            paintless_ticks: 0,
+                            painted_frames: 0,
+                            main_status_code: Some(status),
+                            final_url: Some(final_url),
+                            network_requests: 1,
+                            network_encoded_bytes: encoded_bytes,
+                            cache_hits: 0,
+                            cache_bytes_saved: 0,
+                            stubbed_requests: 0,
+                            bytes_by_type: std::collections::BTreeMap::from([(
+                                "Document".to_string(),
+                                encoded_bytes,
+                            )]),
+                            top_hosts_by_bytes: Vec::new(),
+                            proxy_connect_ms: None,
+                            proxy_errors: 0,
+                            proxy_last_error: None,
+                            context_reused: false,
+                            context_key: None,
+                            blocked_by: None,
+                            proxy_escalated,
+                            http_first_hit: true,
+                        };
+                        let markdown = req.extract_markdown.then(|| {
+                            visible_page.to_markdown(title.as_deref(), tel.final_url.as_deref())
+                        });
+                        return (
+                            DaemonCrawlMeta {
+                                ok: true,
+                                error: None,
+                                title,
+                                html: if include_html { Some(html) } else { None },
+                                visible_html: None,
+                                extracted: None,
+                                visible_page: req.extract_visible.as_ref().map(|_| visible_page),
+                                markdown,
+                                structured_data,
+                                action_snapshot: None,
+                                #[cfg(feature = "decision")]
+                                investigation: None,
+                                visibility: Vec::new(),
+                                captured_responses: Vec::new(),
+                                step_results: Vec::new(),
+                                step_screenshots: Vec::new(),
+                                not_modified,
+                                content_hash,
+                                etag,
+                                last_modified,
+                                session_state: None,
+                                telemetry: Some(tel),
+                            },
+                            Vec::new(),
+                        );
+                    }
                 }
                 crate::http_first::HttpFirstOutcome::Blocked {
                     final_url,
