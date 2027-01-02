@@ -497,6 +497,8 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
     allElements.forEach((node, idx) => domIndexMap.set(node, idx));
 
     const opaqueBoxes = [];
+    const opaqueBuckets = new Map();
+    const tallOpaqueBoxes = [];
     const overlayRoots = [];
     const hasFixedDescendant = new Set();
 
@@ -519,7 +521,22 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
       }
 
       if (!isTransparentBg(s.backgroundColor)) {
-        opaqueBoxes.push({ node, rect: r });
+        const box = { node, rect: r };
+        opaqueBoxes.push(box);
+        const b0 = Math.floor(Math.max(-10000, r.top) / 256);
+        const b1 = Math.floor(Math.min(500000, r.bottom) / 256);
+        if (b1 - b0 > 64) {
+          tallOpaqueBoxes.push(box);
+        } else {
+          for (let b = b0; b <= b1; b++) {
+            let bucket = opaqueBuckets.get(b);
+            if (!bucket) {
+              bucket = [];
+              opaqueBuckets.set(b, bucket);
+            }
+            bucket.push(box);
+          }
+        }
       }
 
       const ovKind = classifyTransientOverlay(node, s, r);
@@ -550,7 +567,7 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
       });
     }
 
-    const partialScene = { allElements, domIndexMap, opaqueBoxes, overlayMap, hasFixedDescendant, disclosureMap: null };
+    const partialScene = { allElements, domIndexMap, opaqueBoxes, opaqueBuckets, tallOpaqueBoxes, overlayMap, hasFixedDescendant, disclosureMap: null };
     if (includeDisclosures) {
       partialScene.disclosureMap = collectDisclosurePanels(partialScene);
     }
@@ -876,18 +893,29 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
     const overlayHints = [];
     const hasOverlays = scene.overlayMap && scene.overlayMap.size > 0;
 
-    for (const cand of scene.opaqueBoxes) {
-      const r = cand.rect;
-      if (px < r.left || px > r.right || py < r.top || py > r.bottom) continue;
-      const other = cand.node;
-      if (other === targetEl || visualContains(targetEl, other) || visualContains(other, targetEl)) continue;
-      if (compareStacking(other, targetEl, scene.domIndexMap) > 0) {
-        if (hasOverlays && (!activeOverlayRoot || !visualContains(activeOverlayRoot, other)) && isTransientOverlay(other, targetEl)) {
-          overlayBlocked = true;
-          overlayHints.push(other.id ? ('#' + other.id) : other.tagName.toLowerCase());
-        } else {
-          permBlocked = true;
-          break;
+    const bucketKey = Math.floor(Math.max(-10000, Math.min(500000, py)) / 256);
+    const localBucket = scene.opaqueBuckets && scene.opaqueBuckets.get(bucketKey);
+    const tallBoxes = scene.tallOpaqueBoxes;
+    const lists = [];
+    if (localBucket && localBucket.length) lists.push(localBucket);
+    if (tallBoxes && tallBoxes.length) lists.push(tallBoxes);
+
+    outer: for (let li = 0; li < lists.length; li++) {
+      const boxes = lists[li];
+      for (let bi = 0; bi < boxes.length; bi++) {
+        const cand = boxes[bi];
+        const r = cand.rect;
+        if (px < r.left || px > r.right || py < r.top || py > r.bottom) continue;
+        const other = cand.node;
+        if (other === targetEl || visualContains(targetEl, other) || visualContains(other, targetEl)) continue;
+        if (compareStacking(other, targetEl, scene.domIndexMap) > 0) {
+          if (hasOverlays && (!activeOverlayRoot || !visualContains(activeOverlayRoot, other)) && isTransientOverlay(other, targetEl)) {
+            overlayBlocked = true;
+            overlayHints.push(other.id ? ('#' + other.id) : other.tagName.toLowerCase());
+          } else {
+            permBlocked = true;
+            break outer;
+          }
         }
       }
     }

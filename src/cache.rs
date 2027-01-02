@@ -4,7 +4,7 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -345,6 +345,8 @@ struct StoredAsset {
     /// Unix timestamp (seconds) after which this entry is expired and evicted.
     #[serde(default)]
     expires_at_unix: u64,
+    #[serde(skip)]
+    last_tick: u64,
 }
 
 /// Ready-to-serve asset returned on a cache hit.
@@ -362,6 +364,7 @@ struct L1Entry {
     asset: ResolvedCachedAsset,
     expires_at_unix: u64,
     approx_bytes: usize,
+    last_tick: u64,
 }
 
 /// RAII guard for an in-flight cache-miss fetch. Dropping it removes the URL from the in-flight map
@@ -398,18 +401,27 @@ pub enum CacheLookup {
 
 struct LruInner {
     /// Hot L1 tier: pre-Base64'd `Arc<String>` entries for zero-decompression repeat hits.
-    l1_entries: HashMap<String, L1Entry>,
-    l1_order: VecDeque<String>,
+    l1_entries: HashMap<Arc<str>, L1Entry>,
+    l1_order: BTreeMap<u64, Arc<str>>,
     l1_bytes: usize,
     l1_hits: u64,
     /// L2 tier: gzip-compressed RAM LRU.
-    entries: HashMap<String, StoredAsset>,
-    order: VecDeque<String>,
+    entries: HashMap<Arc<str>, StoredAsset>,
+    order: BTreeMap<u64, Arc<str>>,
+    tick: u64,
     compressed_bytes: usize,
     uncompressed_bytes: usize,
     hits: u64,
     misses: u64,
     bytes_saved: u64,
+}
+
+impl LruInner {
+    #[inline]
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
 }
 
 /// Thread-safe, two-tier (hot pre-Base64 L1 + gzip-compressed L2 RAM/disk) LRU cache of static web
@@ -419,7 +431,7 @@ pub struct SharedAssetCache {
     cfg: AssetCacheConfig,
     inner: Mutex<LruInner>,
     inflight: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
-    disk_writes: AtomicU64,
+    disk_writes: Arc<AtomicU64>,
 }
 
 impl SharedAssetCache {
@@ -431,11 +443,12 @@ impl SharedAssetCache {
             cfg,
             inner: Mutex::new(LruInner {
                 l1_entries: HashMap::new(),
-                l1_order: VecDeque::new(),
+                l1_order: BTreeMap::new(),
                 l1_bytes: 0,
                 l1_hits: 0,
                 entries: HashMap::new(),
-                order: VecDeque::new(),
+                order: BTreeMap::new(),
+                tick: 0,
                 compressed_bytes: 0,
                 uncompressed_bytes: 0,
                 hits: 0,
@@ -443,7 +456,7 @@ impl SharedAssetCache {
                 bytes_saved: 0,
             }),
             inflight: Arc::new(Mutex::new(HashMap::new())),
-            disk_writes: AtomicU64::new(0),
+            disk_writes: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -493,42 +506,53 @@ impl SharedAssetCache {
         let now = now_unix_secs();
         let stored = {
             let mut g = self.inner.lock().ok()?;
-            // Fast path: hot L1 pre-Base64 hit (zero decompression, zero Base64, Arc clone).
-            if let Some(l1) = g.l1_entries.get(url) {
-                if l1.expires_at_unix > 0 && now >= l1.expires_at_unix {
+            // Fast path: hot L1 pre-Base64 hit (zero decompression, zero Base64, zero String alloc).
+            if let Some((key_arc, old_tick, expired, asset)) =
+                g.l1_entries.get_key_value(url).map(|(k, l1)| {
+                    let exp = l1.expires_at_unix > 0 && now >= l1.expires_at_unix;
+                    (k.clone(), l1.last_tick, exp, l1.asset.clone())
+                })
+            {
+                if expired {
                     Self::remove_l1_locked(&mut g, url);
                 } else {
-                    let asset = l1.asset.clone();
                     g.hits = g.hits.saturating_add(1);
                     g.l1_hits = g.l1_hits.saturating_add(1);
                     g.bytes_saved = g.bytes_saved.saturating_add(asset.uncompressed_len as u64);
-                    if let Some(pos) = g.l1_order.iter().position(|k| k == url) {
-                        g.l1_order.remove(pos);
+                    let new_tick = g.next_tick();
+                    g.l1_order.remove(&old_tick);
+                    if let Some(l1) = g.l1_entries.get_mut(url) {
+                        l1.last_tick = new_tick;
                     }
-                    g.l1_order.push_back(url.to_string());
+                    g.l1_order.insert(new_tick, key_arc);
                     return Some(asset);
                 }
             }
-            if let Some(entry) = g.entries.get(url) {
-                if entry.expires_at_unix > 0 && now >= entry.expires_at_unix {
+            if let Some((key_arc, old_tick, expired)) =
+                g.entries.get_key_value(url).map(|(k, e)| {
+                    let exp = e.expires_at_unix > 0 && now >= e.expires_at_unix;
+                    (k.clone(), e.last_tick, exp)
+                })
+            {
+                if expired {
                     if let Some(old) = g.entries.remove(url) {
                         g.compressed_bytes = g.compressed_bytes.saturating_sub(old.data.len());
                         g.uncompressed_bytes =
                             g.uncompressed_bytes.saturating_sub(old.uncompressed_len);
-                    }
-                    if let Some(pos) = g.order.iter().position(|k| k == url) {
-                        g.order.remove(pos);
+                        g.order.remove(&old.last_tick);
                     }
                     None
                 } else {
-                    let cloned = entry.clone();
+                    let new_tick = g.next_tick();
+                    g.order.remove(&old_tick);
+                    let cloned = {
+                        let entry = g.entries.get_mut(url)?;
+                        entry.last_tick = new_tick;
+                        entry.clone()
+                    };
+                    g.order.insert(new_tick, key_arc);
                     g.hits = g.hits.saturating_add(1);
                     g.bytes_saved = g.bytes_saved.saturating_add(cloned.uncompressed_len as u64);
-                    // Promote key to most-recently-used.
-                    if let Some(pos) = g.order.iter().position(|k| k == url) {
-                        g.order.remove(pos);
-                    }
-                    g.order.push_back(url.to_string());
                     Some(cloned)
                 }
             } else {
@@ -548,8 +572,9 @@ impl SharedAssetCache {
                         g.bytes_saved = g
                             .bytes_saved
                             .saturating_add(disk_entry.uncompressed_len as u64);
-                        self.insert_locked(&mut g, url.to_string(), disk_entry);
-                        Self::promote_l1_locked(&mut g, url, &resolved, expires_at_unix);
+                        let key: Arc<str> = Arc::from(url);
+                        self.insert_locked(&mut g, key.clone(), disk_entry);
+                        Self::promote_l1_locked(&mut g, key, &resolved, expires_at_unix);
                     }
                     return Some(resolved);
                 }
@@ -563,7 +588,7 @@ impl SharedAssetCache {
         let expires_at_unix = stored.expires_at_unix;
         let resolved = decode_stored_asset(&stored)?;
         if let Ok(mut g) = self.inner.lock() {
-            Self::promote_l1_locked(&mut g, url, &resolved, expires_at_unix);
+            Self::promote_l1_locked(&mut g, Arc::from(url), &resolved, expires_at_unix);
         }
         Some(resolved)
     }
@@ -626,10 +651,11 @@ impl SharedAssetCache {
             gzip,
             uncompressed_len: raw_body.len(),
             expires_at_unix,
+            last_tick: 0,
         };
         self.write_to_disk(url, &entry);
         if let Ok(mut g) = self.inner.lock() {
-            self.insert_locked(&mut g, url.to_string(), entry);
+            self.insert_locked(&mut g, Arc::from(url), entry);
         }
     }
 
@@ -651,15 +677,13 @@ impl SharedAssetCache {
     fn remove_l1_locked(g: &mut LruInner, key: &str) {
         if let Some(old) = g.l1_entries.remove(key) {
             g.l1_bytes = g.l1_bytes.saturating_sub(old.approx_bytes);
-            if let Some(pos) = g.l1_order.iter().position(|k| k == key) {
-                g.l1_order.remove(pos);
-            }
+            g.l1_order.remove(&old.last_tick);
         }
     }
 
     fn promote_l1_locked(
         g: &mut LruInner,
-        key: &str,
+        key: Arc<str>,
         asset: &ResolvedCachedAsset,
         expires_at_unix: u64,
     ) {
@@ -667,28 +691,30 @@ impl SharedAssetCache {
         if asset.uncompressed_len > L1_MAX_ENTRY_BYTES || approx_bytes > L1_MAX_BYTES {
             return;
         }
-        Self::remove_l1_locked(g, key);
+        Self::remove_l1_locked(g, &key);
         while g.l1_entries.len() >= L1_MAX_ENTRIES || g.l1_bytes + approx_bytes > L1_MAX_BYTES {
-            let Some(evict_key) = g.l1_order.pop_front() else {
+            let Some((_, evict_key)) = g.l1_order.pop_first() else {
                 break;
             };
             if let Some(old) = g.l1_entries.remove(&evict_key) {
                 g.l1_bytes = g.l1_bytes.saturating_sub(old.approx_bytes);
             }
         }
+        let tick = g.next_tick();
         g.l1_bytes = g.l1_bytes.saturating_add(approx_bytes);
         g.l1_entries.insert(
-            key.to_string(),
+            key.clone(),
             L1Entry {
                 asset: asset.clone(),
                 expires_at_unix,
                 approx_bytes,
+                last_tick: tick,
             },
         );
-        g.l1_order.push_back(key.to_string());
+        g.l1_order.insert(tick, key);
     }
 
-    fn insert_locked(&self, g: &mut LruInner, key: String, entry: StoredAsset) {
+    fn insert_locked(&self, g: &mut LruInner, key: Arc<str>, mut entry: StoredAsset) {
         if entry.data.len() > self.cfg.max_bytes {
             return;
         }
@@ -697,12 +723,10 @@ impl SharedAssetCache {
         if let Some(old) = g.entries.remove(&key) {
             g.compressed_bytes = g.compressed_bytes.saturating_sub(old.data.len());
             g.uncompressed_bytes = g.uncompressed_bytes.saturating_sub(old.uncompressed_len);
-            if let Some(pos) = g.order.iter().position(|k| k == &key) {
-                g.order.remove(pos);
-            }
+            g.order.remove(&old.last_tick);
         }
         while g.compressed_bytes + entry.data.len() > self.cfg.max_bytes {
-            let Some(evict_key) = g.order.pop_front() else {
+            let Some((_, evict_key)) = g.order.pop_first() else {
                 break;
             };
             if let Some(old) = g.entries.remove(&evict_key) {
@@ -710,10 +734,12 @@ impl SharedAssetCache {
                 g.uncompressed_bytes = g.uncompressed_bytes.saturating_sub(old.uncompressed_len);
             }
         }
+        let tick = g.next_tick();
+        entry.last_tick = tick;
         g.compressed_bytes += entry.data.len();
         g.uncompressed_bytes += entry.uncompressed_len;
         g.entries.insert(key.clone(), entry);
-        g.order.push_back(key);
+        g.order.insert(tick, key);
     }
 
     fn disk_path(&self, url: &str) -> Option<PathBuf> {
@@ -754,13 +780,26 @@ impl SharedAssetCache {
         buf.extend_from_slice(&meta_len.to_le_bytes());
         buf.extend_from_slice(&meta_bytes);
         buf.extend_from_slice(&entry.data);
-        let tmp = path.with_extension("abcache.tmp");
-        if std::fs::write(&tmp, buf).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
-            let writes = self.disk_writes.fetch_add(1, Ordering::Relaxed) + 1;
-            // Prune periodically (or eagerly when cap is small, e.g. in tests).
-            if writes.is_multiple_of(32) || self.cfg.max_disk_bytes <= 1024 * 1024 {
-                self.prune_disk_if_needed();
+        let disk_dir = self.cfg.disk_dir.clone();
+        let max_disk_bytes = self.cfg.max_disk_bytes;
+        let disk_writes = self.disk_writes.clone();
+        let write_job = move || {
+            let tmp = path.with_extension("abcache.tmp");
+            if std::fs::write(&tmp, buf).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+                let writes = disk_writes.fetch_add(1, Ordering::Relaxed) + 1;
+                // Prune periodically (or eagerly when cap is small, e.g. in tests).
+                if writes.is_multiple_of(32) || max_disk_bytes <= 1024 * 1024 {
+                    if let Some(ref dir) = disk_dir {
+                        prune_disk_dir(dir, max_disk_bytes);
+                    }
+                }
             }
+        };
+        // Offload disk I/O onto the blocking pool when running inside Tokio so async fetch loops never stall.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(write_job);
+        } else {
+            write_job();
         }
     }
 
@@ -796,44 +835,42 @@ impl SharedAssetCache {
             gzip: meta.gzip,
             uncompressed_len: meta.uncompressed_len,
             expires_at_unix: meta.expires_at_unix,
+            last_tick: 0,
         })
     }
+}
 
-    fn prune_disk_if_needed(&self) {
-        let Some(ref dir) = self.cfg.disk_dir else {
-            return;
-        };
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
-        let mut total: u64 = 0;
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) != Some("abcache") {
-                continue;
-            }
-            if let Ok(md) = entry.metadata() {
-                let sz = md.len();
-                let mtime = md.modified().unwrap_or(UNIX_EPOCH);
-                total = total.saturating_add(sz);
-                files.push((p, sz, mtime));
-            }
+fn prune_disk_dir(dir: &std::path::Path, max_disk_bytes: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("abcache") {
+            continue;
         }
-        let cap = self.cfg.max_disk_bytes as u64;
-        if total <= cap {
-            return;
+        if let Ok(md) = entry.metadata() {
+            let sz = md.len();
+            let mtime = md.modified().unwrap_or(UNIX_EPOCH);
+            total = total.saturating_add(sz);
+            files.push((p, sz, mtime));
         }
-        // Delete oldest files first down to 80% of cap to avoid thrashing on every write.
-        let target = (cap * 4) / 5;
-        files.sort_by_key(|(_, _, mtime)| *mtime);
-        for (p, sz, _) in files {
-            if total <= target {
-                break;
-            }
-            if std::fs::remove_file(p).is_ok() {
-                total = total.saturating_sub(sz);
-            }
+    }
+    let cap = max_disk_bytes as u64;
+    if total <= cap {
+        return;
+    }
+    // Delete oldest files first down to 80% of cap to avoid thrashing on every write.
+    let target = (cap * 4) / 5;
+    files.sort_by_key(|(_, _, mtime)| *mtime);
+    for (p, sz, _) in files {
+        if total <= target {
+            break;
+        }
+        if std::fs::remove_file(p).is_ok() {
+            total = total.saturating_sub(sz);
         }
     }
 }
