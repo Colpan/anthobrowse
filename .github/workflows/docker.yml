@@ -53,7 +53,7 @@ jobs:
 
       - name: Build (and push digest) linux/amd64
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64
@@ -103,7 +103,7 @@ jobs:
 
       - name: Build and push digest linux/arm64 (native ARM64)
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/arm64
