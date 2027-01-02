@@ -131,6 +131,9 @@ class AnthobrowseClient:
         locale: Optional[str] = None,
         fingerprint_noise: bool = False,
         extract_markdown: bool = False,
+        reconcile_embedded: bool = False,
+        reconcile_goal: Optional[str] = None,
+        session_cmd: Optional[Dict[str, Any]] = None,
         engine: Optional[str] = None,
         export_session: bool = False,
         extra_headers: Optional[Dict[str, str]] = None,
@@ -194,12 +197,111 @@ class AnthobrowseClient:
                 "locale": locale,
                 "fingerprint_noise": fingerprint_noise,
                 "extract_markdown": extract_markdown,
+                "reconcile_embedded": reconcile_embedded,
+                "reconcile_goal": reconcile_goal,
+                "session_cmd": session_cmd,
                 "engine": engine,
                 "screenshot": screenshot,
                 "export_session": export_session,
                 "extra_headers": extra_headers or {},
                 "cookies": cookies or [],
             }
+        )
+
+    async def session_open(
+        self,
+        url: str,
+        *,
+        max_actions: int = 60,
+        profile: Optional[str] = None,
+        timezone: Optional[str] = None,
+        locale: Optional[str] = None,
+        fingerprint_noise: bool = False,
+        proxy: Optional[str] = None,
+        bandwidth_saver: bool = True,
+        force_dynamic: Optional[Dict[str, Any]] = None,
+        dismiss_cookies: Optional[bool] = True,
+        reconcile_goal: Optional[str] = None,
+        block_private_network: bool = False,
+        extra_headers: Optional[Dict[str, str]] = None,
+        cookies: Optional[List[Dict[str, Any]]] = None,
+    ) -> CrawlResponse:
+        """Open a persistent stateful research session and return session_id, markdown, reconciliation, and @a_NNN handles."""
+        return await self.crawl(
+            url=url,
+            profile=profile,
+            timezone=timezone,
+            locale=locale,
+            fingerprint_noise=fingerprint_noise,
+            proxy=proxy,
+            bandwidth_saver=bandwidth_saver,
+            force_dynamic=force_dynamic,
+            dismiss_cookies=dismiss_cookies,
+            reconcile_goal=reconcile_goal,
+            block_private_network=block_private_network,
+            extra_headers=extra_headers,
+            cookies=cookies,
+            session_cmd={"op": "open", "max_actions": max_actions},
+        )
+
+    async def session_act(
+        self,
+        session_id: str,
+        action: str,
+        *,
+        handle: Optional[str] = None,
+        selector: Optional[str] = None,
+        value: Optional[str] = None,
+        url: Optional[str] = None,
+        max_actions: int = 60,
+        reconcile_goal: Optional[str] = None,
+    ) -> CrawlResponse:
+        """Execute click/fill/select/goto/scroll/back/dismiss_cookies/force_dynamic/snapshot on a live session."""
+        return await self.crawl(
+            url=url or "",
+            reconcile_goal=reconcile_goal,
+            session_cmd={
+                "op": "act",
+                "session_id": session_id,
+                "action": action,
+                "handle": handle,
+                "selector": selector,
+                "value": value,
+                "url": url,
+                "max_actions": max_actions,
+            },
+        )
+
+    async def session_screenshot(
+        self,
+        session_id: str,
+        *,
+        full_page: bool = False,
+        strip_overlays: bool = True,
+    ) -> CrawlResponse:
+        """Capture zero-Base64 raw JPEG screenshot bytes from a live session (`resp.screenshot_bytes`)."""
+        return await self.crawl(
+            url="",
+            session_cmd={
+                "op": "screenshot",
+                "session_id": session_id,
+                "full_page": full_page,
+                "strip_overlays": strip_overlays,
+            },
+        )
+
+    async def session_export(self, session_id: str) -> CrawlResponse:
+        """Export cookies, User-Agent, and headers (`resp.meta['session_state']`) from a live session."""
+        return await self.crawl(
+            url="",
+            session_cmd={"op": "export", "session_id": session_id},
+        )
+
+    async def session_close(self, session_id: str) -> CrawlResponse:
+        """Close and release a live daemon session."""
+        return await self.crawl(
+            url="",
+            session_cmd={"op": "close", "session_id": session_id},
         )
 
     async def investigate(

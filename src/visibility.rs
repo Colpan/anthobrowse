@@ -92,7 +92,8 @@ pub fn render_visible_markdown(
     url: Option<&str>,
 ) -> String {
     let mut out = String::with_capacity(vp.main_blocks.len() * 48 + 256);
-    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+    let emitted_title = title.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(t) = emitted_title {
         out.push_str("# ");
         out.push_str(t);
         out.push('\n');
@@ -107,11 +108,19 @@ pub fn render_visible_markdown(
 
     let mut current_frame: Option<&str> = None;
     let mut prev_line = String::new();
+    let mut first_block = true;
 
     for b in &vp.main_blocks {
         let raw = b.text.trim();
         if raw.is_empty() {
             continue;
+        }
+        let tag = b.tag.trim().to_ascii_lowercase();
+        if first_block {
+            first_block = false;
+            if tag == "h1" && emitted_title.is_some_and(|t| t.eq_ignore_ascii_case(raw)) {
+                continue;
+            }
         }
         let frame = b
             .frame_url
@@ -130,7 +139,6 @@ pub fn render_visible_markdown(
             }
         }
 
-        let tag = b.tag.trim().to_ascii_lowercase();
         let text = if let Some(href) = b.href.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if raw.contains("](") {
                 raw.to_string()

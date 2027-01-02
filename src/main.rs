@@ -96,9 +96,21 @@ fn run_setup_cli(args: &[String]) -> Result<()> {
 
 async fn run_mcp_cli(args: &[String]) -> Result<()> {
     let mut cfg = anthobrowse::McpServerConfig::default();
+    let mut http_bind: Option<String> = None;
+    let mut auth_token: Option<String> = std::env::var("ANTHOBROWSE_MCP_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--http" if i + 1 < args.len() => {
+                http_bind = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--auth-token" if i + 1 < args.len() => {
+                auth_token = Some(args[i + 1].clone());
+                i += 1;
+            }
             "--workers" if i + 1 < args.len() => {
                 cfg.engine_config.worker_processes = args[i + 1].parse().unwrap_or(1);
                 i += 1;
@@ -113,7 +125,11 @@ async fn run_mcp_cli(args: &[String]) -> Result<()> {
         }
         i += 1;
     }
-    anthobrowse::run_mcp_stdio(cfg).await
+    if let Some(bind_addr) = http_bind {
+        anthobrowse::run_mcp_http(&bind_addr, cfg, auth_token).await
+    } else {
+        anthobrowse::run_mcp_stdio(cfg).await
+    }
 }
 
 #[cfg(feature = "decision")]

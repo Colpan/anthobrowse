@@ -183,6 +183,17 @@ pub fn mcp_tools_schema() -> Value {
             }
         }),
         json!({
+            "name": "anthobrowse_session_export",
+            "description": "Export cookies (including HttpOnly), matching User-Agent, and extra headers from an open stateful browser session for Browser -> HTTP handoff.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "description": "Session ID returned by anthobrowse_session_open." }
+                },
+                "required": ["session_id"]
+            }
+        }),
+        json!({
             "name": "anthobrowse_session_close",
             "description": "Close an open stateful browser session and release its resources.",
             "inputSchema": {
@@ -845,6 +856,29 @@ async fn dispatch_tool_call(
                 ]
             }))
         }
+        "anthobrowse_session_export" => {
+            session_pool.reap_idle().await;
+            let sid = args
+                .get("session_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("Missing required argument `session_id`"))?;
+            let session_cell = {
+                let mut map = session_pool.sessions.lock().await;
+                let entry = map
+                    .get_mut(sid)
+                    .ok_or_else(|| anyhow!("Unknown or expired session_id '{sid}'"))?;
+                entry.last_used = Instant::now();
+                entry.session.clone()
+            };
+            let guard = session_cell.lock().await;
+            let session = guard
+                .as_ref()
+                .ok_or_else(|| anyhow!("Session '{sid}' has been closed"))?;
+            let handoff = session.export_session_handoff(None).await?;
+            Ok(json!({
+                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&handoff)? }]
+            }))
+        }
         "anthobrowse_session_close" => {
             let sid = args
                 .get("session_id")
@@ -1004,6 +1038,219 @@ pub async fn run_mcp_stdio(cfg: McpServerConfig) -> Result<()> {
     Ok(())
 }
 
+/// Runs the MCP JSON-RPC 2.0 server over Streamable HTTP (`POST /mcp` or `POST /`, plus
+/// `GET /health`), with optional `Authorization: Bearer <token>` authentication.
+pub async fn run_mcp_http(
+    bind_addr: &str,
+    cfg: McpServerConfig,
+    auth_token: Option<String>,
+) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+    eprintln!(
+        "Anthobrowse MCP HTTP server listening on http://{local_addr}/mcp (auth={})",
+        if auth_token.as_deref().is_some_and(|t| !t.is_empty()) {
+            "bearer"
+        } else {
+            "none"
+        }
+    );
+
+    let cfg = Arc::new(cfg);
+    let engine_cell = Arc::new(OnceCell::<Arc<AnthoEngine>>::new());
+    let session_pool = Arc::new(McpSessionPool::new());
+    let expected_token: Option<Arc<String>> = auth_token
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .map(Arc::new);
+
+    loop {
+        let (mut stream, _) = listener.accept().await?;
+        let cfg = Arc::clone(&cfg);
+        let engine_cell = Arc::clone(&engine_cell);
+        let session_pool = Arc::clone(&session_pool);
+        let expected_token = expected_token.clone();
+
+        tokio::spawn(async move {
+            let mut buf = Vec::with_capacity(4096);
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                match stream.read(&mut tmp).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                        if buf.len() > 64 * 1024 {
+                            let _ = write_mcp_http_response(
+                                &mut stream,
+                                "431 Request Header Fields Too Large",
+                                "application/json",
+                                br#"{"error":"headers too large"}"#,
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                }
+            };
+
+            let header_str = String::from_utf8_lossy(&buf[..header_end]);
+            let mut lines = header_str.lines();
+            let request_line = lines.next().unwrap_or("");
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("/");
+
+            let mut content_length = 0usize;
+            let mut auth_header: Option<String> = None;
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':') {
+                    let kl = k.trim().to_ascii_lowercase();
+                    if kl == "content-length" {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    } else if kl == "authorization" {
+                        auth_header = Some(v.trim().to_string());
+                    }
+                }
+            }
+
+            if method == "GET" && (path == "/health" || path == "/healthz") {
+                let _ = write_mcp_http_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    br#"{"ok":true,"transport":"mcp-http"}"#,
+                )
+                .await;
+                return;
+            }
+
+            if let Some(ref expected) = expected_token {
+                let provided = auth_header
+                    .as_deref()
+                    .and_then(|h| {
+                        h.strip_prefix("Bearer ")
+                            .or_else(|| h.strip_prefix("bearer "))
+                    })
+                    .unwrap_or("");
+                if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+                    let _ = write_mcp_http_response(
+                        &mut stream,
+                        "401 Unauthorized",
+                        "application/json",
+                        br#"{"error":"unauthorized"}"#,
+                    )
+                    .await;
+                    return;
+                }
+            }
+
+            if method != "POST" || (path != "/mcp" && path != "/") {
+                let _ = write_mcp_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "application/json",
+                    br#"{"error":"use POST /mcp or GET /health"}"#,
+                )
+                .await;
+                return;
+            }
+
+            if content_length > 8 * 1024 * 1024 {
+                let _ = write_mcp_http_response(
+                    &mut stream,
+                    "413 Payload Too Large",
+                    "application/json",
+                    br#"{"error":"payload too large"}"#,
+                )
+                .await;
+                return;
+            }
+
+            while buf.len().saturating_sub(header_end) < content_length {
+                match stream.read(&mut tmp).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                }
+            }
+
+            let body = &buf[header_end..header_end + content_length];
+            let msg: Value = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(e) => {
+                    let err_json = json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                    });
+                    let bytes = serde_json::to_vec(&err_json).unwrap_or_default();
+                    let _ = write_mcp_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        &bytes,
+                    )
+                    .await;
+                    return;
+                }
+            };
+
+            match handle_mcp_request_with_sessions(msg, &cfg, &engine_cell, &session_pool).await {
+                Some(reply) => {
+                    let bytes = serde_json::to_vec(&reply).unwrap_or_default();
+                    let _ =
+                        write_mcp_http_response(&mut stream, "200 OK", "application/json", &bytes)
+                            .await;
+                }
+                None => {
+                    let _ = write_mcp_http_response(
+                        &mut stream,
+                        "202 Accepted",
+                        "application/json",
+                        b"",
+                    )
+                    .await;
+                }
+            }
+            let _ = stream.shutdown().await;
+        });
+    }
+}
+
+async fn write_mcp_http_response(
+    stream: &mut tokio::net::TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    if !body.is_empty() {
+        stream.write_all(body).await?;
+    }
+    stream.flush().await?;
+    Ok(())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1048,6 +1295,7 @@ mod tests {
             "anthobrowse_session_open",
             "anthobrowse_session_act",
             "anthobrowse_session_screenshot",
+            "anthobrowse_session_export",
             "anthobrowse_session_close",
             "anthobrowse_extract_pdf",
             "anthobrowse_screenshot",

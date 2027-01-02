@@ -291,6 +291,16 @@ pub struct DaemonCrawlRequest {
     /// embedded hydration globals at zero extra network/paint cost.
     #[serde(default)]
     pub extract_structured: bool,
+    /// Cross-check embedded/XHR JSON against the rendered visibility pass (`verified_visible`,
+    /// `embedded_only`, `visible_only_highlights`) and attach `meta.reconciliation`.
+    #[serde(default)]
+    pub reconcile_embedded: bool,
+    /// Optional goal/keywords to prioritize when computing `meta.reconciliation`.
+    #[serde(default)]
+    pub reconcile_goal: Option<String>,
+    /// Optional stateful persistent session command (`open`, `act`, `screenshot`, `export`, `close`).
+    #[serde(default)]
+    pub session_cmd: Option<DaemonSessionCommand>,
     #[serde(default)]
     pub proxy_bypass_list: Option<String>,
     #[serde(default)]
@@ -343,6 +353,46 @@ pub struct DaemonCrawlRequest {
     pub cookies: Vec<crate::session::SessionCookie>,
 }
 
+/// Stateful persistent browser session command over the multiplexed daemon protocol.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum DaemonSessionCommand {
+    /// Open a persistent browser session at `req.url`, returning `session_id`, `markdown`,
+    /// `reconciliation`, and `action_snapshot`.
+    Open {
+        #[serde(default)]
+        max_actions: Option<usize>,
+    },
+    /// Execute an action (`click`, `fill`, `select`, `goto`, `scroll`, `back`,
+    /// `dismiss_cookies`, `force_dynamic`, `snapshot`) by `@a_NNN` handle or CSS selector.
+    Act {
+        session_id: String,
+        action: String,
+        #[serde(default)]
+        handle: Option<String>,
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        value: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        max_actions: Option<usize>,
+    },
+    /// Capture raw zero-Base64 JPEG bytes from an open session.
+    Screenshot {
+        session_id: String,
+        #[serde(default)]
+        full_page: Option<bool>,
+        #[serde(default)]
+        strip_overlays: Option<bool>,
+    },
+    /// Export cookies, matching `User-Agent`, and headers into `meta.session_state`.
+    Export { session_id: String },
+    /// Close and release an open persistent session.
+    Close { session_id: String },
+}
+
 impl Default for DaemonCrawlRequest {
     fn default() -> Self {
         Self {
@@ -386,6 +436,9 @@ impl Default for DaemonCrawlRequest {
             if_modified_since: None,
             previous_content_hash: None,
             extract_structured: false,
+            reconcile_embedded: false,
+            reconcile_goal: None,
+            session_cmd: None,
             proxy_bypass_list: None,
             proxy_connect_timeout_ms: None,
             context_key: None,
@@ -415,6 +468,9 @@ impl Default for DaemonCrawlRequest {
 pub struct DaemonCrawlMeta {
     pub ok: bool,
     pub error: Option<String>,
+    /// Persistent session identifier returned by `DaemonSessionCommand` operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub html: Option<String>,
@@ -428,6 +484,9 @@ pub struct DaemonCrawlMeta {
     pub markdown: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_data: Option<crate::structured::StructuredPageData>,
+    /// Cross-check diff between non-visible embedded/XHR JSON and the rendered visible UI pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciliation: Option<crate::structured::VisibilityReconciliation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_snapshot: Option<ActionSnapshot>,
     #[cfg(feature = "decision")]
@@ -458,10 +517,11 @@ pub struct DaemonCrawlMeta {
 }
 
 impl DaemonCrawlMeta {
-    fn err(msg: impl Into<String>) -> Self {
+    fn ok_empty() -> Self {
         Self {
-            ok: false,
-            error: Some(msg.into()),
+            ok: true,
+            error: None,
+            session_id: None,
             title: None,
             html: None,
             visible_html: None,
@@ -469,6 +529,7 @@ impl DaemonCrawlMeta {
             visible_page: None,
             markdown: None,
             structured_data: None,
+            reconciliation: None,
             action_snapshot: None,
             #[cfg(feature = "decision")]
             investigation: None,
@@ -482,6 +543,14 @@ impl DaemonCrawlMeta {
             last_modified: None,
             session_state: None,
             telemetry: None,
+        }
+    }
+
+    fn err(msg: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            error: Some(msg.into()),
+            ..Self::ok_empty()
         }
     }
 }
@@ -607,6 +676,394 @@ async fn shared_daemon_firefox_engine() -> Result<Arc<crate::bidi::FirefoxEngine
         .cloned()
 }
 
+struct LiveDaemonSession {
+    session: Arc<tokio::sync::Mutex<Option<crate::session::CrawlSession>>>,
+    last_used: std::time::Instant,
+    last_snapshot: Option<ActionSnapshot>,
+}
+
+struct DaemonSessionPool {
+    next_id: AtomicU32,
+    sessions: tokio::sync::Mutex<HashMap<String, LiveDaemonSession>>,
+}
+
+const MAX_LIVE_DAEMON_SESSIONS: usize = 16;
+const DAEMON_SESSION_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn shared_daemon_session_pool() -> &'static DaemonSessionPool {
+    static POOL: std::sync::OnceLock<DaemonSessionPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| DaemonSessionPool {
+        next_id: AtomicU32::new(1),
+        sessions: tokio::sync::Mutex::new(HashMap::new()),
+    })
+}
+
+impl DaemonSessionPool {
+    async fn reap_idle(&self) {
+        let now = std::time::Instant::now();
+        let expired: Vec<Arc<tokio::sync::Mutex<Option<crate::session::CrawlSession>>>> = {
+            let mut map = self.sessions.lock().await;
+            let keys: Vec<String> = map
+                .iter()
+                .filter(|(_, s)| now.duration_since(s.last_used) > DAEMON_SESSION_IDLE_TTL)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| map.remove(&k).map(|v| v.session))
+                .collect()
+        };
+        for cell in expired {
+            let maybe = cell.lock().await.take();
+            if let Some(sess) = maybe {
+                let _ = sess.close().await;
+            }
+        }
+    }
+}
+
+async fn observe_daemon_session(
+    session: &crate::session::CrawlSession,
+    sid: &str,
+    max_actions: usize,
+    reconcile_goal: Option<&str>,
+) -> Result<(DaemonCrawlMeta, ActionSnapshot)> {
+    let url_fut = session.evaluate("location.href");
+    let title_fut = session.evaluate("document.title");
+    let vis_fut = session.extract_visible(VisibleExtractOptions::default());
+    let struct_fut = session.extract_structured();
+    let probe_opts = ActionProbeOptions {
+        max_actions,
+        ..Default::default()
+    };
+    let act_fut = session.probe_actions(&probe_opts);
+    let (url_res, title_res, vis_res, struct_res, act_res) =
+        tokio::join!(url_fut, title_fut, vis_fut, struct_fut, act_fut);
+
+    let cur_url = url_res
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let title = title_res
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .filter(|s| !s.trim().is_empty());
+    let vis = vis_res?;
+    let snapshot = act_res?;
+    let md = vis.to_markdown(title.as_deref(), Some(&cur_url));
+    let structured_data = struct_res.ok().filter(|s| !s.is_empty());
+    let reconciliation = structured_data.as_ref().and_then(|sd| {
+        let rec =
+            crate::structured::reconcile_embedded_with_visible(sd, &[], &md, reconcile_goal, 24);
+        (!rec.is_empty()).then_some(rec)
+    });
+
+    let mut meta = DaemonCrawlMeta::ok_empty();
+    meta.session_id = Some(sid.to_string());
+    meta.title = title;
+    meta.markdown = Some(md);
+    meta.structured_data = structured_data;
+    meta.reconciliation = reconciliation;
+    meta.action_snapshot = Some(snapshot.clone());
+    meta.telemetry = Some(session.telemetry());
+    Ok((meta, snapshot))
+}
+
+async fn execute_daemon_session_command(
+    engine: &Arc<AnthoEngine>,
+    req: DaemonCrawlRequest,
+    cmd: DaemonSessionCommand,
+) -> (DaemonCrawlMeta, Vec<u8>) {
+    let pool = shared_daemon_session_pool();
+    pool.reap_idle().await;
+
+    match cmd {
+        DaemonSessionCommand::Open { max_actions } => {
+            if pool.sessions.lock().await.len() >= MAX_LIVE_DAEMON_SESSIONS {
+                return (
+                    DaemonCrawlMeta::err(format!(
+                        "Maximum live daemon sessions ({MAX_LIVE_DAEMON_SESSIONS}) reached; close an existing session first"
+                    )),
+                    Vec::new(),
+                );
+            }
+            let proxy = match req.proxy.as_deref().map(UpstreamProxy::parse).transpose() {
+                Ok(p) => p,
+                Err(e) => return (DaemonCrawlMeta::err(e.to_string()), Vec::new()),
+            };
+            let opts = SessionOptions {
+                proxy,
+                profile: req.profile.clone(),
+                timezone: req.timezone.clone(),
+                locale: req.locale.clone(),
+                fingerprint_noise: req.fingerprint_noise,
+                block_private_network: req.block_private_network,
+                block_analytics_keep_gtm: req.bandwidth_saver || req.block_analytics_keep_gtm,
+                block_social_and_widgets: req.bandwidth_saver || req.block_social_and_widgets,
+                stub_blocked_resources: req.bandwidth_saver || req.stub_blocked_resources,
+                use_shared_cache: req.bandwidth_saver || req.use_shared_cache,
+                extra_headers: req.extra_headers.clone(),
+                initial_cookies: req.cookies.clone(),
+                ..Default::default()
+            };
+            let session = match engine.new_session(opts).await {
+                Ok(s) => s,
+                Err(e) => return (DaemonCrawlMeta::err(format!("{e:#}")), Vec::new()),
+            };
+            if let Err(e) = session
+                .goto_ready(
+                    &req.url,
+                    req.ready_js.as_deref(),
+                    req.ready_selector.as_deref(),
+                )
+                .await
+            {
+                let _ = session.close().await;
+                return (DaemonCrawlMeta::err(format!("{e:#}")), Vec::new());
+            }
+            if let Some(ref dyn_opts) = req.force_dynamic {
+                let _ = session.force_dynamic_load(dyn_opts).await;
+            } else if req.dismiss_cookies == Some(true) {
+                let _ = session.dismiss_cookie_banners().await;
+            }
+            let sid = format!("ds_{}", pool.next_id.fetch_add(1, Ordering::Relaxed));
+            let max_a = max_actions.unwrap_or(60).clamp(10, 200);
+            match observe_daemon_session(&session, &sid, max_a, req.reconcile_goal.as_deref()).await
+            {
+                Ok((meta, snap)) => {
+                    pool.sessions.lock().await.insert(
+                        sid,
+                        LiveDaemonSession {
+                            session: Arc::new(tokio::sync::Mutex::new(Some(session))),
+                            last_used: std::time::Instant::now(),
+                            last_snapshot: Some(snap),
+                        },
+                    );
+                    (meta, Vec::new())
+                }
+                Err(e) => {
+                    let _ = session.close().await;
+                    (DaemonCrawlMeta::err(format!("{e:#}")), Vec::new())
+                }
+            }
+        }
+        DaemonSessionCommand::Act {
+            session_id,
+            action,
+            handle,
+            selector,
+            value,
+            url,
+            max_actions,
+        } => {
+            let (cell, resolved_item) = {
+                let mut map = pool.sessions.lock().await;
+                let Some(entry) = map.get_mut(&session_id) else {
+                    return (
+                        DaemonCrawlMeta::err(format!(
+                            "Unknown or expired session_id '{session_id}'"
+                        )),
+                        Vec::new(),
+                    );
+                };
+                entry.last_used = std::time::Instant::now();
+                let item = handle.as_deref().and_then(|raw_h| {
+                    let clean = raw_h.trim().trim_start_matches('@');
+                    entry
+                        .last_snapshot
+                        .as_ref()
+                        .and_then(|s| s.actions.iter().find(|a| a.id == clean).cloned())
+                });
+                (Arc::clone(&entry.session), item)
+            };
+            let guard = cell.lock().await;
+            let Some(session) = guard.as_ref() else {
+                return (
+                    DaemonCrawlMeta::err(format!("Session '{session_id}' is already closed")),
+                    Vec::new(),
+                );
+            };
+            let eff_selector =
+                selector.or_else(|| resolved_item.as_ref().and_then(|a| a.selector_hint.clone()));
+            let eff_url = url.or_else(|| resolved_item.as_ref().and_then(|a| a.url.clone()));
+            let act_res: Result<()> = match action.trim().to_ascii_lowercase().as_str() {
+                "click" => {
+                    if let Some(sel) = eff_selector {
+                        session
+                            .run_steps_with_options(&[CrawlStep::Click { selector: sel }], true)
+                            .await
+                            .map(|_| ())
+                    } else if let Some(u) = eff_url {
+                        session.goto_ready(&u, None, None).await.map(|_| ())
+                    } else {
+                        Err(anyhow::anyhow!("click requires `handle` or `selector`"))
+                    }
+                }
+                "fill" => {
+                    let Some(sel) = eff_selector else {
+                        return (
+                            DaemonCrawlMeta::err("fill requires `handle` or `selector`"),
+                            Vec::new(),
+                        );
+                    };
+                    let val = value.unwrap_or_default();
+                    session
+                        .run_steps_with_options(
+                            &[CrawlStep::Fill {
+                                selector: sel,
+                                value: val,
+                            }],
+                            true,
+                        )
+                        .await
+                        .map(|_| ())
+                }
+                "select" => {
+                    let Some(sel) = eff_selector else {
+                        return (
+                            DaemonCrawlMeta::err("select requires `handle` or `selector`"),
+                            Vec::new(),
+                        );
+                    };
+                    let val = value.unwrap_or_default();
+                    session.select_option(&sel, &val).await.map(|_| ())
+                }
+                "goto" => {
+                    let Some(u) = eff_url else {
+                        return (DaemonCrawlMeta::err("goto requires `url`"), Vec::new());
+                    };
+                    session.goto_ready(&u, None, None).await.map(|_| ())
+                }
+                "scroll" => {
+                    let target = match eff_selector {
+                        Some(sel) => crate::session::ScrollTarget::Selector(sel),
+                        None => crate::session::ScrollTarget::Coordinates { x: 0.0, y: 800.0 },
+                    };
+                    session
+                        .run_steps_with_options(&[CrawlStep::ScrollTo { target }], true)
+                        .await
+                        .map(|_| ())
+                }
+                "back" => {
+                    let _ = session.evaluate("history.back()").await;
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    Ok(())
+                }
+                "dismiss_cookies" => session.dismiss_cookie_banners().await.map(|_| ()),
+                "force_dynamic" => session
+                    .force_dynamic_load(&DynamicLoadOptions::default())
+                    .await
+                    .map(|_| ()),
+                "snapshot" => Ok(()),
+                other => Err(anyhow::anyhow!("Unknown session action '{other}'")),
+            };
+            if let Err(e) = act_res {
+                return (DaemonCrawlMeta::err(format!("{e:#}")), Vec::new());
+            }
+            let max_a = max_actions.unwrap_or(60).clamp(10, 200);
+            match observe_daemon_session(session, &session_id, max_a, req.reconcile_goal.as_deref())
+                .await
+            {
+                Ok((meta, snap)) => {
+                    drop(guard);
+                    if let Some(entry) = pool.sessions.lock().await.get_mut(&session_id) {
+                        entry.last_snapshot = Some(snap);
+                        entry.last_used = std::time::Instant::now();
+                    }
+                    (meta, Vec::new())
+                }
+                Err(e) => (DaemonCrawlMeta::err(format!("{e:#}")), Vec::new()),
+            }
+        }
+        DaemonSessionCommand::Screenshot {
+            session_id,
+            full_page,
+            strip_overlays,
+        } => {
+            let cell = {
+                let mut map = pool.sessions.lock().await;
+                let Some(entry) = map.get_mut(&session_id) else {
+                    return (
+                        DaemonCrawlMeta::err(format!(
+                            "Unknown or expired session_id '{session_id}'"
+                        )),
+                        Vec::new(),
+                    );
+                };
+                entry.last_used = std::time::Instant::now();
+                Arc::clone(&entry.session)
+            };
+            let guard = cell.lock().await;
+            let Some(session) = guard.as_ref() else {
+                return (
+                    DaemonCrawlMeta::err(format!("Session '{session_id}' is already closed")),
+                    Vec::new(),
+                );
+            };
+            match session
+                .capture_screenshot(ScreenshotOptions {
+                    format: ImageFormat::Jpeg(82),
+                    full_page: full_page.unwrap_or(false),
+                    strip_overlays: strip_overlays.unwrap_or(true),
+                    ..Default::default()
+                })
+                .await
+            {
+                Ok(bytes) => {
+                    let mut meta = DaemonCrawlMeta::ok_empty();
+                    meta.session_id = Some(session_id);
+                    meta.telemetry = Some(session.telemetry());
+                    (meta, bytes)
+                }
+                Err(e) => (DaemonCrawlMeta::err(format!("{e:#}")), Vec::new()),
+            }
+        }
+        DaemonSessionCommand::Export { session_id } => {
+            let cell = {
+                let mut map = pool.sessions.lock().await;
+                let Some(entry) = map.get_mut(&session_id) else {
+                    return (
+                        DaemonCrawlMeta::err(format!(
+                            "Unknown or expired session_id '{session_id}'"
+                        )),
+                        Vec::new(),
+                    );
+                };
+                entry.last_used = std::time::Instant::now();
+                Arc::clone(&entry.session)
+            };
+            let guard = cell.lock().await;
+            let Some(session) = guard.as_ref() else {
+                return (
+                    DaemonCrawlMeta::err(format!("Session '{session_id}' is already closed")),
+                    Vec::new(),
+                );
+            };
+            match session.export_session_handoff(None).await {
+                Ok(handoff) => {
+                    let mut meta = DaemonCrawlMeta::ok_empty();
+                    meta.session_id = Some(session_id);
+                    meta.session_state = Some(handoff);
+                    meta.telemetry = Some(session.telemetry());
+                    (meta, Vec::new())
+                }
+                Err(e) => (DaemonCrawlMeta::err(format!("{e:#}")), Vec::new()),
+            }
+        }
+        DaemonSessionCommand::Close { session_id } => {
+            let removed = pool.sessions.lock().await.remove(&session_id);
+            if let Some(entry) = removed {
+                let maybe = entry.session.lock().await.take();
+                if let Some(sess) = maybe {
+                    let _ = sess.close().await;
+                }
+            }
+            let mut meta = DaemonCrawlMeta::ok_empty();
+            meta.session_id = Some(session_id);
+            (meta, Vec::new())
+        }
+    }
+}
+
 async fn execute_firefox_daemon_crawl(
     req: DaemonCrawlRequest,
     sess_opts: SessionOptions,
@@ -640,32 +1097,12 @@ async fn execute_firefox_daemon_crawl(
     }
 
     let mut meta = DaemonCrawlMeta {
-        ok: true,
-        error: None,
         title: session
             .evaluate("document.title")
             .await
             .ok()
             .and_then(|v| v.as_str().map(str::to_string)),
-        html: None,
-        visible_html: None,
-        extracted: None,
-        visible_page: None,
-        markdown: None,
-        structured_data: None,
-        action_snapshot: None,
-        #[cfg(feature = "decision")]
-        investigation: None,
-        visibility: Vec::new(),
-        captured_responses: Vec::new(),
-        step_results: Vec::new(),
-        step_screenshots: Vec::new(),
-        not_modified: false,
-        content_hash: None,
-        etag: None,
-        last_modified: None,
-        session_state: None,
-        telemetry: None,
+        ..DaemonCrawlMeta::ok_empty()
     };
     if !req.selectors.is_empty() {
         let refs: Vec<&str> = req.selectors.iter().map(String::as_str).collect();
@@ -686,15 +1123,19 @@ async fn execute_firefox_daemon_crawl(
             }
         }
     }
-    let vis_opts_opt = req
-        .extract_visible
-        .clone()
-        .or_else(|| req.extract_markdown.then(VisibleExtractOptions::default));
+    let vis_opts_opt = req.extract_visible.clone().or_else(|| {
+        (req.extract_markdown || req.reconcile_embedded).then(VisibleExtractOptions::default)
+    });
+    let mut vis_text_for_reconcile: Option<String> = None;
     if let Some(vis_opts) = vis_opts_opt {
         match session.extract_visible(vis_opts).await {
             Ok(vp) => {
+                let md = vp.to_markdown(meta.title.as_deref(), Some(&req.url));
+                if req.reconcile_embedded {
+                    vis_text_for_reconcile = Some(md.clone());
+                }
                 if req.extract_markdown {
-                    meta.markdown = Some(vp.to_markdown(meta.title.as_deref(), Some(&req.url)));
+                    meta.markdown = Some(md);
                 }
                 if req.extract_visible.is_some() {
                     meta.visible_page = Some(vp);
@@ -723,9 +1164,25 @@ async fn execute_firefox_daemon_crawl(
             meta.action_snapshot = Some(p);
         }
     }
-    if req.extract_structured {
+    if req.extract_structured || req.reconcile_embedded {
         if let Ok(sd) = session.extract_structured().await {
-            meta.structured_data = Some(sd);
+            if req.reconcile_embedded {
+                if let Some(ref vt) = vis_text_for_reconcile {
+                    let rec = crate::structured::reconcile_embedded_with_visible(
+                        &sd,
+                        &[],
+                        vt,
+                        req.reconcile_goal.as_deref(),
+                        24,
+                    );
+                    if !rec.is_empty() {
+                        meta.reconciliation = Some(rec);
+                    }
+                }
+            }
+            if req.extract_structured {
+                meta.structured_data = Some(sd);
+            }
         }
     }
     let mut img = Vec::new();
@@ -778,6 +1235,9 @@ pub(crate) async fn execute_crawl_request(
     engine: &Arc<AnthoEngine>,
     req: DaemonCrawlRequest,
 ) -> (DaemonCrawlMeta, Vec<u8>) {
+    if let Some(cmd) = req.session_cmd.clone() {
+        return execute_daemon_session_command(engine, req, cmd).await;
+    }
     let primary_proxy = match req.proxy.as_deref().map(UpstreamProxy::parse).transpose() {
         Ok(p) => p,
         Err(e) => return (DaemonCrawlMeta::err(e.to_string()), Vec::new()),
@@ -1007,24 +1467,9 @@ async fn execute_crawl_attempt(
                     ok,
                     error: err,
                     title: report.evidence.first().map(|e| e.title.clone()),
-                    html: None,
-                    visible_html: None,
                     extracted: report.extraction.as_ref().map(|e| e.data.clone()),
-                    visible_page: None,
-                    markdown: None,
-                    structured_data: None,
-                    action_snapshot: None,
                     investigation: Some(report),
-                    visibility: Vec::new(),
-                    captured_responses: Vec::new(),
-                    step_results: Vec::new(),
-                    step_screenshots: Vec::new(),
-                    not_modified: false,
-                    content_hash: None,
-                    etag: None,
-                    last_modified: None,
-                    session_state: None,
-                    telemetry: None,
+                    ..DaemonCrawlMeta::ok_empty()
                 },
                 Vec::new(),
             );
@@ -1143,28 +1588,12 @@ async fn execute_crawl_attempt(
                     };
                     return (
                         DaemonCrawlMeta {
-                            ok: true,
-                            error: None,
-                            title: None,
-                            html: None,
-                            visible_html: None,
-                            extracted: None,
-                            visible_page: None,
-                            markdown: None,
-                            structured_data: None,
-                            action_snapshot: None,
-                            #[cfg(feature = "decision")]
-                            investigation: None,
-                            visibility: Vec::new(),
-                            captured_responses: Vec::new(),
-                            step_results: Vec::new(),
-                            step_screenshots: Vec::new(),
                             not_modified: true,
                             content_hash: req.previous_content_hash.clone(),
                             etag,
                             last_modified,
-                            session_state: None,
                             telemetry: Some(tel),
+                            ..DaemonCrawlMeta::ok_empty()
                         },
                         Vec::new(),
                     );
@@ -1179,7 +1608,10 @@ async fn execute_crawl_attempt(
                     etag,
                     last_modified,
                 } => {
-                    let structured_for_gate = if req.extract_structured || req.decision_escalate {
+                    let structured_for_gate = if req.extract_structured
+                        || req.decision_escalate
+                        || req.reconcile_embedded
+                    {
                         Some(crate::structured::extract_structured_from_html(&html))
                     } else {
                         None
@@ -1228,6 +1660,22 @@ async fn execute_crawl_attempt(
                             .as_ref()
                             .map(|o| o.include_html)
                             .unwrap_or(true);
+                        let vis_md_str = (req.extract_markdown || req.reconcile_embedded)
+                            .then(|| visible_page.to_markdown(title.as_deref(), Some(&final_url)));
+                        let reconciliation = if req.reconcile_embedded {
+                            structured_for_gate.as_ref().and_then(|sd| {
+                                let rec = crate::structured::reconcile_embedded_with_visible(
+                                    sd,
+                                    &[],
+                                    vis_md_str.as_deref().unwrap_or_default(),
+                                    req.reconcile_goal.as_deref(),
+                                    24,
+                                );
+                                (!rec.is_empty()).then_some(rec)
+                            })
+                        } else {
+                            None
+                        };
                         let structured_data = if req.extract_structured {
                             structured_for_gate
                         } else {
@@ -1266,33 +1714,25 @@ async fn execute_crawl_attempt(
                             proxy_escalated,
                             http_first_hit: true,
                         };
-                        let markdown = req.extract_markdown.then(|| {
-                            visible_page.to_markdown(title.as_deref(), tel.final_url.as_deref())
-                        });
+                        let markdown = if req.extract_markdown {
+                            vis_md_str
+                        } else {
+                            None
+                        };
                         return (
                             DaemonCrawlMeta {
-                                ok: true,
-                                error: None,
                                 title,
                                 html: if include_html { Some(html) } else { None },
-                                visible_html: None,
-                                extracted: None,
                                 visible_page: req.extract_visible.as_ref().map(|_| visible_page),
                                 markdown,
                                 structured_data,
-                                action_snapshot: None,
-                                #[cfg(feature = "decision")]
-                                investigation: None,
-                                visibility: Vec::new(),
-                                captured_responses: Vec::new(),
-                                step_results: Vec::new(),
-                                step_screenshots: Vec::new(),
+                                reconciliation,
                                 not_modified,
                                 content_hash,
                                 etag,
                                 last_modified,
-                                session_state: None,
                                 telemetry: Some(tel),
+                                ..DaemonCrawlMeta::ok_empty()
                             },
                             Vec::new(),
                         );
@@ -1431,10 +1871,10 @@ async fn execute_crawl_attempt(
                 }
             };
             let visible_fut = async {
-                let eff = req
-                    .extract_visible
-                    .clone()
-                    .or_else(|| req.extract_markdown.then(VisibleExtractOptions::default));
+                let eff = req.extract_visible.clone().or_else(|| {
+                    (req.extract_markdown || req.reconcile_embedded)
+                        .then(VisibleExtractOptions::default)
+                });
                 match eff {
                     Some(opts) => Ok(Some(sess.extract_visible(opts).await?)),
                     None => Ok::<_, anyhow::Error>(None),
@@ -1461,7 +1901,7 @@ async fn execute_crawl_attempt(
                     .and_then(|v| v.as_str().map(str::to_string))
             };
             let structured_fut = async {
-                if req.extract_structured {
+                if req.extract_structured || req.reconcile_embedded {
                     sess.extract_structured().await.ok()
                 } else {
                     None
@@ -1639,10 +2079,45 @@ async fn execute_crawl_attempt(
             );
             let not_modified =
                 req.previous_content_hash.is_some() && req.previous_content_hash == content_hash;
-            let markdown = if req.extract_markdown {
+            let vis_md_str = (req.extract_markdown || req.reconcile_embedded).then(|| {
                 visible_page
                     .as_ref()
                     .map(|vp| vp.to_markdown(title.as_deref(), Some(&req.url)))
+                    .unwrap_or_default()
+            });
+            let reconciliation = if req.reconcile_embedded {
+                let sd_ref = structured_data.as_ref().cloned().unwrap_or_default();
+                let xhr_pairs: Vec<(String, String)> = captured_responses
+                    .iter()
+                    .filter_map(|r| {
+                        r.body_text
+                            .as_ref()
+                            .map(|b| (r.url.clone(), b.clone()))
+                            .or_else(|| r.json.as_ref().map(|j| (r.url.clone(), j.to_string())))
+                    })
+                    .collect();
+                if !sd_ref.is_empty() || !xhr_pairs.is_empty() {
+                    let rec = crate::structured::reconcile_embedded_with_visible(
+                        &sd_ref,
+                        &xhr_pairs,
+                        vis_md_str.as_deref().unwrap_or_default(),
+                        req.reconcile_goal.as_deref(),
+                        24,
+                    );
+                    (!rec.is_empty()).then_some(rec)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let markdown = if req.extract_markdown {
+                vis_md_str.filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let structured_out = if req.extract_structured {
+                structured_data
             } else {
                 None
             };
@@ -1653,18 +2128,15 @@ async fn execute_crawl_attempt(
             };
             (
                 DaemonCrawlMeta {
-                    ok: true,
-                    error: None,
                     title,
                     html,
                     visible_html,
                     extracted,
                     visible_page: visible_page_out,
                     markdown,
-                    structured_data,
+                    structured_data: structured_out,
+                    reconciliation,
                     action_snapshot,
-                    #[cfg(feature = "decision")]
-                    investigation: None,
                     visibility,
                     captured_responses,
                     step_results,
@@ -1675,6 +2147,7 @@ async fn execute_crawl_attempt(
                     last_modified: doc_last_modified,
                     session_state,
                     telemetry: Some(telemetry),
+                    ..DaemonCrawlMeta::ok_empty()
                 },
                 img_bytes,
             )
