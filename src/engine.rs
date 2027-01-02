@@ -934,6 +934,8 @@ impl AnthoEngine {
             && opts.proxy.is_none()
             && opts.stealth.is_none()
             && opts.profile.is_none()
+            && opts.locale.is_none()
+            && !opts.fingerprint_noise
             && opts.viewport_width.is_none()
         {
             let warm = worker.warm_tabs.lock().await.pop_front();

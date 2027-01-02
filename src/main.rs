@@ -718,6 +718,8 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     let mut viewport_width: Option<u32> = None;
     let mut timezone: Option<String> = None;
     let mut profile: Option<String> = None;
+    let mut locale: Option<String> = None;
+    let mut fingerprint_noise = false;
     let mut output_width: Option<u32> = None;
     let mut proxy_raw: Option<String> = None;
     let mut fallback_proxy_raw: Option<String> = None;
@@ -879,6 +881,11 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
                 profile = Some(args[i + 1].clone());
                 i += 1;
             }
+            "--locale" if i + 1 < args.len() => {
+                locale = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--fingerprint-noise" => fingerprint_noise = true,
             "--output-width" if i + 1 < args.len() => {
                 output_width = args[i + 1].parse().ok();
                 i += 1;
@@ -1095,6 +1102,8 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
             viewport_width,
             timezone: timezone.clone(),
             profile: profile.clone(),
+            locale: locale.clone(),
+            fingerprint_noise,
             extra_headers: extra_headers.clone(),
             initial_cookies,
             ..defaults.clone()
@@ -1267,6 +1276,8 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
         viewport_width,
         timezone: timezone.clone(),
         profile: profile.clone(),
+        locale: locale.clone(),
+        fingerprint_noise,
         extra_headers: extra_headers.clone(),
         initial_cookies: initial_cookies.clone(),
         ..defaults.clone()

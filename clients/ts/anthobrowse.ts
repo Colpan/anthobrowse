@@ -41,6 +41,9 @@ export interface CrawlRequest {
   fallback_proxy?: string;
   context_key?: string;
   profile?: string;
+  locale?: string;
+  fingerprint_noise?: boolean;
+  engine?: "chrome" | "firefox";
   export_session?: boolean;
   extra_headers?: Record<string, string>;
   cookies?: SessionCookie[];

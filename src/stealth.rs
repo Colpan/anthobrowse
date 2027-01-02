@@ -3,12 +3,24 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+fn default_dpr() -> f64 {
+    1.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StealthProfile {
     pub chrome_full_version: String,
     pub platform_os: PlatformOs,
     pub viewport_width: u32,
     pub viewport_height: u32,
+    #[serde(default = "default_dpr")]
+    pub device_scale_factor: f64,
+    #[serde(default)]
+    pub is_mobile: bool,
+    #[serde(default)]
+    pub has_touch: bool,
+    #[serde(default)]
+    pub device_model: String,
     pub locale: String,
     pub accept_language: String,
     pub timezone_id: String,
@@ -16,6 +28,11 @@ pub struct StealthProfile {
     pub device_memory_gb: u32,
     pub webgl_vendor: String,
     pub webgl_renderer: String,
+    /// Optional deterministic seed for subtle per-session Canvas & AudioContext micro-noise.
+    /// `None` disables noise injection; `Some(seed)` produces stable hashes within a session
+    /// (or `context_key`) while differentiating distinct sessions on the same container.
+    #[serde(default)]
+    pub fingerprint_noise_seed: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -23,6 +40,7 @@ pub enum PlatformOs {
     LinuxX64,
     WindowsX64,
     MacArm64,
+    AndroidArm64,
 }
 
 impl StealthProfile {
@@ -48,6 +66,10 @@ impl StealthProfile {
                 "Google Inc. (Intel)".to_string(),
                 "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x00009A49) Direct3D11 vs_5_0 ps_5_0, D3D11)".to_string(),
             ),
+            PlatformOs::AndroidArm64 => (
+                "Google Inc. (ARM)".to_string(),
+                "ANGLE (ARM, Mali-G715, OpenGL ES 3.2)".to_string(),
+            ),
         };
 
         Self {
@@ -55,6 +77,10 @@ impl StealthProfile {
             platform_os,
             viewport_width: 1920,
             viewport_height: 1080,
+            device_scale_factor: 1.0,
+            is_mobile: false,
+            has_touch: false,
+            device_model: String::new(),
             locale: "en-US".to_string(),
             // Chrome's Emulation.setUserAgentOverride splits `acceptLanguage` on `,` without
             // stripping `;q=` weights when populating `navigator.languages`, which also diverges
@@ -66,11 +92,12 @@ impl StealthProfile {
             device_memory_gb: 8,
             webgl_vendor,
             webgl_renderer,
+            fingerprint_noise_seed: None,
         }
     }
 
-    /// Canonical names of the 18 built-in realistic desktop/laptop browser stealth presets
-    /// (4 Windows, 4 macOS, 10 Linux).
+    /// Canonical names of the 21 built-in realistic desktop/laptop/mobile browser stealth presets
+    /// (4 Windows, 4 macOS, 10 Linux, 3 Android mobile).
     pub const PRESET_NAMES: &'static [&'static str] = &[
         // Windows (0..4)
         "win11_desktop_1080",
@@ -93,6 +120,10 @@ impl StealthProfile {
         "linux_laptop_1536",
         "linux_workstation_1920x1200",
         "linux_laptop_1600",
+        // Android Mobile (18..21)
+        "android_pixel_9",
+        "android_galaxy_s24",
+        "android_pixel_8a",
     ];
 
     /// Builds a realistic, internally coherent [`StealthProfile`] from a preset name:
@@ -101,9 +132,10 @@ impl StealthProfile {
     /// - **Linux:** `linux_intel_1080`, `linux_amd_1440`, `linux_nvidia_1080`, `linux_laptop_1366`,
     ///   `linux_intel_1440`, `linux_nvidia_1440`, `linux_amd_1080`, `linux_laptop_1536`,
     ///   `linux_workstation_1920x1200`, `linux_laptop_1600`.
+    /// - **Android Mobile:** `android_pixel_9`, `android_galaxy_s24`, `android_pixel_8a`.
     /// - **Dynamic selectors:** `auto`/`default` (host default), `random` / `random_host` (random
     ///   preset matching host OS so WebWorker `navigator.platform` stays 100% consistent),
-    ///   `random_all` (any of the 18 across OSes), `random_win`, `random_mac`, `random_linux`.
+    ///   `random_all` (any of the 21), `random_win`, `random_mac`, `random_linux`, `random_mobile`.
     pub fn from_preset(name: &str, chrome_full_version: &str) -> Result<Self> {
         let key = name.trim().to_ascii_lowercase().replace('-', "_");
         let resolved: &str = match key.as_str() {
@@ -129,6 +161,10 @@ impl StealthProfile {
             }
             "random_linux" => {
                 let pool = &Self::PRESET_NAMES[8..18];
+                pool[pick_pseudo_random_index(pool.len())]
+            }
+            "random_mobile" | "random_android" => {
+                let pool = &Self::PRESET_NAMES[18..21];
                 pool[pick_pseudo_random_index(pool.len())]
             }
             other => other,
@@ -297,12 +333,46 @@ impl StealthProfile {
                 "Google Inc. (Intel)",
                 "ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL 4.6)",
             ),
+            "android_pixel_9" => (
+                PlatformOs::AndroidArm64,
+                412,
+                915,
+                8,
+                8,
+                "Google Inc. (ARM)",
+                "ANGLE (ARM, Mali-G715, OpenGL ES 3.2)",
+            ),
+            "android_galaxy_s24" => (
+                PlatformOs::AndroidArm64,
+                360,
+                780,
+                8,
+                8,
+                "Google Inc. (Qualcomm)",
+                "ANGLE (Qualcomm, Adreno (TM) 750, OpenGL ES 3.2)",
+            ),
+            "android_pixel_8a" => (
+                PlatformOs::AndroidArm64,
+                412,
+                915,
+                8,
+                8,
+                "Google Inc. (ARM)",
+                "ANGLE (ARM, Mali-G715, OpenGL ES 3.2)",
+            ),
             other => {
                 anyhow::bail!(
-                    "Unknown browser profile '{other}' (expected one of: {}, random, random_host, random_all, random_win, random_mac, random_linux)",
+                    "Unknown browser profile '{other}' (expected one of: {}, random, random_host, random_all, random_win, random_mac, random_linux, random_mobile)",
                     Self::PRESET_NAMES.join(", ")
                 );
             }
+        };
+
+        let (device_scale_factor, is_mobile, has_touch, device_model) = match resolved {
+            "android_pixel_9" => (2.625, true, true, "Pixel 9"),
+            "android_galaxy_s24" => (3.0, true, true, "SM-S921B"),
+            "android_pixel_8a" => (2.625, true, true, "Pixel 8a"),
+            _ => (1.0, false, false, ""),
         };
 
         Ok(Self {
@@ -310,6 +380,10 @@ impl StealthProfile {
             platform_os,
             viewport_width: vw,
             viewport_height: vh,
+            device_scale_factor,
+            is_mobile,
+            has_touch,
+            device_model: device_model.to_string(),
             locale: "en-US".to_string(),
             accept_language: "en-US".to_string(),
             timezone_id: String::new(),
@@ -317,6 +391,7 @@ impl StealthProfile {
             device_memory_gb: mem,
             webgl_vendor: vendor.to_string(),
             webgl_renderer: renderer.to_string(),
+            fingerprint_noise_seed: None,
         })
     }
 
@@ -335,6 +410,9 @@ impl StealthProfile {
             ),
             PlatformOs::MacArm64 => format!(
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+            ),
+            PlatformOs::AndroidArm64 => format!(
+                "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Mobile Safari/537.36"
             ),
         }
     }
@@ -361,6 +439,33 @@ pub(crate) fn pick_pseudo_random_index(len: usize) -> usize {
     (x as usize) % len
 }
 
+/// Validates a BCP-47 locale tag (e.g. `en-US`, `en-GB`, `de-DE`, `ja-JP`, `zh-Hans-CN`).
+pub fn is_valid_bcp47_locale(loc: &str) -> bool {
+    let s = loc.trim();
+    if s.len() < 2 || s.len() > 35 {
+        return false;
+    }
+    s.split('-')
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// Computes a deterministic 64-bit fingerprint noise seed for a session:
+/// - When `context_key` is provided, derives a stable FNV-1a seed so repeat visits in the same
+///   logical profile/context produce consistent Canvas & AudioContext hashes.
+/// - When `context_key` is `None`, mixes an atomic counter with wall-clock nanos so each session
+///   gets a unique hash.
+pub fn deterministic_noise_seed(context_key: Option<&str>) -> u64 {
+    if let Some(key) = context_key.map(str::trim).filter(|k| !k.is_empty()) {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in key.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        return h | 1;
+    }
+    (pick_pseudo_random_index(usize::MAX) as u64) | 1
+}
+
 /// Aligns viewport and screen dimensions via `Emulation.setDeviceMetricsOverride` (`width x height`).
 pub async fn set_device_viewport(
     cdp: &CdpConnection,
@@ -368,13 +473,25 @@ pub async fn set_device_viewport(
     width: u32,
     height: u32,
 ) -> Result<()> {
+    set_device_viewport_ex(cdp, session_id, width, height, 1.0, false).await
+}
+
+/// Aligns viewport, screen dimensions, device scale factor, and mobile flag via CDP.
+pub async fn set_device_viewport_ex(
+    cdp: &CdpConnection,
+    session_id: &str,
+    width: u32,
+    height: u32,
+    device_scale_factor: f64,
+    mobile: bool,
+) -> Result<()> {
     cdp.call(
         "Emulation.setDeviceMetricsOverride",
         json!({
             "width": width,
             "height": height,
-            "deviceScaleFactor": 1,
-            "mobile": false,
+            "deviceScaleFactor": device_scale_factor.max(1.0),
+            "mobile": mobile,
             "screenWidth": width,
             "screenHeight": height,
             "positionX": 0,
@@ -397,9 +514,10 @@ pub async fn apply_stealth_to_session(
         PlatformOs::LinuxX64 => ("Linux", "6.8.0", "Linux x86_64", "x86", "64"),
         PlatformOs::WindowsX64 => ("Windows", "15.0.0", "Win32", "x86", "64"),
         PlatformOs::MacArm64 => ("macOS", "14.5.0", "MacIntel", "arm", "64"),
+        PlatformOs::AndroidArm64 => ("Android", "15.0.0", "Linux armv81", "arm", "64"),
     };
 
-    // 1–3. Pipeline User-Agent/Client Hints, viewport metrics, timezone/locale, and pre-document JS shims concurrently.
+    // 1–3. Pipeline User-Agent/Client Hints, viewport metrics, touch, timezone/locale, and pre-document JS shims concurrently.
     let ua_fut = cdp.call(
         "Emulation.setUserAgentOverride",
         json!({
@@ -421,20 +539,33 @@ pub async fn apply_stealth_to_session(
                 "platform": ch_platform,
                 "platformVersion": ch_plat_ver,
                 "architecture": arch,
-                "model": "",
-                "mobile": false,
+                "model": profile.device_model,
+                "mobile": profile.is_mobile,
                 "bitness": bitness,
                 "wow64": false
             }
         }),
         Some(session_id),
     );
-    let vp_fut = set_device_viewport(
+    let vp_fut = set_device_viewport_ex(
         cdp,
         session_id,
         profile.viewport_width,
         profile.viewport_height,
+        profile.device_scale_factor,
+        profile.is_mobile,
     );
+    let touch_fut = async {
+        if profile.has_touch {
+            let _ = cdp
+                .call(
+                    "Emulation.setTouchEmulationEnabled",
+                    json!({ "enabled": true, "maxTouchPoints": 5 }),
+                    Some(session_id),
+                )
+                .await;
+        }
+    };
     let tz_id = profile.timezone_id.trim().to_string();
     let tz_fut = async {
         if !tz_id.is_empty() {
@@ -452,6 +583,86 @@ pub async fn apply_stealth_to_session(
         json!({ "locale": profile.locale }),
         Some(session_id),
     );
+
+    let noise_js = if let Some(seed) = profile.fingerprint_noise_seed {
+        let s32 = ((seed ^ (seed >> 32)) as u32) | 1;
+        format!(
+            r#"
+  // Deterministic per-session Canvas & AudioContext micro-noise (stable within context_key)
+  try {{
+    const SEED = {s32} >>> 0;
+    const nudgeImageData = (img) => {{
+      if (!img || !img.data || img.data.length < 16) return;
+      const d = img.data;
+      const n = d.length >>> 2;
+      for (let k = 0; k < 2; k++) {{
+        const px = ((SEED ^ ((k + 1) * 2654435761)) >>> 0) % n;
+        const idx = px * 4;
+        if (d[idx + 3] > 0) {{
+          const ch = (SEED >>> (k * 3)) & 3;
+          const off = ch === 3 ? 0 : ch;
+          const delta = ((SEED >>> (k + 8)) & 1) ? 1 : -1;
+          const v = d[idx + off];
+          d[idx + off] = v === 0 ? 1 : (v === 255 ? 254 : (v + delta));
+        }}
+      }}
+    }};
+    if (typeof CanvasRenderingContext2D !== 'undefined' && CanvasRenderingContext2D.prototype.getImageData) {{
+      const origGet = CanvasRenderingContext2D.prototype.getImageData;
+      CanvasRenderingContext2D.prototype.getImageData = function(...args) {{
+        const img = origGet.apply(this, args);
+        try {{ nudgeImageData(img); }} catch (_) {{}}
+        return img;
+      }};
+    }}
+    if (typeof HTMLCanvasElement !== 'undefined' && HTMLCanvasElement.prototype.toDataURL) {{
+      const origToUrl = HTMLCanvasElement.prototype.toDataURL;
+      HTMLCanvasElement.prototype.toDataURL = function(...args) {{
+        try {{
+          if (this.width > 0 && this.height > 0 && this.width <= 1024 && this.height <= 1024) {{
+            const ctx = this.getContext && this.getContext('2d');
+            if (ctx) {{
+              const x = SEED % this.width;
+              const y = ((SEED >>> 8) % this.height);
+              const px = ctx.getImageData(x, y, 1, 1);
+              if (px && px.data && px.data[3] > 0) {{
+                const saved = px.data[0];
+                px.data[0] = saved === 255 ? 254 : saved + 1;
+                ctx.putImageData(px, x, y);
+                const out = origToUrl.apply(this, args);
+                px.data[0] = saved;
+                ctx.putImageData(px, x, y);
+                return out;
+              }}
+            }}
+          }}
+        }} catch (_) {{}}
+        return origToUrl.apply(this, args);
+      }};
+    }}
+    if (typeof AudioBuffer !== 'undefined' && AudioBuffer.prototype.getChannelData) {{
+      const touched = new WeakSet();
+      const origChan = AudioBuffer.prototype.getChannelData;
+      AudioBuffer.prototype.getChannelData = function(ch) {{
+        const arr = origChan.call(this, ch);
+        try {{
+          if (arr && arr.length > 8 && !touched.has(arr)) {{
+            touched.add(arr);
+            const i1 = SEED % arr.length;
+            const i2 = ((SEED ^ 0x9e3779b9) >>> 0) % arr.length;
+            arr[i1] += 1e-7;
+            arr[i2] -= 1e-7;
+          }}
+        }} catch (_) {{}}
+        return arr;
+      }};
+    }}
+  }} catch (_) {{}}
+"#
+        )
+    } else {
+        String::new()
+    };
 
     let init_script = format!(
         r#"(() => {{
@@ -472,16 +683,16 @@ pub async fn apply_stealth_to_session(
       Object.defineProperty(Navigator.prototype, 'deviceMemory', {{ get: () => {mem}, configurable: true }});
     }}
     if (!navigator.languages || navigator.languages.length === 0) {{
-      Object.defineProperty(Navigator.prototype, 'languages', {{ get: () => ['en-US', 'en'], configurable: true }});
+      Object.defineProperty(Navigator.prototype, 'languages', {{ get: () => [{loc:?}], configurable: true }});
     }}
   }} catch (_) {{}}
 
   // Window outer dimensions matching realistic browser chrome
   try {{
     Object.defineProperty(window, 'outerWidth', {{ get: () => {vw}, configurable: true }});
-    Object.defineProperty(window, 'outerHeight', {{ get: () => {vh} + 85, configurable: true }});
+    Object.defineProperty(window, 'outerHeight', {{ get: () => {vh} + {chrome_h}, configurable: true }});
     Object.defineProperty(screen, 'availWidth', {{ get: () => {vw}, configurable: true }});
-    Object.defineProperty(screen, 'availHeight', {{ get: () => {vh} - 40, configurable: true }});
+    Object.defineProperty(screen, 'availHeight', {{ get: () => {vh} - {taskbar_h}, configurable: true }});
   }} catch (_) {{}}
 
   // Standard window.chrome object expected by desktop Chrome checks
@@ -547,13 +758,17 @@ pub async fn apply_stealth_to_session(
   }};
   if (typeof WebGLRenderingContext !== 'undefined') patchWebGL(WebGLRenderingContext.prototype);
   if (typeof WebGL2RenderingContext !== 'undefined') patchWebGL(WebGL2RenderingContext.prototype);
-}})();"#,
+{noise_js}}})();"#,
         hc = profile.hardware_concurrency,
         mem = profile.device_memory_gb,
+        loc = profile.locale,
         vw = profile.viewport_width,
         vh = profile.viewport_height,
+        chrome_h = if profile.is_mobile { 0 } else { 85 },
+        taskbar_h = if profile.is_mobile { 0 } else { 40 },
         vendor = profile.webgl_vendor,
         renderer = profile.webgl_renderer,
+        noise_js = noise_js,
     );
 
     let script_fut = cdp.call(
@@ -562,8 +777,8 @@ pub async fn apply_stealth_to_session(
         Some(session_id),
     );
 
-    let (ua_res, vp_res, _tz_res, _loc_res, script_res) =
-        tokio::join!(ua_fut, vp_fut, tz_fut, loc_fut, script_fut);
+    let (ua_res, vp_res, _touch_res, _tz_res, _loc_res, script_res) =
+        tokio::join!(ua_fut, vp_fut, touch_fut, tz_fut, loc_fut, script_fut);
     ua_res?;
     vp_res?;
     script_res?;
@@ -895,14 +1110,17 @@ mod tests {
 
     #[test]
     fn resolves_all_stealth_presets_and_random_selectors() {
-        assert_eq!(StealthProfile::PRESET_NAMES.len(), 18);
+        assert_eq!(StealthProfile::PRESET_NAMES.len(), 21);
         for name in StealthProfile::PRESET_NAMES {
             let p = StealthProfile::from_preset(name, "159.0.8154.6").unwrap();
-            assert!(p.viewport_width >= 1366);
+            assert!(p.viewport_width >= 360);
             assert!(p.viewport_height >= 768);
             assert!(!p.webgl_renderer.is_empty());
             assert!(!p.user_agent().contains("HeadlessChrome"));
         }
+        let mob = StealthProfile::from_preset("android_pixel_9", "159.0.8154.6").unwrap();
+        assert!(mob.is_mobile && mob.has_touch && mob.device_scale_factor > 2.0);
+        assert!(mob.user_agent().contains("Mobile Safari"));
         for sel in [
             "auto",
             "default",
@@ -912,10 +1130,23 @@ mod tests {
             "random_win",
             "random_mac",
             "random_linux",
+            "random_mobile",
         ] {
             let p = StealthProfile::from_preset(sel, "159.0.8154.6").unwrap();
-            assert!(p.viewport_width >= 1366);
+            assert!(p.viewport_width >= 360);
         }
         assert!(StealthProfile::from_preset("nonexistent_profile", "159.0.8154.6").is_err());
+
+        assert!(is_valid_bcp47_locale("en-GB"));
+        assert!(is_valid_bcp47_locale("de-DE"));
+        assert!(is_valid_bcp47_locale("zh-Hans-CN"));
+        assert!(!is_valid_bcp47_locale(""));
+        assert!(!is_valid_bcp47_locale("en_US; bad"));
+
+        let s1 = deterministic_noise_seed(Some("tenant-a"));
+        let s2 = deterministic_noise_seed(Some("tenant-a"));
+        let s3 = deterministic_noise_seed(Some("tenant-b"));
+        assert_eq!(s1, s2);
+        assert_ne!(s1, s3);
     }
 }
