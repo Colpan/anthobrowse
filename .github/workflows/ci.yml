@@ -23,6 +23,13 @@ permissions:
   contents: read
 
 jobs:
+  osv-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Audit Cargo.lock against OSV / RustSec
+        run: python3 scripts/osv_audit.py
+
   check-and-test:
     runs-on: ${{ matrix.os }}
     strategy:
@@ -44,5 +51,13 @@ jobs:
         run: cargo clippy --all-targets --features decision -- -D warnings
       - name: Unit tests (decision)
         run: cargo test --features decision --lib
+      - name: Install native deps for tls-impersonate (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config libssl-dev
+      - name: Clippy & Unit tests (decision,tls-impersonate)
+        if: runner.os == 'Linux'
+        run: |
+          cargo clippy --all-targets --features decision,tls-impersonate -- -D warnings
+          cargo test --features decision,tls-impersonate --lib
       - name: Release build
         run: cargo build --release
