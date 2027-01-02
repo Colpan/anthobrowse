@@ -390,6 +390,7 @@ async fn handle_metrics_conn(
                     "healthy_workers": snap.healthy_workers,
                     "total_workers": snap.total_workers,
                     "active_sessions": snap.active_sessions,
+                    "live_daemon_sessions": crate::daemon::live_daemon_sessions_count(),
                     "tls_impersonate": crate::http_first::tls_impersonation_compiled(),
                 })
                 .to_string();
@@ -484,6 +485,12 @@ pub fn render_prometheus(snap: &EngineMetricsSnapshot) -> String {
     out.push_str(&format!(
         "anthobrowse_active_sessions {}\n",
         snap.active_sessions
+    ));
+    out.push_str("# HELP anthobrowse_live_daemon_sessions Persistent stateful daemon sessions currently open.\n");
+    out.push_str("# TYPE anthobrowse_live_daemon_sessions gauge\n");
+    out.push_str(&format!(
+        "anthobrowse_live_daemon_sessions {}\n",
+        crate::daemon::live_daemon_sessions_count()
     ));
     out.push_str(
         "# HELP anthobrowse_peak_active_sessions Peak concurrent sessions observed per worker sum.\n",

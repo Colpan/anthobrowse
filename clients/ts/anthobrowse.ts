@@ -71,6 +71,7 @@ export interface CrawlRequest {
   extract_markdown?: boolean;
   reconcile_embedded?: boolean;
   reconcile_goal?: string;
+  capture_url_patterns?: string[];
   session_cmd?: Record<string, unknown>;
   engine?: "chrome" | "firefox";
   export_session?: boolean;

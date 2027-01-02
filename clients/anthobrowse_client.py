@@ -225,6 +225,7 @@ class AnthobrowseClient:
         block_private_network: bool = False,
         extra_headers: Optional[Dict[str, str]] = None,
         cookies: Optional[List[Dict[str, Any]]] = None,
+        capture_url_patterns: Optional[List[str]] = None,
     ) -> CrawlResponse:
         """Open a persistent stateful research session and return session_id, markdown, reconciliation, and @a_NNN handles."""
         return await self.crawl(
@@ -241,6 +242,7 @@ class AnthobrowseClient:
             block_private_network=block_private_network,
             extra_headers=extra_headers,
             cookies=cookies,
+            capture_url_patterns=capture_url_patterns,
             session_cmd={"op": "open", "max_actions": max_actions},
         )
 
