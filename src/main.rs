@@ -764,6 +764,11 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     let mut include_cross_origin_iframes = true;
     let mut http_first = false;
     let mut http_profile = anthobrowse::HttpProfile::Auto;
+    let mut decision_escalate = false;
+    #[allow(unused_variables)]
+    let mut escalation_goal: Option<String> = None;
+    #[allow(unused_variables)]
+    let mut escalation_threshold: f64 = 0.55;
     let mut include_actions = false;
     let mut include_html = false;
     let mut include_visible_html = false;
@@ -940,6 +945,15 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
                 http_profile = anthobrowse::HttpProfile::parse(&args[i + 1])?;
                 i += 1;
             }
+            "--decision-escalate" => decision_escalate = true,
+            "--escalation-goal" if i + 1 < args.len() => {
+                escalation_goal = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--escalation-threshold" if i + 1 < args.len() => {
+                escalation_threshold = args[i + 1].parse().unwrap_or(0.55);
+                i += 1;
+            }
             "--no-cross-origin-iframes" => include_cross_origin_iframes = false,
             "--headed" => headed = true,
             "--display" if i + 1 < args.len() => {
@@ -1045,41 +1059,88 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
                     etag,
                     last_modified,
                 } => {
-                    let structured_data = extract_structured
-                        .then(|| anthobrowse::extract_structured_from_html(&html));
-                    let content_hash = anthobrowse::compute_content_hash(
-                        Some(&visible_page),
-                        structured_data.as_ref(),
-                        Some(&html),
-                    );
-                    let unchanged = previous_content_hash
-                        .as_deref()
-                        .zip(content_hash.as_deref())
-                        .is_some_and(|(prev, cur)| prev == cur);
-                    let markdown = (!unchanged && include_markdown)
-                        .then(|| visible_page.to_markdown(title.as_deref(), Some(&final_url)));
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "url": final_url,
-                            "title": title.unwrap_or_default(),
-                            "not_modified": unchanged,
-                            "content_hash": content_hash,
-                            "etag": etag,
-                            "last_modified": last_modified,
-                            "html": if !unchanged && include_html { Some(html) } else { None },
-                            "visible_page": if !unchanged && visible_only { Some(visible_page) } else { None },
-                            "markdown": markdown,
-                            "structured_data": if !unchanged { structured_data } else { None },
-                            "telemetry": {
-                                "main_status_code": status,
-                                "network_requests": 1,
-                                "network_encoded_bytes": encoded_bytes,
-                                "http_first_hit": true
+                    let structured_for_gate = if extract_structured || decision_escalate {
+                        Some(anthobrowse::extract_structured_from_html(&html))
+                    } else {
+                        None
+                    };
+                    #[allow(unused_mut)]
+                    let mut escalated_by_decision = false;
+                    #[cfg(not(feature = "decision"))]
+                    let _ = (&escalation_goal, escalation_threshold);
+                    #[cfg(feature = "decision")]
+                    if decision_escalate {
+                        let vis_text = visible_page.to_markdown(title.as_deref(), Some(&final_url));
+                        let sd_ref = structured_for_gate.as_ref().cloned().unwrap_or_default();
+                        if anthobrowse::is_borderline_static_html(
+                            &html,
+                            &vis_text,
+                            &sd_ref,
+                            escalation_goal.as_deref(),
+                        ) {
+                            if let Ok(backend) =
+                                anthobrowse::build_backend_from_env(None, None, None, None)
+                            {
+                                if let Ok(dec) = anthobrowse::decide_browser_escalation(
+                                    &backend,
+                                    &final_url,
+                                    &html,
+                                    &vis_text,
+                                    &sd_ref,
+                                    escalation_goal.as_deref(),
+                                    escalation_threshold,
+                                )
+                                .await
+                                {
+                                    if dec.escalate {
+                                        prefetched_etag = etag.clone();
+                                        prefetched_last_modified = last_modified.clone();
+                                        escalated_by_decision = true;
+                                    }
+                                }
                             }
-                        }))?
-                    );
-                    return Ok(());
+                        }
+                    }
+                    if !escalated_by_decision {
+                        let structured_data = if extract_structured {
+                            structured_for_gate
+                        } else {
+                            None
+                        };
+                        let content_hash = anthobrowse::compute_content_hash(
+                            Some(&visible_page),
+                            structured_data.as_ref(),
+                            Some(&html),
+                        );
+                        let unchanged = previous_content_hash
+                            .as_deref()
+                            .zip(content_hash.as_deref())
+                            .is_some_and(|(prev, cur)| prev == cur);
+                        let markdown = (!unchanged && include_markdown)
+                            .then(|| visible_page.to_markdown(title.as_deref(), Some(&final_url)));
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "url": final_url,
+                                "title": title.unwrap_or_default(),
+                                "not_modified": unchanged,
+                                "content_hash": content_hash,
+                                "etag": etag,
+                                "last_modified": last_modified,
+                                "html": if !unchanged && include_html { Some(html) } else { None },
+                                "visible_page": if !unchanged && visible_only { Some(visible_page) } else { None },
+                                "markdown": markdown,
+                                "structured_data": if !unchanged { structured_data } else { None },
+                                "telemetry": {
+                                    "main_status_code": status,
+                                    "network_requests": 1,
+                                    "network_encoded_bytes": encoded_bytes,
+                                    "http_first_hit": true
+                                }
+                            }))?
+                        );
+                        return Ok(());
+                    }
                 }
                 anthobrowse::HttpFirstOutcome::Blocked { .. } if fallback_proxy_raw.is_some() => {
                     use_fallback = true;
