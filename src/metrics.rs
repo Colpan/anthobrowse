@@ -390,6 +390,7 @@ async fn handle_metrics_conn(
                     "healthy_workers": snap.healthy_workers,
                     "total_workers": snap.total_workers,
                     "active_sessions": snap.active_sessions,
+                    "tls_impersonate": crate::http_first::tls_impersonation_compiled(),
                 })
                 .to_string();
                 write_http(

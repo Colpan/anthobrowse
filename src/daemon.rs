@@ -256,6 +256,11 @@ pub struct DaemonCrawlRequest {
     /// the already-fetched HTML into `goto_document` when browser JS/screenshots are needed.
     #[serde(default)]
     pub http_first: bool,
+    /// Optional browser TLS/HTTP2 impersonation profile for `--http-first` (`auto`, `chrome`,
+    /// `firefox`, or `safari`). Full BoringSSL JA3/JA4 + HTTP/2 emulation requires compiling with
+    /// `--features tls-impersonate`; default builds apply matching browser headers + Brotli.
+    #[serde(default)]
+    pub http_profile: Option<crate::http_first::HttpProfile>,
     /// Optional `If-None-Match` ETag validator for conditional `--http-first` requests (`304 Not Modified`).
     #[serde(default)]
     pub if_none_match: Option<String>,
@@ -342,6 +347,7 @@ impl Default for DaemonCrawlRequest {
             proxy: None,
             fallback_proxy: None,
             http_first: false,
+            http_profile: None,
             if_none_match: None,
             if_modified_since: None,
             previous_content_hash: None,
@@ -846,6 +852,7 @@ async fn execute_crawl_attempt(
                 cookie_header,
                 user_agent,
                 extra_headers: merged_headers,
+                http_profile: req.http_profile.unwrap_or_default(),
             },
         )
         .await

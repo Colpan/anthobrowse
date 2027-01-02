@@ -47,8 +47,8 @@ pub use engine::{
     AnthoEngine, BrowserMode, EngineConfig, EngineMetricsSnapshot,
 };
 pub use http_first::{
-    compute_content_hash, fetch_http_first, fetch_http_first_conditional, ConditionalHeaders,
-    HttpFirstOutcome,
+    compute_content_hash, fetch_http_first, fetch_http_first_conditional,
+    tls_impersonation_compiled, ConditionalHeaders, HttpFirstOutcome, HttpProfile,
 };
 pub use mcp::{handle_mcp_request, mcp_tools_schema, run_mcp_stdio, McpServerConfig};
 pub use metrics::{render_prometheus, serve_metrics_http, serve_metrics_http_with_token};

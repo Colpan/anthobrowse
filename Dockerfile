@@ -3,11 +3,14 @@
 # --- Stage 1: Build Anthobrowse release binary ---
 FROM rust:1-bookworm AS builder
 
-ARG CARGO_FEATURES=decision
+ARG CARGO_FEATURES=decision,tls-impersonate
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
     libssl-dev \
+    cmake \
+    clang \
+    libclang-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
