@@ -441,11 +441,9 @@ impl CdpConnection {
     }
 
     pub async fn connect(ws_url: &str) -> Result<Arc<Self>> {
-        let ws_cfg = WebSocketConfig {
-            max_message_size: Some(64 * 1024 * 1024),
-            max_frame_size: Some(64 * 1024 * 1024),
-            ..Default::default()
-        };
+        let ws_cfg = WebSocketConfig::default()
+            .max_message_size(Some(64 * 1024 * 1024))
+            .max_frame_size(Some(64 * 1024 * 1024));
 
         let (ws_stream, _) =
             tokio_tungstenite::connect_async_with_config(ws_url, Some(ws_cfg), true)
@@ -570,7 +568,7 @@ impl CdpConnection {
             .map_err(|_| anyhow!("CDP pending map poisoned"))?
             .insert(id, otx);
         self.tx
-            .send(Message::Text(payload.to_string()))
+            .send(Message::Text(payload.to_string().into()))
             .map_err(|_| anyhow!("CDP WebSocket writer closed"))?;
 
         let mut resp = match tokio::time::timeout(timeout_dur, orx).await {
