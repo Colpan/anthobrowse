@@ -30,6 +30,7 @@ export interface CrawlRequest {
   bandwidth_saver?: boolean;
   http_first?: boolean;
   http_profile?: "auto" | "chrome" | "firefox" | "safari";
+  timezone?: string;
   if_none_match?: string;
   if_modified_since?: string;
   previous_content_hash?: string;

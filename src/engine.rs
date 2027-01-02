@@ -1342,9 +1342,6 @@ async fn spawn_worker(
         }
     }
     cmd.arg("about:blank");
-    if env::var_os("TZ").is_none() {
-        cmd.env("TZ", "America/New_York");
-    }
     let stderr_file = std::fs::File::create(profile_dir.join("shell-stderr.log"))?;
     cmd.stdout(Stdio::null()).stderr(Stdio::from(stderr_file));
 

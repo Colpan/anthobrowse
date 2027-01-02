@@ -137,6 +137,10 @@ pub struct SessionOptions {
     pub extra_headers: std::collections::BTreeMap<String, String>,
     /// Optional cookies injected via CDP `Network.setCookies` before navigation (HTTP → Browser handoff).
     pub initial_cookies: Vec<SessionCookie>,
+    /// Optional IANA timezone override (e.g. `"Europe/London"` or `"America/Los_Angeles"`), or
+    /// `"auto"` (opt-in cached GeoIP lookup through the session's proxy). `None` inherits the
+    /// host OS / `TZ` timezone with zero network calls.
+    pub timezone: Option<String>,
 }
 
 /// Serializable browser/HTTP cookie for two-way Browser ↔ HTTP session handoff.
@@ -256,6 +260,7 @@ impl Default for SessionOptions {
             viewport_width: None,
             extra_headers: std::collections::BTreeMap::new(),
             initial_cookies: Vec::new(),
+            timezone: None,
         }
     }
 }
@@ -819,7 +824,25 @@ impl CrawlSession {
                 Ok(())
             }
         };
-        let (observers_res, block_res) = tokio::join!(observers_fut, block_fut);
+        let tz_fut = async {
+            if let Some(tz) = crate::stealth::resolve_timezone_opt(
+                opts.timezone.as_deref(),
+                None,
+                opts.context_key.as_deref(),
+            )
+            .await
+            {
+                let _ = worker
+                    .cdp
+                    .call(
+                        "Emulation.setTimezoneOverride",
+                        json!({ "timezoneId": tz }),
+                        Some(&warm.session_id),
+                    )
+                    .await;
+            }
+        };
+        let (observers_res, block_res, ()) = tokio::join!(observers_fut, block_fut, tz_fut);
         observers_res?;
         block_res?;
 
@@ -967,6 +990,26 @@ impl CrawlSession {
             .unwrap_or_else(|| StealthProfile::default_for_version(&worker.chrome_version));
         if let Some(vw) = opts.viewport_width.filter(|&w| w > 0) {
             profile.viewport_width = vw;
+        }
+        let local_proxy = proxy_bridge.as_ref().map(|b| b.browser_context_proxy_arg());
+        let tz_cache_key = opts.context_key.as_deref().map(str::to_string).or_else(|| {
+            opts.proxy.as_ref().map(|p| match p {
+                crate::proxy::UpstreamProxy::Http { host, port, .. } => {
+                    format!("http:{host}:{port}")
+                }
+                crate::proxy::UpstreamProxy::Socks5 { host, port, .. } => {
+                    format!("socks5:{host}:{port}")
+                }
+            })
+        });
+        if let Some(tz) = crate::stealth::resolve_timezone_opt(
+            opts.timezone.as_deref(),
+            local_proxy.as_deref(),
+            tz_cache_key.as_deref(),
+        )
+        .await
+        {
+            profile.timezone_id = tz;
         }
 
         let mut create_params = json!({
