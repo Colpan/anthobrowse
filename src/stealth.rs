@@ -56,7 +56,10 @@ impl StealthProfile {
             viewport_width: 1920,
             viewport_height: 1080,
             locale: "en-US".to_string(),
-            accept_language: "en-US,en;q=0.9".to_string(),
+            // Chrome's Emulation.setUserAgentOverride splits `acceptLanguage` on `,` without
+            // stripping `;q=` weights when populating `navigator.languages`, which also diverges
+            // from WebWorkers (`--lang=en-US` -> `["en-US"]`). Keep it a clean BCP-47 tag.
+            accept_language: "en-US".to_string(),
             // Empty = inherit host OS / TZ environment so direct crawls match egress IP & WebWorkers.
             timezone_id: String::new(),
             hardware_concurrency: 8,
