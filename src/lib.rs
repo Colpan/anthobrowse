@@ -54,7 +54,10 @@ pub use http_first::{
     compute_content_hash, fetch_http_first, fetch_http_first_conditional,
     tls_impersonation_compiled, ConditionalHeaders, HttpFirstOutcome, HttpProfile,
 };
-pub use mcp::{handle_mcp_request, mcp_tools_schema, run_mcp_stdio, McpServerConfig};
+pub use mcp::{
+    handle_mcp_request, handle_mcp_request_with_sessions, mcp_tools_schema, run_mcp_stdio,
+    McpServerConfig, McpSessionPool,
+};
 pub use metrics::{render_prometheus, serve_metrics_http, serve_metrics_http_with_token};
 pub use pdf::{extract_pdf_text_from_bytes, fetch_and_extract_pdf, PdfExtraction};
 pub use proxy::UpstreamProxy;
@@ -68,7 +71,7 @@ pub use setup::{install_headless_shell, probe_shell_version};
 pub use stealth::{PlatformOs, StealthProfile};
 pub use structured::{extract_structured_from_html, StructuredPageData};
 pub use visibility::{
-    BoundingRect, ElementVisibility, HtmlExtractOptions, HtmlExtractionResult, VisibilityState,
-    VisibleExtractOptions, VisibleExtractionStats, VisibleLink, VisibleOverlaySection,
-    VisiblePageExtraction, VisibleTextBlock,
+    render_visible_markdown, BoundingRect, ElementVisibility, HtmlExtractOptions,
+    HtmlExtractionResult, VisibilityState, VisibleExtractOptions, VisibleExtractionStats,
+    VisibleLink, VisibleOverlaySection, VisiblePageExtraction, VisibleTextBlock,
 };

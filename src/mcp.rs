@@ -1,14 +1,24 @@
+use crate::action_probe::{ActionKind, ActionProbeOptions, ActionSnapshot};
 use crate::daemon::{execute_crawl_request, DaemonCrawlRequest, DaemonScreenshotSpec};
 use crate::engine::{AnthoEngine, EngineConfig};
-use crate::session::DynamicLoadOptions;
+use crate::proxy::UpstreamProxy;
+use crate::session::{
+    CrawlSession, CrawlStep, DynamicLoadOptions, ImageFormat, ScreenshotOptions, SessionOptions,
+};
 use crate::visibility::VisibleExtractOptions;
-use anyhow::Result;
+use anyhow::{anyhow, bail, Result};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{BufRead as _, Write as _};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::OnceCell;
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, OnceCell};
+
+const MAX_LIVE_MCP_SESSIONS: usize = 8;
+const MCP_SESSION_IDLE_TTL: Duration = Duration::from_secs(600);
 
 /// Configuration for `anthobrowse mcp` (Model Context Protocol JSON-RPC 2.0 stdio server).
 #[derive(Clone, Debug)]
@@ -32,26 +42,152 @@ impl Default for McpServerConfig {
     }
 }
 
+struct LiveMcpSession {
+    session: Arc<Mutex<Option<CrawlSession>>>,
+    last_used: Instant,
+    last_snapshot: Option<ActionSnapshot>,
+}
+
+/// Manages persistent interactive browser sessions opened by MCP agents (`anthobrowse_session_*`).
+#[derive(Default)]
+pub struct McpSessionPool {
+    next_id: AtomicU64,
+    sessions: Mutex<HashMap<String, LiveMcpSession>>,
+}
+
+impl McpSessionPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    async fn reap_idle(&self) {
+        let stale: Vec<Arc<Mutex<Option<CrawlSession>>>> = {
+            let mut map = self.sessions.lock().await;
+            let expired_keys: Vec<String> = map
+                .iter()
+                .filter(|(_, entry)| entry.last_used.elapsed() > MCP_SESSION_IDLE_TTL)
+                .map(|(k, _)| k.clone())
+                .collect();
+            expired_keys
+                .into_iter()
+                .filter_map(|k| map.remove(&k).map(|e| e.session))
+                .collect()
+        };
+        for cell in stale {
+            if let Some(sess) = cell.lock().await.take() {
+                let _ = sess.close().await;
+            }
+        }
+    }
+
+    async fn close_all(&self) {
+        let all: Vec<Arc<Mutex<Option<CrawlSession>>>> = {
+            let mut map = self.sessions.lock().await;
+            map.drain().map(|(_, e)| e.session).collect()
+        };
+        for cell in all {
+            if let Some(sess) = cell.lock().await.take() {
+                let _ = sess.close().await;
+            }
+        }
+    }
+}
+
 /// Returns the static MCP `tools/list` schema for Anthobrowse.
 pub fn mcp_tools_schema() -> Value {
     #[allow(unused_mut)]
     let mut tools = vec![
         json!({
             "name": "anthobrowse_crawl",
-            "description": "Crawl a URL using Anthobrowse (0-FPS headless Chrome with optional HTTP-first static/PDF fast path, visible-only text extraction, JSON-LD/OpenGraph/__NEXT_DATA__ structured extraction, and change-detection).",
+            "description": "One-shot crawl of a URL using Anthobrowse (0-FPS headless Chrome or Firefox BiDi, optional HTTP-first TLS-impersonated static/PDF fast path, visibility-filtered Markdown, JSON-LD/OpenGraph/__NEXT_DATA__ structured extraction, compact @a_NNN action handles, and change-detection).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "url": { "type": "string", "description": "Target HTTP(S) URL to crawl." },
-                    "visible_only": { "type": "boolean", "default": true, "description": "Extract human-visible text blocks and overlays." },
+                    "markdown": { "type": "boolean", "default": true, "description": "Return clean, visibility-filtered Markdown." },
+                    "visible_only": { "type": "boolean", "default": false, "description": "Include raw main_blocks/overlays JSON alongside Markdown." },
+                    "actions": { "type": "boolean", "default": false, "description": "Include compact @a_NNN interactive action handles (buttons, links, tabs, inputs, PDFs)." },
                     "extract_structured": { "type": "boolean", "default": true, "description": "Extract JSON-LD, OpenGraph, canonical, and __NEXT_DATA__." },
                     "http_first": { "type": "boolean", "default": true, "description": "Try plain HTTP/PDF fast path before spawning Chrome." },
+                    "http_profile": { "type": "string", "description": "HTTP/TLS profile (auto, random, chrome, edge, firefox, safari, chrome_149_win, safari_26_4_mac, etc.)." },
+                    "engine": { "type": "string", "enum": ["chrome", "firefox"], "description": "Browser engine (default chrome)." },
+                    "profile": { "type": "string", "description": "Browser stealth preset (e.g. random, random_host, linux_amd_1440, win11_desktop_1080, mac_m3_pro, android_pixel_9)." },
+                    "timezone": { "type": "string", "description": "Optional IANA timezone (e.g. Europe/London) or 'auto' for cached proxy GeoIP." },
+                    "locale": { "type": "string", "description": "Optional BCP-47 locale (e.g. en-GB, de-DE, ja-JP)." },
+                    "fingerprint_noise": { "type": "boolean", "default": false, "description": "Enable deterministic per-session Canvas & AudioContext micro-noise." },
+                    "proxy": { "type": "string", "description": "Optional HTTP or SOCKS5 proxy URL." },
                     "bandwidth_saver": { "type": "boolean", "default": true, "description": "Enable shared compressed cache + analytics/social stubbing." },
                     "force_dynamic": { "type": "boolean", "default": false, "description": "Trigger lazy-load scroll, deferred timers, and cookie dismissal." },
                     "if_none_match": { "type": "string", "description": "Optional ETag for HTTP 304 conditional fetch." },
                     "previous_content_hash": { "type": "string", "description": "Optional prior content_hash to detect unchanged pages." }
                 },
                 "required": ["url"]
+            }
+        }),
+        json!({
+            "name": "anthobrowse_session_open",
+            "description": "Open a persistent, stateful 0-FPS browser session for interactive multi-step research by any agent/model. Returns session_id, clean visibility-filtered Markdown, and compact @a_NNN interactive handles (links, buttons, tabs, inputs, select options, PDFs).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Initial HTTP(S) URL to open." },
+                    "profile": { "type": "string", "description": "Browser stealth preset (default host profile; e.g. random, linux_amd_1440, android_pixel_9)." },
+                    "timezone": { "type": "string", "description": "Optional IANA timezone or 'auto'." },
+                    "locale": { "type": "string", "description": "Optional BCP-47 locale (e.g. en-GB, de-DE)." },
+                    "fingerprint_noise": { "type": "boolean", "default": false },
+                    "proxy": { "type": "string", "description": "Optional HTTP or SOCKS5 proxy URL." },
+                    "force_dynamic": { "type": "boolean", "default": true, "description": "Trigger lazy-load scroll, deferred timers, and cookie dismissal on load." },
+                    "dismiss_cookies": { "type": "boolean", "default": true },
+                    "max_actions": { "type": "integer", "default": 60, "description": "Maximum number of @a_NNN handles to include in the observation." },
+                    "allow_private_network": { "type": "boolean", "default": false, "description": "Allow localhost/RFC1918 URLs (default false for SSRF safety)." }
+                },
+                "required": ["url"]
+            }
+        }),
+        json!({
+            "name": "anthobrowse_session_act",
+            "description": "Interact with an open stateful Anthobrowse session using humanized isTrusted:true CDP input (click, fill, select, goto, scroll, back, dismiss_cookies, force_dynamic, or snapshot) and return the updated Markdown + @a_NNN handles.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "description": "Session ID returned by anthobrowse_session_open." },
+                    "action": {
+                        "type": "string",
+                        "enum": ["click", "fill", "select", "goto", "scroll", "back", "dismiss_cookies", "force_dynamic", "snapshot"],
+                        "description": "Action to perform inside the live browser session."
+                    },
+                    "handle": { "type": "string", "description": "Action handle from the last observation (e.g. '@a_005' or 'a_005')." },
+                    "selector": { "type": "string", "description": "Optional CSS selector fallback when not using a handle." },
+                    "value": { "type": "string", "description": "Text to type (for 'fill'), option value (for 'select'), or target URL (for 'goto')." },
+                    "scroll_y": { "type": "integer", "default": 900, "description": "Vertical scroll delta in pixels for action='scroll'." },
+                    "max_actions": { "type": "integer", "default": 60 }
+                },
+                "required": ["session_id", "action"]
+            }
+        }),
+        json!({
+            "name": "anthobrowse_session_screenshot",
+            "description": "Capture an on-demand 1-frame JPEG screenshot of an open stateful session (returned as a native MCP image block for multimodal models).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "description": "Session ID returned by anthobrowse_session_open." },
+                    "full_page": { "type": "boolean", "default": false },
+                    "strip_overlays": { "type": "boolean", "default": true },
+                    "output_width": { "type": "integer", "description": "Optional downscale width in pixels (e.g. 1024)." }
+                },
+                "required": ["session_id"]
+            }
+        }),
+        json!({
+            "name": "anthobrowse_session_close",
+            "description": "Close an open stateful browser session and release its resources.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "description": "Session ID returned by anthobrowse_session_open." }
+                },
+                "required": ["session_id"]
             }
         }),
         json!({
@@ -67,13 +203,18 @@ pub fn mcp_tools_schema() -> Value {
         }),
         json!({
             "name": "anthobrowse_screenshot",
-            "description": "Capture an on-demand JPEG screenshot of a URL with optional overlay stripping and full-page capture.",
+            "description": "One-shot on-demand JPEG screenshot of a URL with optional overlay stripping, full-page capture, stealth profile, and engine selection.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "url": { "type": "string", "description": "Target HTTP(S) URL." },
                     "full_page": { "type": "boolean", "default": false },
-                    "strip_overlays": { "type": "boolean", "default": true }
+                    "strip_overlays": { "type": "boolean", "default": true },
+                    "profile": { "type": "string" },
+                    "timezone": { "type": "string" },
+                    "locale": { "type": "string" },
+                    "engine": { "type": "string", "enum": ["chrome", "firefox"] },
+                    "proxy": { "type": "string" }
                 },
                 "required": ["url"]
             }
@@ -99,11 +240,23 @@ pub fn mcp_tools_schema() -> Value {
     json!({ "tools": tools })
 }
 
-/// Handle a single JSON-RPC 2.0 MCP message. Returns `None` for notifications that require no reply.
+/// Handle a single JSON-RPC 2.0 MCP message (stateless convenience wrapper).
 pub async fn handle_mcp_request(
     msg: Value,
     cfg: &McpServerConfig,
     engine_cell: &OnceCell<Arc<AnthoEngine>>,
+) -> Option<Value> {
+    let ephemeral_pool = McpSessionPool::new();
+    handle_mcp_request_with_sessions(msg, cfg, engine_cell, &ephemeral_pool).await
+}
+
+/// Handle a single JSON-RPC 2.0 MCP message with a persistent [`McpSessionPool`].
+/// Returns `None` for notifications that require no reply.
+pub async fn handle_mcp_request_with_sessions(
+    msg: Value,
+    cfg: &McpServerConfig,
+    engine_cell: &OnceCell<Arc<AnthoEngine>>,
+    session_pool: &McpSessionPool,
 ) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
@@ -144,7 +297,7 @@ pub async fn handle_mcp_request(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let res = dispatch_tool_call(name, &args, cfg, engine_cell).await;
+            let res = dispatch_tool_call(name, &args, cfg, engine_cell, session_pool).await;
             match res {
                 Ok(tool_result) => Some(json!({
                     "jsonrpc": "2.0",
@@ -181,18 +334,90 @@ async fn get_or_launch_engine(
         .cloned()
 }
 
+fn format_compact_actions(snapshot: &ActionSnapshot, max_actions: usize) -> String {
+    let mut out = String::new();
+    for item in snapshot.actions.iter().take(max_actions) {
+        out.push_str(&format!(
+            "- @{} [{}] {}",
+            item.id,
+            item.kind.short_tag(),
+            item.label.trim()
+        ));
+        if let Some(ref u) = item.url {
+            out.push_str(&format!(" -> {u}"));
+        }
+        if let Some(ref sv) = item.select_value {
+            out.push_str(&format!(" (value={sv})"));
+        }
+        if item.requires_confirmation {
+            out.push_str(" [CONFIRM]");
+        }
+        out.push('\n');
+    }
+    out
+}
+
+async fn observe_live_session(
+    session: &CrawlSession,
+    session_id: &str,
+    max_actions: usize,
+) -> Result<(String, ActionSnapshot)> {
+    let url_fut = session.evaluate("location.href");
+    let title_fut = session.evaluate("document.title");
+    let vis_fut = session.extract_visible(VisibleExtractOptions::default());
+    let probe_opts = ActionProbeOptions {
+        max_actions,
+        ..Default::default()
+    };
+    let act_fut = session.probe_actions(&probe_opts);
+    let (url_res, title_res, vis_res, act_res) = tokio::join!(url_fut, title_fut, vis_fut, act_fut);
+    let cur_url = url_res
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let title = title_res
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .filter(|s| !s.trim().is_empty());
+    let vis = vis_res?;
+    let snapshot = act_res?;
+    let md = vis.to_markdown(title.as_deref(), Some(&cur_url));
+    let actions_md = format_compact_actions(&snapshot, max_actions);
+
+    let mut rendered = format!("session_id: {session_id}\nurl: {cur_url}\n");
+    if let Some(ref t) = title {
+        rendered.push_str(&format!("title: {t}\n"));
+    }
+    rendered.push_str("\n---\n\n");
+    rendered.push_str(&md);
+    if !actions_md.is_empty() {
+        rendered.push_str("\n\n## Interactive Handles\n\n");
+        rendered.push_str(&actions_md);
+    }
+    Ok((rendered, snapshot))
+}
+
 async fn dispatch_tool_call(
     name: &str,
     args: &Value,
     cfg: &McpServerConfig,
     engine_cell: &OnceCell<Arc<AnthoEngine>>,
+    session_pool: &McpSessionPool,
 ) -> Result<Value> {
+    let opt_str = |k: &str| {
+        args.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+
     match name {
         "anthobrowse_extract_pdf" => {
             let url = args
                 .get("url")
                 .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("Missing required argument `url`"))?;
+                .ok_or_else(|| anyhow!("Missing required argument `url`"))?;
             let pdf = crate::pdf::fetch_and_extract_pdf(url, None, false, 20_000).await?;
             let text = serde_json::to_string_pretty(&pdf)?;
             Ok(json!({
@@ -203,12 +428,20 @@ async fn dispatch_tool_call(
             let url = args
                 .get("url")
                 .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("Missing required argument `url`"))?
+                .ok_or_else(|| anyhow!("Missing required argument `url`"))?
                 .to_string();
+            let want_markdown = args
+                .get("markdown")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             let visible_only = args
                 .get("visible_only")
                 .and_then(Value::as_bool)
-                .unwrap_or(true);
+                .unwrap_or(false);
+            let want_actions = args
+                .get("actions")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let extract_structured = args
                 .get("extract_structured")
                 .and_then(Value::as_bool)
@@ -225,37 +458,382 @@ async fn dispatch_tool_call(
                 .get("force_dynamic")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let fingerprint_noise = args
+                .get("fingerprint_noise")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
 
             let req = DaemonCrawlRequest {
                 url,
                 extract_visible: visible_only.then(VisibleExtractOptions::default),
+                extract_markdown: want_markdown,
+                probe_actions: want_actions.then(ActionProbeOptions::default),
                 extract_structured,
                 http_first,
+                http_profile: opt_str("http_profile")
+                    .as_deref()
+                    .map(crate::http_first::HttpProfile::parse)
+                    .transpose()?,
+                engine: opt_str("engine"),
+                profile: opt_str("profile"),
+                timezone: opt_str("timezone"),
+                locale: opt_str("locale"),
+                fingerprint_noise,
+                proxy: opt_str("proxy"),
                 bandwidth_saver,
                 force_dynamic: force_dynamic.then(DynamicLoadOptions::default),
-                if_none_match: args
-                    .get("if_none_match")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                previous_content_hash: args
-                    .get("previous_content_hash")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                if_none_match: opt_str("if_none_match"),
+                previous_content_hash: opt_str("previous_content_hash"),
                 ..Default::default()
             };
             let engine = get_or_launch_engine(cfg, engine_cell).await?;
             let (meta, _) = execute_crawl_request(&engine, req).await;
-            let text = serde_json::to_string_pretty(&meta)?;
+            let text = if meta.ok
+                && want_markdown
+                && !visible_only
+                && !want_actions
+                && meta.markdown.is_some()
+            {
+                let mut md = meta.markdown.unwrap_or_default();
+                if let Some(ref sd) = meta.structured_data {
+                    if !sd.is_empty() {
+                        if let Ok(s) = serde_json::to_string_pretty(sd) {
+                            md.push_str("\n\n## Structured Data\n\n```json\n");
+                            md.push_str(&s);
+                            md.push_str("\n```");
+                        }
+                    }
+                }
+                md
+            } else {
+                serde_json::to_string_pretty(&meta)?
+            };
             Ok(json!({
                 "isError": !meta.ok,
                 "content": [{ "type": "text", "text": text }]
             }))
         }
+        "anthobrowse_session_open" => {
+            session_pool.reap_idle().await;
+            {
+                let map = session_pool.sessions.lock().await;
+                if map.len() >= MAX_LIVE_MCP_SESSIONS {
+                    bail!("Maximum live MCP sessions ({MAX_LIVE_MCP_SESSIONS}) reached; close an existing session first");
+                }
+            }
+            let url = args
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("Missing required argument `url`"))?;
+            let force_dynamic = args
+                .get("force_dynamic")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let dismiss_cookies = args
+                .get("dismiss_cookies")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let max_actions = args
+                .get("max_actions")
+                .and_then(Value::as_u64)
+                .map(|v| (v as usize).clamp(10, 200))
+                .unwrap_or(60);
+            let allow_private = args
+                .get("allow_private_network")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let proxy = opt_str("proxy")
+                .as_deref()
+                .map(UpstreamProxy::parse)
+                .transpose()?;
+
+            let engine = get_or_launch_engine(cfg, engine_cell).await?;
+            let opts = SessionOptions {
+                proxy,
+                profile: opt_str("profile"),
+                timezone: opt_str("timezone"),
+                locale: opt_str("locale"),
+                fingerprint_noise: args
+                    .get("fingerprint_noise")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                block_private_network: !allow_private,
+                block_analytics_keep_gtm: cfg.default_bandwidth_saver,
+                block_social_and_widgets: cfg.default_bandwidth_saver,
+                stub_blocked_resources: cfg.default_bandwidth_saver,
+                use_shared_cache: cfg.default_bandwidth_saver,
+                ..Default::default()
+            };
+            let session = engine.new_session(opts).await?;
+            if let Err(e) = session.goto_ready(url, None, None).await {
+                let _ = session.close().await;
+                return Err(e);
+            }
+            if force_dynamic {
+                let _ = session
+                    .force_dynamic_load(&DynamicLoadOptions {
+                        dismiss_cookies,
+                        ..Default::default()
+                    })
+                    .await;
+            } else if dismiss_cookies {
+                let _ = session.dismiss_cookie_banners().await;
+            }
+
+            let sid = format!(
+                "s_{}",
+                session_pool.next_id.fetch_add(1, Ordering::Relaxed) + 1
+            );
+            let (rendered, snapshot) = observe_live_session(&session, &sid, max_actions).await?;
+            session_pool.sessions.lock().await.insert(
+                sid,
+                LiveMcpSession {
+                    session: Arc::new(Mutex::new(Some(session))),
+                    last_used: Instant::now(),
+                    last_snapshot: Some(snapshot),
+                },
+            );
+            Ok(json!({
+                "content": [{ "type": "text", "text": rendered }]
+            }))
+        }
+        "anthobrowse_session_act" => {
+            session_pool.reap_idle().await;
+            let sid = args
+                .get("session_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("Missing required argument `session_id`"))?;
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("Missing required argument `action`"))?
+                .trim()
+                .to_ascii_lowercase();
+            let max_actions = args
+                .get("max_actions")
+                .and_then(Value::as_u64)
+                .map(|v| (v as usize).clamp(10, 200))
+                .unwrap_or(60);
+
+            let (session_cell, resolved_item) = {
+                let mut map = session_pool.sessions.lock().await;
+                let entry = map
+                    .get_mut(sid)
+                    .ok_or_else(|| anyhow!("Unknown or expired session_id '{sid}'"))?;
+                entry.last_used = Instant::now();
+                let item = opt_str("handle").and_then(|raw_h| {
+                    let clean = raw_h.trim_start_matches('@');
+                    entry.last_snapshot.as_ref().and_then(|snap| {
+                        snap.actions
+                            .iter()
+                            .find(|a| a.id.eq_ignore_ascii_case(clean))
+                            .cloned()
+                    })
+                });
+                (entry.session.clone(), item)
+            };
+
+            let selector = opt_str("selector")
+                .or_else(|| resolved_item.as_ref().and_then(|i| i.selector_hint.clone()));
+            let value = opt_str("value");
+            let guard = session_cell.lock().await;
+            let session = guard
+                .as_ref()
+                .ok_or_else(|| anyhow!("Session '{sid}' has been closed"))?;
+
+            match action.as_str() {
+                "click" => {
+                    if let Some(ref item) = resolved_item {
+                        if item.kind == ActionKind::SelectOption {
+                            if let (Some(sel), Some(sv)) =
+                                (item.selector_hint.as_deref(), item.select_value.as_deref())
+                            {
+                                let _ = session
+                                    .run_steps_with_options(
+                                        &[CrawlStep::Select {
+                                            selector: sel.to_string(),
+                                            value: sv.to_string(),
+                                        }],
+                                        true,
+                                    )
+                                    .await?;
+                            }
+                        } else if let Some(sel) = selector {
+                            let step_res = session
+                                .run_steps_with_options(&[CrawlStep::Click { selector: sel }], true)
+                                .await;
+                            if step_res.is_err() {
+                                if let Some(ref nav_url) = item.url {
+                                    session.goto_ready(nav_url, None, None).await?;
+                                } else {
+                                    step_res?;
+                                }
+                            }
+                        } else if let Some(ref nav_url) = item.url {
+                            session.goto_ready(nav_url, None, None).await?;
+                        } else {
+                            bail!("Handle has neither selector nor URL");
+                        }
+                    } else if let Some(sel) = selector {
+                        session
+                            .run_steps_with_options(&[CrawlStep::Click { selector: sel }], true)
+                            .await?;
+                    } else {
+                        bail!("action='click' requires `handle` or `selector`");
+                    }
+                }
+                "fill" => {
+                    let sel = selector
+                        .ok_or_else(|| anyhow!("action='fill' requires `handle` or `selector`"))?;
+                    let val = value.ok_or_else(|| anyhow!("action='fill' requires `value`"))?;
+                    session
+                        .run_steps_with_options(
+                            &[CrawlStep::Fill {
+                                selector: sel,
+                                value: val,
+                            }],
+                            true,
+                        )
+                        .await?;
+                }
+                "select" => {
+                    let sel = selector.ok_or_else(|| {
+                        anyhow!("action='select' requires `handle` or `selector`")
+                    })?;
+                    let val = value
+                        .or_else(|| resolved_item.as_ref().and_then(|i| i.select_value.clone()))
+                        .ok_or_else(|| anyhow!("action='select' requires `value`"))?;
+                    session
+                        .run_steps_with_options(
+                            &[CrawlStep::Select {
+                                selector: sel,
+                                value: val,
+                            }],
+                            true,
+                        )
+                        .await?;
+                }
+                "goto" => {
+                    let target = value
+                        .or_else(|| resolved_item.as_ref().and_then(|i| i.url.clone()))
+                        .ok_or_else(|| anyhow!("action='goto' requires `value` (URL)"))?;
+                    session.goto_ready(&target, None, None).await?;
+                }
+                "scroll" => {
+                    if let Some(sel) = selector {
+                        session
+                            .run_steps_with_options(
+                                &[CrawlStep::ScrollTo {
+                                    target: crate::session::ScrollTarget::Selector(sel),
+                                }],
+                                true,
+                            )
+                            .await?;
+                    } else {
+                        let dy = args.get("scroll_y").and_then(Value::as_i64).unwrap_or(900);
+                        let _ = session
+                            .evaluate(&format!("window.scrollBy(0, {dy})"))
+                            .await?;
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
+                "back" => {
+                    let _ = session.evaluate("history.back()").await;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                "dismiss_cookies" => {
+                    let _ = session.dismiss_cookie_banners().await;
+                }
+                "force_dynamic" => {
+                    let _ = session
+                        .force_dynamic_load(&DynamicLoadOptions::default())
+                        .await;
+                }
+                "snapshot" => {}
+                other => bail!("Unsupported session action '{other}'"),
+            }
+
+            let (rendered, snapshot) = observe_live_session(session, sid, max_actions).await?;
+            drop(guard);
+            if let Some(entry) = session_pool.sessions.lock().await.get_mut(sid) {
+                entry.last_used = Instant::now();
+                entry.last_snapshot = Some(snapshot);
+            }
+            Ok(json!({
+                "content": [{ "type": "text", "text": rendered }]
+            }))
+        }
+        "anthobrowse_session_screenshot" => {
+            session_pool.reap_idle().await;
+            let sid = args
+                .get("session_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("Missing required argument `session_id`"))?;
+            let session_cell = {
+                let mut map = session_pool.sessions.lock().await;
+                let entry = map
+                    .get_mut(sid)
+                    .ok_or_else(|| anyhow!("Unknown or expired session_id '{sid}'"))?;
+                entry.last_used = Instant::now();
+                entry.session.clone()
+            };
+            let full_page = args
+                .get("full_page")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let strip_overlays = args
+                .get("strip_overlays")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let output_width = args
+                .get("output_width")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32);
+            let guard = session_cell.lock().await;
+            let session = guard
+                .as_ref()
+                .ok_or_else(|| anyhow!("Session '{sid}' has been closed"))?;
+            let img_bytes = session
+                .capture_screenshot(ScreenshotOptions {
+                    format: ImageFormat::Jpeg(82),
+                    full_page,
+                    strip_overlays,
+                    output_width,
+                    ..Default::default()
+                })
+                .await?;
+            let b64 = B64.encode(&img_bytes);
+            Ok(json!({
+                "content": [
+                    { "type": "image", "data": b64, "mimeType": "image/jpeg" },
+                    { "type": "text", "text": format!("Captured session {sid} ({} bytes)", img_bytes.len()) }
+                ]
+            }))
+        }
+        "anthobrowse_session_close" => {
+            let sid = args
+                .get("session_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("Missing required argument `session_id`"))?;
+            let removed = session_pool.sessions.lock().await.remove(sid);
+            if let Some(entry) = removed {
+                if let Some(sess) = entry.session.lock().await.take() {
+                    let _ = sess.close().await;
+                }
+                Ok(json!({
+                    "content": [{ "type": "text", "text": format!("Closed session {sid}") }]
+                }))
+            } else {
+                Ok(json!({
+                    "content": [{ "type": "text", "text": format!("Session {sid} already closed or not found") }]
+                }))
+            }
+        }
         "anthobrowse_screenshot" => {
             let url = args
                 .get("url")
                 .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("Missing required argument `url`"))?
+                .ok_or_else(|| anyhow!("Missing required argument `url`"))?
                 .to_string();
             let full_page = args
                 .get("full_page")
@@ -267,6 +845,11 @@ async fn dispatch_tool_call(
                 .unwrap_or(true);
             let req = DaemonCrawlRequest {
                 url,
+                profile: opt_str("profile"),
+                timezone: opt_str("timezone"),
+                locale: opt_str("locale"),
+                engine: opt_str("engine"),
+                proxy: opt_str("proxy"),
                 bandwidth_saver: cfg.default_bandwidth_saver,
                 screenshot: Some(DaemonScreenshotSpec {
                     full_page,
@@ -296,11 +879,11 @@ async fn dispatch_tool_call(
             let url = args
                 .get("url")
                 .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("Missing required argument `url`"))?;
+                .ok_or_else(|| anyhow!("Missing required argument `url`"))?;
             let goal = args
                 .get("goal")
                 .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("Missing required argument `goal`"))?;
+                .ok_or_else(|| anyhow!("Missing required argument `goal`"))?;
             let max_steps = args
                 .get("max_steps")
                 .and_then(Value::as_u64)
@@ -326,12 +909,12 @@ async fn dispatch_tool_call(
                 "content": [{ "type": "text", "text": text }]
             }))
         }
-        other => anyhow::bail!("Unknown MCP tool: {other}"),
+        other => bail!("Unknown MCP tool: {other}"),
     }
 }
 
-/// Runs the MCP JSON-RPC 2.0 server over stdin/stdout until EOF, cleanly shutting down
-/// any lazily-launched Chrome workers before exit.
+/// Runs the MCP JSON-RPC 2.0 server over stdin/stdout until EOF, cleanly closing all live
+/// sessions and shutting down any lazily-launched Chrome workers before exit.
 pub async fn run_mcp_stdio(cfg: McpServerConfig) -> Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(32);
     std::thread::spawn(move || {
@@ -349,6 +932,7 @@ pub async fn run_mcp_stdio(cfg: McpServerConfig) -> Result<()> {
     });
 
     let engine_cell: OnceCell<Arc<AnthoEngine>> = OnceCell::new();
+    let session_pool = McpSessionPool::new();
 
     while let Some(line) = rx.recv().await {
         let trimmed = line.trim();
@@ -369,13 +953,16 @@ pub async fn run_mcp_stdio(cfg: McpServerConfig) -> Result<()> {
                 continue;
             }
         };
-        if let Some(reply) = handle_mcp_request(msg, &cfg, &engine_cell).await {
+        if let Some(reply) =
+            handle_mcp_request_with_sessions(msg, &cfg, &engine_cell, &session_pool).await
+        {
             let mut out = std::io::stdout().lock();
             writeln!(out, "{}", serde_json::to_string(&reply)?)?;
             out.flush()?;
         }
     }
 
+    session_pool.close_all().await;
     if let Some(engine) = engine_cell.get() {
         engine.shutdown().await;
     }
@@ -385,6 +972,10 @@ pub async fn run_mcp_stdio(cfg: McpServerConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::visibility::{
+        BoundingRect, VisibleExtractionStats, VisibleLink, VisibleOverlaySection,
+        VisiblePageExtraction, VisibleTextBlock,
+    };
 
     #[tokio::test]
     async fn mcp_handles_initialize_tools_list_and_unknown_method() {
@@ -417,9 +1008,20 @@ mod tests {
         .await
         .expect("tools/list response");
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert!(tools.iter().any(|t| t["name"] == "anthobrowse_crawl"));
-        assert!(tools.iter().any(|t| t["name"] == "anthobrowse_extract_pdf"));
-        assert!(tools.iter().any(|t| t["name"] == "anthobrowse_screenshot"));
+        for expected in [
+            "anthobrowse_crawl",
+            "anthobrowse_session_open",
+            "anthobrowse_session_act",
+            "anthobrowse_session_screenshot",
+            "anthobrowse_session_close",
+            "anthobrowse_extract_pdf",
+            "anthobrowse_screenshot",
+        ] {
+            assert!(
+                tools.iter().any(|t| t["name"] == expected),
+                "missing MCP tool {expected}"
+            );
+        }
 
         let bad = handle_mcp_request(
             json!({"jsonrpc": "2.0", "id": 3, "method": "nonexistent/method"}),
@@ -429,5 +1031,69 @@ mod tests {
         .await
         .expect("error response");
         assert_eq!(bad["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn renders_visible_page_to_clean_markdown() {
+        let rect = BoundingRect {
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 20.0,
+        };
+        let vp = VisiblePageExtraction {
+            main_blocks: vec![
+                VisibleTextBlock {
+                    tag: "h1".into(),
+                    text: "Floor Plans".into(),
+                    href: None,
+                    rect: rect.clone(),
+                    under_overlay: false,
+                    frame_url: None,
+                },
+                VisibleTextBlock {
+                    tag: "li".into(),
+                    text: "1 Bed — $1,850/mo".into(),
+                    href: None,
+                    rect: rect.clone(),
+                    under_overlay: false,
+                    frame_url: None,
+                },
+                VisibleTextBlock {
+                    tag: "a".into(),
+                    text: "Apply Now".into(),
+                    href: Some("https://example.com/apply".into()),
+                    rect: rect.clone(),
+                    under_overlay: false,
+                    frame_url: Some("https://widget.example.com/embed".into()),
+                },
+            ],
+            overlays: vec![VisibleOverlaySection {
+                kind: "banner".into(),
+                selector_hint: ".promo".into(),
+                rect,
+                text: "1 Month Free!".into(),
+                links: vec![VisibleLink {
+                    text: "Details".into(),
+                    href: "https://example.com/specials".into(),
+                }],
+            }],
+            stats: VisibleExtractionStats {
+                total_dom_elements: 10,
+                hidden_elements_skipped: 2,
+                occluded_elements_skipped: 0,
+                main_blocks_count: 3,
+                overlays_count: 1,
+            },
+        };
+        let md = vp.to_markdown(Some("Example Apts"), Some("https://example.com"));
+        assert!(md.contains("# Example Apts"));
+        assert!(md.contains("Source: https://example.com"));
+        assert!(md.contains("# Floor Plans"));
+        assert!(md.contains("- 1 Bed — $1,850/mo"));
+        assert!(md.contains("### Embedded Frame (https://widget.example.com/embed)"));
+        assert!(md.contains("[Apply Now](https://example.com/apply)"));
+        assert!(md.contains("## Overlays & Popups"));
+        assert!(md.contains("1 Month Free! [Details](https://example.com/specials)"));
     }
 }

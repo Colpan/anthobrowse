@@ -51,7 +51,7 @@ async fn main() -> Result<()> {
             println!("  anthobrowse setup [--dir <path>] [--force] [--check]");
             println!("  anthobrowse --version");
             println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--metrics-http 127.0.0.1:9877] [--api-token <token>] [--workers 2] [--max-workers <N>] [--idle-scale-down-secs 120] [--domain-profiles <path>] [--session-store <path>] [--recycle-every 500] [--max-contexts-per-worker 4] [--prewarm-tabs 1] [--js-max-heap-mb 256] [--asset-cache-mb 64] [--asset-cache-dir <path>] [--asset-cache-disk-mb 512] [--asset-cache-ttl-secs 86400] [--fallback-proxy <url>] [--fallback-proxy-ttl-secs 3600] [--strict-isolation] [--headed] [--display :99] [--chrome-bin <path>]");
-            println!("  anthobrowse crawl <url> [--engine chrome|firefox] [--firefox-bin <path>] [--profile <name|random>] [--timezone <IANA|auto>] [--locale <BCP-47>] [--fingerprint-noise] [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--extract-structured] [--no-cross-origin-iframes] [--http-first] [--http-profile <auto|random|chrome|edge|firefox|safari|...>] [--if-none-match <etag>] [--if-modified-since <date>] [--previous-content-hash <hash>] [--export-session] [--header <K: V>]... [--cookie <K=V>]... [--actions] [--force-dynamic] [--flush-timers-ms <ms>] [--dismiss-cookies] [--no-dismiss-cookies] [--expand-clicks <N>] [--accelerate-timers] [--bandwidth-saver] [--asset-cache] [--asset-cache-dir <path>] [--stub-blocked] [--block-analytics] [--block-social-widgets] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--block-private-net] [--strict-isolation] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--viewport-width <px>] [--output-width <px>] [--proxy <url>] [--fallback-proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse crawl <url> [--engine chrome|firefox] [--firefox-bin <path>] [--profile <name|random>] [--timezone <IANA|auto>] [--locale <BCP-47>] [--fingerprint-noise] [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--markdown] [--extract-structured] [--no-cross-origin-iframes] [--http-first] [--http-profile <auto|random|chrome|edge|firefox|safari|...>] [--if-none-match <etag>] [--if-modified-since <date>] [--previous-content-hash <hash>] [--export-session] [--header <K: V>]... [--cookie <K=V>]... [--actions] [--force-dynamic] [--flush-timers-ms <ms>] [--dismiss-cookies] [--no-dismiss-cookies] [--expand-clicks <N>] [--accelerate-timers] [--bandwidth-saver] [--asset-cache] [--asset-cache-dir <path>] [--stub-blocked] [--block-analytics] [--block-social-widgets] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--block-private-net] [--strict-isolation] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--viewport-width <px>] [--output-width <px>] [--proxy <url>] [--fallback-proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
             #[cfg(feature = "decision")]
             println!("  anthobrowse investigate [<url> | --batch <urls.txt>] [--goal <text>] [--check <id=question>]... [--checks-file <checks.json>] [--input <key=value>]... [--extract <prompt>] [--extract-schema <schema.json>] [--extract-model gemini-flash-lite-latest] [--max-steps 6] [--parallel-branches 1] [--no-hybrid-deterministic] [--concurrency 4] [--workers 2] [--max-contexts-per-worker 4] [--rpm <N>] [--tpm <N>] [--max-tokens <N>] [--timeout-ms <ms>] [--no-backtrack] [--no-multimodal] [--no-xhr] [--allow-private-net] [--strict-isolation] [--provider gemini|openai-compat] [--model gemini-decision-2] [--proxy <url>] [--out <report.json>] [--jsonl <out.jsonl>] [--resume] [--headed] [--display :99] [--chrome-bin <path>]");
             println!("  anthobrowse batch [urls.txt] [--workers 2] [--concurrency 16] [--per-domain-concurrency 2] [--recycle-every 40] [--retries 1] [--timeout 15] [--screenshots 4] [--bandwidth-saver] [--http-first] [--visible-only] [--extract-structured] [--proxy <url>] [--fallback-proxy <url>] [--out <out.jsonl>] [--resume]");
@@ -731,6 +731,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     let mut proxy_raw: Option<String> = None;
     let mut fallback_proxy_raw: Option<String> = None;
     let mut visible_only = false;
+    let mut include_markdown = false;
     let mut extract_structured = false;
     let mut include_cross_origin_iframes = true;
     let mut http_first = false;
@@ -794,6 +795,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
             "--visible-html" => include_visible_html = true,
             "--compact-html" => compact_html = true,
             "--visible-only" => visible_only = true,
+            "--markdown" => include_markdown = true,
             "--extract-structured" => extract_structured = true,
             "--force-dynamic" => force_dynamic = true,
             "--accelerate-timers" => accelerate_timers = true,
@@ -1026,6 +1028,8 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
                         .as_deref()
                         .zip(content_hash.as_deref())
                         .is_some_and(|(prev, cur)| prev == cur);
+                    let markdown = (!unchanged && include_markdown)
+                        .then(|| visible_page.to_markdown(title.as_deref(), Some(&final_url)));
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&json!({
@@ -1037,6 +1041,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
                             "last_modified": last_modified,
                             "html": if !unchanged && include_html { Some(html) } else { None },
                             "visible_page": if !unchanged && visible_only { Some(visible_page) } else { None },
+                            "markdown": markdown,
                             "structured_data": if !unchanged { structured_data } else { None },
                             "telemetry": {
                                 "main_status_code": status,
@@ -1200,12 +1205,15 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
         let _ = ff_sess.close().await;
         ff_engine.shutdown();
 
+        let markdown =
+            include_markdown.then(|| visible_page.to_markdown(title.as_deref(), Some(&target_url)));
         let out = serde_json::json!({
             "url": target_url,
             "engine": "firefox",
             "browser_version": ff_engine.browser_version,
             "title": title,
             "visible_page": visible_page,
+            "markdown": markdown,
             "structured_data": structured_data,
             "html": html_res.as_ref().and_then(|h| h.html.as_ref()),
             "visible_html": html_res.as_ref().and_then(|h| h.visible_html.as_ref()),
@@ -1356,7 +1364,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     } else {
         session.query_visibility(&sel_refs).await?
     };
-    let visible_page = if visible_only {
+    let visible_page = if visible_only || include_markdown {
         Some(
             session
                 .extract_visible(VisibleExtractOptions {
@@ -1442,6 +1450,17 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
         .zip(content_hash.as_deref())
         .is_some_and(|(prev, cur)| prev == cur);
 
+    let markdown = if include_markdown {
+        visible_page.as_ref().map(|vp| {
+            vp.to_markdown(
+                (!title.is_empty()).then_some(title.as_str()),
+                Some(&target_url),
+            )
+        })
+    } else {
+        None
+    };
+
     let output = json!({
         "url": target_url,
         "title": title,
@@ -1454,7 +1473,8 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
         "html": html_res.as_ref().and_then(|r| r.html.as_ref()),
         "visible_html": html_res.as_ref().and_then(|r| r.visible_html.as_ref()),
         "visibility": visibility,
-        "visible_page": visible_page,
+        "visible_page": if visible_only { visible_page } else { None },
+        "markdown": markdown,
         "structured_data": structured_data,
         "actions": actions,
         "captured_responses": captured_responses,
