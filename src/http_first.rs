@@ -5,11 +5,94 @@ use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use flate2::read::GzDecoder;
+use serde::{Deserialize, Serialize};
 use std::io::Read as _;
 use std::time::Duration;
 
 const MAX_HTTP_FIRST_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
+
+/// Browser fingerprint profile used by `--http-first` (both navigation headers and, when compiled
+/// with `--features tls-impersonate`, full BoringSSL JA3/JA4 TLS + HTTP/2 frame emulation).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HttpProfile {
+    /// Default browser profile (currently Chrome 139).
+    #[default]
+    Auto,
+    /// Google Chrome 139 on Windows (Chromium JA4 + HTTP/2 + `Sec-CH-UA` Client Hints).
+    Chrome,
+    /// Mozilla Firefox 139 (Firefox JA4 + HTTP/2, no `Sec-CH-UA` headers).
+    Firefox,
+    /// Apple Safari 18.5 on macOS (Safari JA4 + HTTP/2, no `Sec-CH-UA` headers).
+    Safari,
+}
+
+impl HttpProfile {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "chrome" | "chromium" => Ok(Self::Chrome),
+            "firefox" | "gecko" => Ok(Self::Firefox),
+            "safari" | "webkit" => Ok(Self::Safari),
+            other => {
+                bail!("Invalid http_profile '{other}' (expected auto, chrome, firefox, or safari)")
+            }
+        }
+    }
+
+    pub fn resolve(self) -> Self {
+        match self {
+            Self::Auto => Self::Chrome,
+            other => other,
+        }
+    }
+
+    pub fn default_user_agent(self) -> &'static str {
+        match self.resolve() {
+            Self::Chrome | Self::Auto => {
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36"
+            }
+            Self::Firefox => {
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:139.0) Gecko/20100101 Firefox/139.0"
+            }
+            Self::Safari => {
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15"
+            }
+        }
+    }
+
+    pub fn default_accept(self) -> &'static str {
+        match self.resolve() {
+            Self::Chrome | Self::Auto => {
+                "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"
+            }
+            Self::Firefox | Self::Safari => {
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+            }
+        }
+    }
+
+    pub fn client_hints_headers(self) -> &'static [(&'static str, &'static str)] {
+        match self.resolve() {
+            Self::Chrome | Self::Auto => &[
+                (
+                    "Sec-CH-UA",
+                    r#""Not;A=Brand";v="99", "Google Chrome";v="139", "Chromium";v="139""#,
+                ),
+                ("Sec-CH-UA-Mobile", "?0"),
+                ("Sec-CH-UA-Platform", r#""Windows""#),
+            ],
+            Self::Firefox | Self::Safari => &[],
+        }
+    }
+}
+
+/// Returns `true` when this binary was compiled with `--features tls-impersonate` (full BoringSSL
+/// Chrome/Firefox/Safari JA3/JA4 TLS + HTTP/2 impersonation on `--http-first`).
+pub const fn tls_impersonation_compiled() -> bool {
+    cfg!(feature = "tls-impersonate")
+}
 
 /// Result of a built-in `--http-first` probe before launching a browser tab.
 #[derive(Clone, Debug)]
@@ -62,6 +145,7 @@ pub struct ConditionalHeaders {
     pub cookie_header: Option<String>,
     pub user_agent: Option<String>,
     pub extra_headers: std::collections::BTreeMap<String, String>,
+    pub http_profile: HttpProfile,
 }
 
 /// Computes a stable 64-bit hex fingerprint over normalized visible text (and optional structured
@@ -115,8 +199,8 @@ pub fn compute_content_hash(
 }
 
 /// Fetches `url` over plain HTTP/HTTPS (validating every redirect hop for SSRF), decompresses
-/// gzip if present, handles `304 Not Modified` and `application/pdf`, and decides whether the
-/// page is already complete static HTML or should be handed straight into `goto_document`.
+/// gzip/Brotli if present, handles `304 Not Modified` and `application/pdf`, and decides whether
+/// the page is already complete static HTML or should be handed straight into `goto_document`.
 pub async fn fetch_http_first(
     url: &str,
     proxy_url: Option<String>,
@@ -145,9 +229,370 @@ fn origin_key(url: &str) -> String {
     )
 }
 
-/// Same as [`fetch_http_first`] with optional `If-None-Match` / `If-Modified-Since` headers
-/// and optional Browser → HTTP session handoff (`Cookie`, `User-Agent`, `extra_headers`).
+pub(crate) fn decode_body_encoding(wire_buf: Vec<u8>, content_encoding: &str) -> Vec<u8> {
+    let enc = content_encoding.trim().to_ascii_lowercase();
+    if enc.contains("br") {
+        let mut dec = brotli_decompressor::Decompressor::new(wire_buf.as_slice(), 4096);
+        let mut out = Vec::new();
+        if dec
+            .by_ref()
+            .take((MAX_HTTP_FIRST_BYTES + 1) as u64)
+            .read_to_end(&mut out)
+            .is_ok()
+            && out.len() <= MAX_HTTP_FIRST_BYTES
+        {
+            return out;
+        }
+        return wire_buf;
+    }
+    if enc.contains("gzip") {
+        let mut dec = GzDecoder::new(wire_buf.as_slice());
+        let mut out = Vec::new();
+        if dec
+            .by_ref()
+            .take((MAX_HTTP_FIRST_BYTES + 1) as u64)
+            .read_to_end(&mut out)
+            .is_ok()
+            && out.len() <= MAX_HTTP_FIRST_BYTES
+        {
+            return out;
+        }
+        return wire_buf;
+    }
+    wire_buf
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_http_first_response(
+    current: String,
+    status: u16,
+    content_type: &str,
+    content_encoding: &str,
+    mut clean_headers: Vec<(String, String)>,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    wire_buf: Vec<u8>,
+    force_browser: bool,
+    if_none_match: Option<String>,
+    if_modified_since: Option<String>,
+) -> Result<HttpFirstOutcome> {
+    if status == 304 {
+        return Ok(HttpFirstOutcome::NotModified {
+            final_url: current,
+            status,
+            etag: etag.or(if_none_match),
+            last_modified: last_modified.or(if_modified_since),
+        });
+    }
+
+    if !clean_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+    {
+        clean_headers.push((
+            "content-type".to_string(),
+            "text/html; charset=utf-8".to_string(),
+        ));
+    }
+
+    let encoded_bytes = wire_buf.len() as u64;
+    let raw_body = decode_body_encoding(wire_buf, content_encoding);
+
+    // Native pure-Rust PDF extraction when the response is a PDF (0 Chrome CPU!).
+    if status == 200 && (content_type.contains("application/pdf") || raw_body.starts_with(b"%PDF-"))
+    {
+        if let Ok(pdf) = crate::pdf::extract_pdf_text_from_bytes(&raw_body) {
+            let visible_page = pdf.to_visible_page();
+            return Ok(HttpFirstOutcome::StaticReady {
+                final_url: current,
+                status,
+                title: Some(format!("PDF ({} pages)", pdf.page_count)),
+                html: pdf.full_text,
+                visible_page,
+                encoded_bytes,
+                etag,
+                last_modified,
+            });
+        }
+    }
+
+    let html = String::from_utf8_lossy(&raw_body).into_owned();
+
+    if let Some(reason) = detect_http_block(status, &html) {
+        return Ok(HttpFirstOutcome::Blocked {
+            final_url: current,
+            status,
+            reason,
+        });
+    }
+    if status != 200 || (!content_type.is_empty() && !content_type.contains("html")) {
+        return Ok(HttpFirstOutcome::NeedsBrowser {
+            final_url: current,
+            headers: clean_headers,
+            body_base64: B64.encode(&raw_body),
+            encoded_bytes,
+            etag,
+            last_modified,
+        });
+    }
+
+    let (title, blocks) = extract_static_visible_blocks(&html);
+    if !force_browser && looks_like_complete_static_html(&html, &blocks) {
+        let main_blocks_count = blocks.len();
+        let visible_page = VisiblePageExtraction {
+            main_blocks: blocks,
+            overlays: Vec::new(),
+            stats: VisibleExtractionStats {
+                total_dom_elements: main_blocks_count as u64,
+                hidden_elements_skipped: 0,
+                occluded_elements_skipped: 0,
+                main_blocks_count,
+                overlays_count: 0,
+            },
+        };
+        return Ok(HttpFirstOutcome::StaticReady {
+            final_url: current,
+            status,
+            title,
+            html,
+            visible_page,
+            encoded_bytes,
+            etag,
+            last_modified,
+        });
+    }
+
+    Ok(HttpFirstOutcome::NeedsBrowser {
+        final_url: current,
+        headers: clean_headers,
+        body_base64: B64.encode(&raw_body),
+        encoded_bytes,
+        etag,
+        last_modified,
+    })
+}
+
+/// Same as [`fetch_http_first`] with optional `If-None-Match` / `If-Modified-Since` headers,
+/// Browser → HTTP session handoff (`Cookie`, `User-Agent`, `extra_headers`), and browser
+/// TLS/HTTP2 impersonation profile (`http_profile`).
 pub async fn fetch_http_first_conditional(
+    url: &str,
+    proxy_url: Option<String>,
+    allow_private_network: bool,
+    timeout_ms: u64,
+    force_browser: bool,
+    cond: ConditionalHeaders,
+) -> Result<HttpFirstOutcome> {
+    #[cfg(feature = "tls-impersonate")]
+    {
+        fetch_http_first_wreq(
+            url,
+            proxy_url,
+            allow_private_network,
+            timeout_ms,
+            force_browser,
+            cond,
+        )
+        .await
+    }
+    #[cfg(not(feature = "tls-impersonate"))]
+    {
+        fetch_http_first_ureq(
+            url,
+            proxy_url,
+            allow_private_network,
+            timeout_ms,
+            force_browser,
+            cond,
+        )
+        .await
+    }
+}
+
+#[cfg(feature = "tls-impersonate")]
+async fn fetch_http_first_wreq(
+    url: &str,
+    proxy_url: Option<String>,
+    allow_private_network: bool,
+    timeout_ms: u64,
+    force_browser: bool,
+    cond: ConditionalHeaders,
+) -> Result<HttpFirstOutcome> {
+    use wreq_util::Emulation;
+
+    let initial = url.to_string();
+    let initial_origin = origin_key(&initial);
+    let timeout = Duration::from_millis(timeout_ms.clamp(2_000, 60_000));
+    let resolve_dns = proxy_url.is_none();
+    let profile = cond.http_profile.resolve();
+    let emulation = match profile {
+        HttpProfile::Chrome | HttpProfile::Auto => Emulation::Chrome139,
+        HttpProfile::Firefox => Emulation::Firefox139,
+        HttpProfile::Safari => Emulation::Safari18_5,
+    };
+
+    let mut builder = wreq::Client::builder()
+        .emulation(emulation)
+        .redirect(wreq::redirect::Policy::none())
+        .timeout(timeout);
+    if let Some(ref p) = proxy_url {
+        let proxy = wreq::Proxy::all(p).with_context(|| format!("invalid proxy URL: {p}"))?;
+        builder = builder.proxy(proxy);
+    }
+    let client = builder
+        .build()
+        .context("Failed building TLS-impersonating HTTP client")?;
+
+    let explicit_ua = cond
+        .user_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut current = initial;
+    for hop in 0..=MAX_REDIRECTS {
+        crate::security::validate_navigation_url_async(
+            &current,
+            allow_private_network,
+            resolve_dns,
+        )
+        .await?;
+        let same_origin = origin_key(&current) == initial_origin;
+        let mut req = client
+            .get(&current)
+            .header("Accept", profile.default_accept())
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Accept-Encoding", "gzip, br")
+            .header("Upgrade-Insecure-Requests", "1")
+            .header("Sec-Fetch-Dest", "document")
+            .header("Sec-Fetch-Mode", "navigate")
+            .header("Sec-Fetch-Site", "none")
+            .header("Sec-Fetch-User", "?1");
+        if let Some(ua) = explicit_ua {
+            req = req.header("User-Agent", ua);
+        }
+        if let Some(ref etag) = cond.if_none_match {
+            if !etag.trim().is_empty() {
+                req = req.header("If-None-Match", etag.trim());
+            }
+        }
+        if let Some(ref ims) = cond.if_modified_since {
+            if !ims.trim().is_empty() {
+                req = req.header("If-Modified-Since", ims.trim());
+            }
+        }
+        if same_origin {
+            if let Some(ref cookie) = cond.cookie_header {
+                if !cookie.trim().is_empty() {
+                    req = req.header("Cookie", cookie.trim());
+                }
+            }
+        }
+        for (k, v) in &cond.extra_headers {
+            let kt = k.trim();
+            if kt.is_empty() {
+                continue;
+            }
+            if !same_origin
+                && (kt.eq_ignore_ascii_case("authorization") || kt.eq_ignore_ascii_case("cookie"))
+            {
+                continue;
+            }
+            req = req.header(kt, v);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("HTTP-first GET failed for {current}"))?;
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop >= MAX_REDIRECTS {
+                bail!("HTTP-first GET exceeded {MAX_REDIRECTS} redirects from {current}");
+            }
+            let loc = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .context("HTTP-first redirect missing Location header")?;
+            current = crate::security::resolve_http_redirect_url(&current, loc)?;
+            continue;
+        }
+
+        let mut content_encoding = String::new();
+        let mut content_type = String::new();
+        let mut etag: Option<String> = None;
+        let mut last_modified: Option<String> = None;
+        let mut clean_headers: Vec<(String, String)> = Vec::new();
+        for (k, v) in resp.headers().iter() {
+            let name = k.as_str();
+            let Ok(val) = v.to_str() else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if lower == "content-encoding" {
+                content_encoding = val.to_ascii_lowercase();
+            }
+            if lower == "content-type" {
+                content_type = val.to_ascii_lowercase();
+            }
+            if lower == "etag" {
+                etag = Some(val.to_string());
+            }
+            if lower == "last-modified" {
+                last_modified = Some(val.to_string());
+            }
+            if matches!(
+                lower.as_str(),
+                "content-length" | "content-encoding" | "transfer-encoding" | "connection"
+            ) {
+                continue;
+            }
+            clean_headers.push((name.to_string(), val.to_string()));
+        }
+
+        if status == 304 {
+            return classify_http_first_response(
+                current,
+                status,
+                &content_type,
+                &content_encoding,
+                clean_headers,
+                etag,
+                last_modified,
+                Vec::new(),
+                force_browser,
+                cond.if_none_match,
+                cond.if_modified_since,
+            );
+        }
+
+        let bytes = resp
+            .bytes()
+            .await
+            .with_context(|| format!("Failed reading HTTP-first body for {current}"))?;
+        if bytes.len() > MAX_HTTP_FIRST_BYTES {
+            bail!("HTTP-first response exceeds 8 MiB limit");
+        }
+        return classify_http_first_response(
+            current,
+            status,
+            &content_type,
+            &content_encoding,
+            clean_headers,
+            etag,
+            last_modified,
+            bytes.to_vec(),
+            force_browser,
+            cond.if_none_match,
+            cond.if_modified_since,
+        );
+    }
+    bail!("HTTP-first redirect loop")
+}
+
+#[cfg(not(feature = "tls-impersonate"))]
+async fn fetch_http_first_ureq(
     url: &str,
     proxy_url: Option<String>,
     allow_private_network: bool,
@@ -166,8 +611,8 @@ pub async fn fetch_http_first_conditional(
             .max_redirects(0)
             .tls_config(
                 ureq::tls::TlsConfig::builder()
-                    .provider(ureq::tls::TlsProvider::NativeTls)
-                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .provider(ureq::tls::TlsProvider::Rustls)
+                    .root_certs(ureq::tls::RootCerts::WebPki)
                     .build(),
             );
         if let Some(ref p) = proxy_url {
@@ -176,12 +621,13 @@ pub async fn fetch_http_first_conditional(
         }
         let agent: ureq::Agent = builder.build().into();
 
+        let profile = cond.http_profile.resolve();
         let ua = cond
             .user_agent
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+            .unwrap_or_else(|| profile.default_user_agent());
 
         let mut current = initial;
         for hop in 0..=MAX_REDIRECTS {
@@ -194,17 +640,17 @@ pub async fn fetch_http_first_conditional(
             let mut req = agent
                 .get(&current)
                 .header("User-Agent", ua)
-                .header(
-                    "Accept",
-                    "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf;q=0.8,*/*;q=0.7",
-                )
+                .header("Accept", profile.default_accept())
                 .header("Accept-Language", "en-US,en;q=0.9")
-                .header("Accept-Encoding", "gzip")
+                .header("Accept-Encoding", "gzip, br")
                 .header("Upgrade-Insecure-Requests", "1")
                 .header("Sec-Fetch-Dest", "document")
                 .header("Sec-Fetch-Mode", "navigate")
                 .header("Sec-Fetch-Site", "none")
                 .header("Sec-Fetch-User", "?1");
+            for &(hk, hv) in profile.client_hints_headers() {
+                req = req.header(hk, hv);
+            }
             if let Some(ref etag) = cond.if_none_match {
                 if !etag.trim().is_empty() {
                     req = req.header("If-None-Match", etag.trim());
@@ -254,7 +700,7 @@ pub async fn fetch_http_first_conditional(
                 continue;
             }
 
-            let mut is_gzip = false;
+            let mut content_encoding = String::new();
             let mut content_type = String::new();
             let mut etag: Option<String> = None;
             let mut last_modified: Option<String> = None;
@@ -265,8 +711,8 @@ pub async fn fetch_http_first_conditional(
                     continue;
                 };
                 let lower = name.to_ascii_lowercase();
-                if lower == "content-encoding" && val.to_ascii_lowercase().contains("gzip") {
-                    is_gzip = true;
+                if lower == "content-encoding" {
+                    content_encoding = val.to_ascii_lowercase();
                 }
                 if lower == "content-type" {
                     content_type = val.to_ascii_lowercase();
@@ -286,121 +732,30 @@ pub async fn fetch_http_first_conditional(
                 clean_headers.push((name.to_string(), val.to_string()));
             }
 
-            if status == 304 {
-                return Ok(HttpFirstOutcome::NotModified {
-                    final_url: current,
-                    status,
-                    etag: etag.or(cond.if_none_match),
-                    last_modified: last_modified.or(cond.if_modified_since),
-                });
-            }
-
-            if !clean_headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-            {
-                clean_headers.push((
-                    "content-type".to_string(),
-                    "text/html; charset=utf-8".to_string(),
-                ));
-            }
-
             let mut wire_buf = Vec::new();
-            resp.body_mut()
-                .as_reader()
-                .take((MAX_HTTP_FIRST_BYTES + 1) as u64)
-                .read_to_end(&mut wire_buf)?;
-            if wire_buf.len() > MAX_HTTP_FIRST_BYTES {
-                bail!("HTTP-first response exceeds 8 MiB limit");
-            }
-            let encoded_bytes = wire_buf.len() as u64;
-
-            let raw_body = if is_gzip {
-                let mut dec = GzDecoder::new(wire_buf.as_slice());
-                let mut out = Vec::new();
-                if dec.read_to_end(&mut out).is_ok() {
-                    out
-                } else {
-                    wire_buf
-                }
-            } else {
-                wire_buf
-            };
-
-            // Native pure-Rust PDF extraction when the response is a PDF (0 Chrome CPU!).
-            if status == 200
-                && (content_type.contains("application/pdf")
-                    || raw_body.starts_with(b"%PDF-"))
-            {
-                if let Ok(pdf) = crate::pdf::extract_pdf_text_from_bytes(&raw_body) {
-                    let visible_page = pdf.to_visible_page();
-                    return Ok(HttpFirstOutcome::StaticReady {
-                        final_url: current,
-                        status,
-                        title: Some(format!("PDF ({} pages)", pdf.page_count)),
-                        html: pdf.full_text,
-                        visible_page,
-                        encoded_bytes,
-                        etag,
-                        last_modified,
-                    });
+            if status != 304 {
+                resp.body_mut()
+                    .as_reader()
+                    .take((MAX_HTTP_FIRST_BYTES + 1) as u64)
+                    .read_to_end(&mut wire_buf)?;
+                if wire_buf.len() > MAX_HTTP_FIRST_BYTES {
+                    bail!("HTTP-first response exceeds 8 MiB limit");
                 }
             }
 
-            let html = String::from_utf8_lossy(&raw_body).into_owned();
-
-            if let Some(reason) = detect_http_block(status, &html) {
-                return Ok(HttpFirstOutcome::Blocked {
-                    final_url: current,
-                    status,
-                    reason,
-                });
-            }
-            if status != 200 || (!content_type.is_empty() && !content_type.contains("html")) {
-                return Ok(HttpFirstOutcome::NeedsBrowser {
-                    final_url: current,
-                    headers: clean_headers,
-                    body_base64: B64.encode(&raw_body),
-                    encoded_bytes,
-                    etag,
-                    last_modified,
-                });
-            }
-
-            let (title, blocks) = extract_static_visible_blocks(&html);
-            if !force_browser && looks_like_complete_static_html(&html, &blocks) {
-                let main_blocks_count = blocks.len();
-                let visible_page = VisiblePageExtraction {
-                    main_blocks: blocks,
-                    overlays: Vec::new(),
-                    stats: VisibleExtractionStats {
-                        total_dom_elements: main_blocks_count as u64,
-                        hidden_elements_skipped: 0,
-                        occluded_elements_skipped: 0,
-                        main_blocks_count,
-                        overlays_count: 0,
-                    },
-                };
-                return Ok(HttpFirstOutcome::StaticReady {
-                    final_url: current,
-                    status,
-                    title,
-                    html,
-                    visible_page,
-                    encoded_bytes,
-                    etag,
-                    last_modified,
-                });
-            }
-
-            return Ok(HttpFirstOutcome::NeedsBrowser {
-                final_url: current,
-                headers: clean_headers,
-                body_base64: B64.encode(&raw_body),
-                encoded_bytes,
+            return classify_http_first_response(
+                current,
+                status,
+                &content_type,
+                &content_encoding,
+                clean_headers,
                 etag,
                 last_modified,
-            });
+                wire_buf,
+                force_browser,
+                cond.if_none_match,
+                cond.if_modified_since,
+            );
         }
         bail!("HTTP-first redirect loop")
     })
@@ -662,5 +1017,29 @@ mod tests {
         let spa = "<!DOCTYPE html><html><head><title>App</title></head><body><div id=\"root\"></div><script src=\"/bundle.js\"></script></body></html>";
         let (_, spa_blocks) = extract_static_visible_blocks(spa);
         assert!(!looks_like_complete_static_html(spa, &spa_blocks));
+    }
+
+    #[test]
+    fn http_profile_headers_and_brotli_decoding() {
+        assert_eq!(HttpProfile::parse("chrome").unwrap(), HttpProfile::Chrome);
+        assert_eq!(HttpProfile::parse("firefox").unwrap(), HttpProfile::Firefox);
+        assert_eq!(HttpProfile::parse("safari").unwrap(), HttpProfile::Safari);
+        assert_eq!(HttpProfile::parse("auto").unwrap(), HttpProfile::Auto);
+        assert!(HttpProfile::parse("invalid").is_err());
+
+        // Chrome sends Sec-CH-UA client hints; Firefox and Safari do not.
+        assert!(!HttpProfile::Chrome.client_hints_headers().is_empty());
+        assert!(HttpProfile::Firefox.client_hints_headers().is_empty());
+        assert!(HttpProfile::Safari.client_hints_headers().is_empty());
+
+        // Valid Brotli stream for "hello brotli" (RFC 7932 uncompressed meta-block).
+        let br_bytes = [
+            0xb0, 0x00, 0x10, b'h', b'e', b'l', b'l', b'o', b' ', b'b', b'r', b'o', b't', b'l',
+            b'i', 0x03,
+        ];
+        assert_eq!(
+            decode_body_encoding(br_bytes.to_vec(), "br"),
+            b"hello brotli"
+        );
     }
 }

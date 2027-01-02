@@ -29,6 +29,7 @@ export interface CrawlRequest {
   force_dynamic?: Record<string, unknown>;
   bandwidth_saver?: boolean;
   http_first?: boolean;
+  http_profile?: "auto" | "chrome" | "firefox" | "safari";
   if_none_match?: string;
   if_modified_since?: string;
   previous_content_hash?: string;

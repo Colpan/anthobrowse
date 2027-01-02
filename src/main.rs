@@ -723,6 +723,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     let mut extract_structured = false;
     let mut include_cross_origin_iframes = true;
     let mut http_first = false;
+    let mut http_profile = anthobrowse::HttpProfile::Auto;
     let mut include_actions = false;
     let mut include_html = false;
     let mut include_visible_html = false;
@@ -879,6 +880,10 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
                 i += 1;
             }
             "--http-first" => http_first = true,
+            "--http-profile" if i + 1 < args.len() => {
+                http_profile = anthobrowse::HttpProfile::parse(&args[i + 1])?;
+                i += 1;
+            }
             "--no-cross-origin-iframes" => include_cross_origin_iframes = false,
             "--headed" => headed = true,
             "--display" if i + 1 < args.len() => {
@@ -923,6 +928,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
             cookie_header,
             user_agent: None,
             extra_headers: extra_headers.clone(),
+            http_profile,
         };
         if let Ok(outcome) = anthobrowse::fetch_http_first_conditional(
             &target_url,

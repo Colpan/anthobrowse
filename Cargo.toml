@@ -12,6 +12,7 @@ categories = ["web-programming::http-client", "command-line-utilities"]
 [features]
 default = []
 decision = []
+tls-impersonate = ["dep:wreq", "dep:wreq-util"]
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
@@ -21,11 +22,14 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+brotli-decompressor = "6.4"
 png = "0.17"
 jpeg-encoder = "0.6"
 anyhow = "1"
 zune-jpeg = "0.5.15"
-ureq = { version = "3.6.0", default-features = false, features = ["native-tls"] }
+ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
+wreq = { version = "6.0.0-rc.31", optional = true, default-features = false, features = ["webpki-roots", "tokio-rt", "socks", "prefix-symbols"] }
+wreq-util = { version = "3.0.0-rc.14", optional = true, default-features = false, features = ["emulation"] }
 
 [profile.release]
 opt-level = 2

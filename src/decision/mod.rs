@@ -397,8 +397,8 @@ pub(crate) fn make_ureq_agent(
         .max_redirects(max_redirects)
         .tls_config(
             ureq::tls::TlsConfig::builder()
-                .provider(ureq::tls::TlsProvider::NativeTls)
-                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .provider(ureq::tls::TlsProvider::Rustls)
+                .root_certs(ureq::tls::RootCerts::WebPki)
                 .build(),
         );
     if let Some(p) = proxy_url {
