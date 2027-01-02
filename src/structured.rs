@@ -530,14 +530,50 @@ pub fn reconcile_embedded_with_visible(
         }
     }
 
-    // Build a normalized corpus of all embedded values for the reverse check (visible_only).
-    let mut embedded_corpus = String::with_capacity(4096);
-    for (_, _, v) in &raw_leaves {
-        if embedded_corpus.len() < 128 * 1024 {
-            embedded_corpus.push(' ');
-            embedded_corpus.push_str(&normalize_for_match(v));
+    // Precompute whitespace-free visible text once (O(M) instead of O(N*M) inside the leaf loop).
+    let compact_visible: String = norm_visible
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+
+    // Collect high-signal visible lines up front so we only build `embedded_corpus` when needed.
+    let candidate_visible_lines: Vec<(&str, String)> = if raw_leaves.is_empty() {
+        Vec::new()
+    } else {
+        let mut seen_hl = std::collections::HashSet::<String>::new();
+        let mut out = Vec::new();
+        for raw_line in visible_text.lines() {
+            let line = raw_line.trim();
+            if line.len() < 8 || line.len() > 220 {
+                continue;
+            }
+            if !is_high_signal_visible_line(line, &goal_tokens) {
+                continue;
+            }
+            let norm_line = normalize_for_match(line);
+            if norm_line.len() < 6 || !seen_hl.insert(norm_line.clone()) {
+                continue;
+            }
+            out.push((line, norm_line));
+            if out.len() >= 24 {
+                break;
+            }
         }
-    }
+        out
+    };
+
+    let embedded_corpus = if candidate_visible_lines.is_empty() {
+        String::new()
+    } else {
+        let mut corpus = String::with_capacity(4096);
+        for (_, _, v) in &raw_leaves {
+            if corpus.len() < 128 * 1024 {
+                corpus.push(' ');
+                corpus.push_str(&normalize_for_match(v));
+            }
+        }
+        corpus
+    };
 
     let mut scored: Vec<EmbeddedFact> = Vec::new();
     let mut seen_norm_values = std::collections::HashSet::<String>::new();
@@ -556,7 +592,8 @@ pub fn reconcile_embedded_with_visible(
             continue;
         }
 
-        let is_vis = value_present_in_visible(&norm_val, &norm_visible, &visible_tokens);
+        let is_vis =
+            value_present_in_visible(&norm_val, &norm_visible, &compact_visible, &visible_tokens);
         let visibility = if is_vis {
             FactVisibility::VerifiedVisible
         } else {
@@ -601,21 +638,8 @@ pub fn reconcile_embedded_with_visible(
     // Reverse check: find high-signal visible UI lines absent from embedded JSON.
     let mut visible_only_highlights = Vec::new();
     if !embedded_corpus.is_empty() {
-        let mut seen_hl = std::collections::HashSet::<String>::new();
-        for raw_line in visible_text.lines() {
-            let line = raw_line.trim();
-            if line.len() < 8 || line.len() > 220 {
-                continue;
-            }
-            if !is_high_signal_visible_line(line, &goal_tokens) {
-                continue;
-            }
-            let norm_line = normalize_for_match(line);
-            if norm_line.len() < 6 || !seen_hl.insert(norm_line.clone()) {
-                continue;
-            }
+        for (line, norm_line) in candidate_visible_lines {
             if !embedded_corpus.contains(&norm_line) {
-                // Also check if a salient money/percent token on this line is missing from embedded.
                 visible_only_highlights.push(line.to_string());
                 if visible_only_highlights.len() >= 12 {
                     break;
@@ -992,20 +1016,26 @@ fn normalize_for_match(s: &str) -> String {
 fn value_present_in_visible(
     norm_val: &str,
     norm_visible: &str,
+    compact_visible: &str,
     visible_tokens: &std::collections::HashSet<&str>,
 ) -> bool {
     if norm_visible.contains(norm_val) {
         return true;
     }
-    // Currency/comma-tolerant numeric check (e.g. "2150" matching "$2,150" -> "$2 150" or "2150").
-    if norm_val.chars().all(|c| c.is_ascii_digit()) && norm_val.len() >= 3 {
-        let compact_vis: String = norm_visible
-            .chars()
-            .filter(|c| !c.is_ascii_whitespace())
-            .collect();
-        if compact_vis.contains(norm_val) {
-            return true;
-        }
+    // Currency/comma/decimal-tolerant numeric check (e.g. "2150", "2150.00", "$2,150.00" matching "$2,150").
+    let stripped_dec = norm_val.strip_suffix(" 00").unwrap_or(norm_val);
+    let compact_digits: String = stripped_dec
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    let is_numeric_or_currency = stripped_dec
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, ' ' | '$' | '€' | '£'));
+    if is_numeric_or_currency
+        && compact_digits.len() >= 3
+        && compact_visible.contains(&compact_digits)
+    {
+        return true;
     }
     // Token-overlap check for multi-word phrases (>= 4 significant tokens, >= 75% match).
     let words: Vec<&str> = norm_val
@@ -1153,5 +1183,32 @@ mod tests {
         let prompt = rec.to_prompt_block(2000);
         assert!(prompt.contains("# non_visible_embedded_data"));
         assert!(prompt.contains("1 Month Free"));
+    }
+
+    #[test]
+    fn reconciliation_normalizes_trailing_zero_decimals() {
+        let html = r#"<!doctype html>
+        <html><head>
+          <script type="application/ld+json">{"@type":"Offer","price":"2150.00","deposit":"$500.00","adminFee":"150.50"}</script>
+        </head><body></body></html>"#;
+        let structured = extract_structured_from_html(html);
+        let visible = "2BR Apartment — $2,150/mo, Security Deposit $500, Admin Fee $150.50";
+        let rec =
+            reconcile_embedded_with_visible(&structured, &[], visible, Some("rent price"), 16);
+        assert!(
+            rec.verified_visible.iter().any(|f| f.value == "2150.00"),
+            "expected 2150.00 to match $2,150, got {:?}",
+            rec
+        );
+        assert!(
+            rec.verified_visible.iter().any(|f| f.value == "$500.00"),
+            "expected $500.00 to match $500, got {:?}",
+            rec
+        );
+        assert!(
+            rec.verified_visible.iter().any(|f| f.value == "150.50"),
+            "expected 150.50 to match $150.50, got {:?}",
+            rec
+        );
     }
 }

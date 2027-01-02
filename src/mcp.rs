@@ -105,6 +105,7 @@ pub fn mcp_tools_schema() -> Value {
                 "properties": {
                     "url": { "type": "string", "description": "Target HTTP(S) URL to crawl." },
                     "markdown": { "type": "boolean", "default": true, "description": "Return clean, visibility-filtered Markdown." },
+                    "main_content_only": { "type": "boolean", "default": false, "description": "Skip <nav>, <footer>, <aside>, and navigation/complementary landmark boilerplate while preserving <main>/<article> and active overlays." },
                     "visible_only": { "type": "boolean", "default": false, "description": "Include raw main_blocks/overlays JSON alongside Markdown." },
                     "actions": { "type": "boolean", "default": false, "description": "Include compact @a_NNN interactive action handles (buttons, links, tabs, inputs, PDFs)." },
                     "extract_structured": { "type": "boolean", "default": true, "description": "Extract JSON-LD, OpenGraph, canonical, and __NEXT_DATA__." },
@@ -142,7 +143,8 @@ pub fn mcp_tools_schema() -> Value {
                     "force_dynamic": { "type": "boolean", "default": true, "description": "Trigger lazy-load scroll, deferred timers, and cookie dismissal on load." },
                     "dismiss_cookies": { "type": "boolean", "default": true },
                     "max_actions": { "type": "integer", "default": 60, "description": "Maximum number of @a_NNN handles to include in the observation." },
-                    "allow_private_network": { "type": "boolean", "default": false, "description": "Allow localhost/RFC1918 URLs (default false for SSRF safety)." }
+                    "allow_private_network": { "type": "boolean", "default": false, "description": "Allow localhost/RFC1918 URLs (default false for SSRF safety)." },
+                    "capture_url_patterns": { "type": "array", "items": { "type": "string" }, "description": "Optional wildcard URL patterns (e.g. ['*api*', '*pricing*']) to capture background XHR/Fetch JSON responses into embedded reconciliation." }
                 },
                 "required": ["url"]
             }
@@ -376,8 +378,7 @@ async fn observe_live_session(
     session_id: &str,
     max_actions: usize,
 ) -> Result<(String, ActionSnapshot)> {
-    let url_fut = session.evaluate("location.href");
-    let title_fut = session.evaluate("document.title");
+    // 3 pipelined CDP calls + local XHR drain (snapshot already provides url + title).
     let vis_fut = session.extract_visible(VisibleExtractOptions::default());
     let struct_fut = session.extract_structured();
     let probe_opts = ActionProbeOptions {
@@ -385,32 +386,39 @@ async fn observe_live_session(
         ..Default::default()
     };
     let act_fut = session.probe_actions(&probe_opts);
-    let (url_res, title_res, vis_res, struct_res, act_res) =
-        tokio::join!(url_fut, title_fut, vis_fut, struct_fut, act_fut);
-    let cur_url = url_res
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default();
-    let title = title_res
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .filter(|s| !s.trim().is_empty());
+    let xhr_fut = session.take_captured_responses();
+    let (vis_res, struct_res, act_res, xhr_res) =
+        tokio::join!(vis_fut, struct_fut, act_fut, xhr_fut);
     let vis = vis_res?;
     let snapshot = act_res?;
+    let cur_url = snapshot.url.clone();
+    let title = (!snapshot.title.trim().is_empty()).then(|| snapshot.title.clone());
     let md = vis.to_markdown(title.as_deref(), Some(&cur_url));
     let actions_md = format_compact_actions(&snapshot, max_actions);
-    let rec_md = struct_res
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            crate::structured::reconcile_embedded_with_visible(&s, &[], &md, None, 15)
-                .to_markdown_section(15)
+    let captured_xhr = xhr_res.unwrap_or_default();
+    let xhr_pairs: Vec<(String, String)> = captured_xhr
+        .iter()
+        .filter_map(|r| {
+            r.body_text
+                .as_ref()
+                .map(|b| (r.url.clone(), b.clone()))
+                .or_else(|| r.json.as_ref().map(|j| (r.url.clone(), j.to_string())))
         })
-        .unwrap_or_default();
+        .collect();
+    let structured = struct_res.ok().unwrap_or_default();
+    let rec_md = if !structured.is_empty() || !xhr_pairs.is_empty() {
+        crate::structured::reconcile_embedded_with_visible(&structured, &xhr_pairs, &md, None, 15)
+            .to_markdown_section(15)
+    } else {
+        String::new()
+    };
 
     let mut rendered = format!("session_id: {session_id}\nurl: {cur_url}\n");
     if let Some(ref t) = title {
         rendered.push_str(&format!("title: {t}\n"));
+    }
+    if !captured_xhr.is_empty() {
+        rendered.push_str(&format!("captured_xhr: {}\n", captured_xhr.len()));
     }
     rendered.push_str("\n---\n\n");
     rendered.push_str(&md);
@@ -466,6 +474,10 @@ async fn dispatch_tool_call(
                 .get("visible_only")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let main_content_only = args
+                .get("main_content_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let want_actions = args
                 .get("actions")
                 .and_then(Value::as_bool)
@@ -493,7 +505,12 @@ async fn dispatch_tool_call(
 
             let req = DaemonCrawlRequest {
                 url,
-                extract_visible: visible_only.then(VisibleExtractOptions::default),
+                extract_visible: (visible_only || main_content_only).then(|| {
+                    VisibleExtractOptions {
+                        main_content_only,
+                        ..Default::default()
+                    }
+                }),
                 extract_markdown: want_markdown,
                 probe_actions: want_actions.then(ActionProbeOptions::default),
                 extract_structured,
@@ -593,6 +610,16 @@ async fn dispatch_tool_call(
                 .map(UpstreamProxy::parse)
                 .transpose()?;
 
+            let capture_url_patterns: Vec<String> = args
+                .get("capture_url_patterns")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+
             let engine = get_or_launch_engine(cfg, engine_cell).await?;
             let opts = SessionOptions {
                 proxy,
@@ -608,6 +635,7 @@ async fn dispatch_tool_call(
                 block_social_and_widgets: cfg.default_bandwidth_saver,
                 stub_blocked_resources: cfg.default_bandwidth_saver,
                 use_shared_cache: cfg.default_bandwidth_saver,
+                capture_url_patterns,
                 ..Default::default()
             };
             let session = engine.new_session(opts).await?;
@@ -964,7 +992,17 @@ async fn dispatch_tool_call(
                 .map(|v| v as usize)
                 .unwrap_or(1);
 
-            let backend = crate::decision::build_backend_from_env(None, None, None, None)?;
+            let backend = {
+                static BACKEND: std::sync::OnceLock<Arc<dyn crate::decision::DecisionBackend>> =
+                    std::sync::OnceLock::new();
+                if let Some(b) = BACKEND.get() {
+                    Arc::clone(b)
+                } else {
+                    let fresh = crate::decision::build_backend_from_env(None, None, None, None)?;
+                    let _ = BACKEND.set(Arc::clone(&fresh));
+                    fresh
+                }
+            };
             let engine = get_or_launch_engine(cfg, engine_cell).await?;
             let opts = crate::decision::InvestigationOptions {
                 max_steps,
@@ -972,7 +1010,7 @@ async fn dispatch_tool_call(
                 ..Default::default()
             };
             let report =
-                crate::decision::investigate_url(&engine, &backend, url, goal, &opts).await;
+                crate::decision::investigate_url(&engine, backend.as_ref(), url, goal, &opts).await;
             let text = serde_json::to_string_pretty(&report)?;
             Ok(json!({
                 "content": [{ "type": "text", "text": text }]
@@ -1074,146 +1112,198 @@ pub async fn run_mcp_http(
         let expected_token = expected_token.clone();
 
         tokio::spawn(async move {
+            let _ = stream.set_nodelay(true);
             let mut buf = Vec::with_capacity(4096);
             let mut tmp = [0u8; 4096];
-            let header_end = loop {
-                match stream.read(&mut tmp).await {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => {
-                        buf.extend_from_slice(&tmp[..n]);
-                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break pos + 4;
+
+            loop {
+                let header_end = loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    if buf.len() > 64 * 1024 {
+                        let _ = write_mcp_http_response(
+                            &mut stream,
+                            "431 Request Header Fields Too Large",
+                            "application/json",
+                            br#"{"error":"headers too large"}"#,
+                            false,
+                        )
+                        .await;
+                        return;
+                    }
+                    match tokio::time::timeout(Duration::from_secs(30), stream.read(&mut tmp)).await
+                    {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                        Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                };
+
+                let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                let mut lines = header_str.lines();
+                let request_line = lines.next().unwrap_or("");
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("/");
+                let version = parts.next().unwrap_or("HTTP/1.1");
+
+                let mut content_length = 0usize;
+                let mut auth_header: Option<String> = None;
+                let mut conn_header = String::new();
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        let kl = k.trim().to_ascii_lowercase();
+                        if kl == "content-length" {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        } else if kl == "authorization" {
+                            auth_header = Some(v.trim().to_string());
+                        } else if kl == "connection" {
+                            conn_header = v.trim().to_ascii_lowercase();
                         }
-                        if buf.len() > 64 * 1024 {
-                            let _ = write_mcp_http_response(
+                    }
+                }
+
+                let keep_alive = if version.eq_ignore_ascii_case("HTTP/1.0") {
+                    conn_header.contains("keep-alive")
+                } else {
+                    !conn_header.contains("close")
+                };
+
+                if content_length > 8 * 1024 * 1024 {
+                    let _ = write_mcp_http_response(
+                        &mut stream,
+                        "413 Payload Too Large",
+                        "application/json",
+                        br#"{"error":"payload too large"}"#,
+                        false,
+                    )
+                    .await;
+                    return;
+                }
+
+                while buf.len().saturating_sub(header_end) < content_length {
+                    match tokio::time::timeout(Duration::from_secs(30), stream.read(&mut tmp)).await
+                    {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                        Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+
+                let body = buf[header_end..header_end + content_length].to_vec();
+                buf.drain(..header_end + content_length);
+
+                if method == "GET" && (path == "/health" || path == "/healthz") {
+                    if write_mcp_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        br#"{"ok":true,"transport":"mcp-http"}"#,
+                        keep_alive,
+                    )
+                    .await
+                    .is_err()
+                        || !keep_alive
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
+                if let Some(ref expected) = expected_token {
+                    let provided = auth_header
+                        .as_deref()
+                        .and_then(|h| {
+                            h.strip_prefix("Bearer ")
+                                .or_else(|| h.strip_prefix("bearer "))
+                        })
+                        .unwrap_or("");
+                    if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+                        let _ = write_mcp_http_response(
+                            &mut stream,
+                            "401 Unauthorized",
+                            "application/json",
+                            br#"{"error":"unauthorized"}"#,
+                            keep_alive,
+                        )
+                        .await;
+                        if !keep_alive {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+
+                if method != "POST" || (path != "/mcp" && path != "/") {
+                    if write_mcp_http_response(
+                        &mut stream,
+                        "404 Not Found",
+                        "application/json",
+                        br#"{"error":"use POST /mcp or GET /health"}"#,
+                        keep_alive,
+                    )
+                    .await
+                    .is_err()
+                        || !keep_alive
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
+                let msg: Value = match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let err_json = json!({
+                            "jsonrpc": "2.0",
+                            "id": null,
+                            "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                        });
+                        let bytes = serde_json::to_vec(&err_json).unwrap_or_default();
+                        if write_mcp_http_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "application/json",
+                            &bytes,
+                            keep_alive,
+                        )
+                        .await
+                        .is_err()
+                            || !keep_alive
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+
+                let write_res =
+                    match handle_mcp_request_with_sessions(msg, &cfg, &engine_cell, &session_pool)
+                        .await
+                    {
+                        Some(reply) => {
+                            let bytes = serde_json::to_vec(&reply).unwrap_or_default();
+                            write_mcp_http_response(
                                 &mut stream,
-                                "431 Request Header Fields Too Large",
+                                "200 OK",
                                 "application/json",
-                                br#"{"error":"headers too large"}"#,
+                                &bytes,
+                                keep_alive,
                             )
-                            .await;
-                            return;
+                            .await
                         }
-                    }
-                }
-            };
-
-            let header_str = String::from_utf8_lossy(&buf[..header_end]);
-            let mut lines = header_str.lines();
-            let request_line = lines.next().unwrap_or("");
-            let mut parts = request_line.split_whitespace();
-            let method = parts.next().unwrap_or("");
-            let path = parts.next().unwrap_or("/");
-
-            let mut content_length = 0usize;
-            let mut auth_header: Option<String> = None;
-            for line in lines {
-                if let Some((k, v)) = line.split_once(':') {
-                    let kl = k.trim().to_ascii_lowercase();
-                    if kl == "content-length" {
-                        content_length = v.trim().parse().unwrap_or(0);
-                    } else if kl == "authorization" {
-                        auth_header = Some(v.trim().to_string());
-                    }
-                }
-            }
-
-            if method == "GET" && (path == "/health" || path == "/healthz") {
-                let _ = write_mcp_http_response(
-                    &mut stream,
-                    "200 OK",
-                    "application/json",
-                    br#"{"ok":true,"transport":"mcp-http"}"#,
-                )
-                .await;
-                return;
-            }
-
-            if let Some(ref expected) = expected_token {
-                let provided = auth_header
-                    .as_deref()
-                    .and_then(|h| {
-                        h.strip_prefix("Bearer ")
-                            .or_else(|| h.strip_prefix("bearer "))
-                    })
-                    .unwrap_or("");
-                if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
-                    let _ = write_mcp_http_response(
-                        &mut stream,
-                        "401 Unauthorized",
-                        "application/json",
-                        br#"{"error":"unauthorized"}"#,
-                    )
-                    .await;
-                    return;
-                }
-            }
-
-            if method != "POST" || (path != "/mcp" && path != "/") {
-                let _ = write_mcp_http_response(
-                    &mut stream,
-                    "404 Not Found",
-                    "application/json",
-                    br#"{"error":"use POST /mcp or GET /health"}"#,
-                )
-                .await;
-                return;
-            }
-
-            if content_length > 8 * 1024 * 1024 {
-                let _ = write_mcp_http_response(
-                    &mut stream,
-                    "413 Payload Too Large",
-                    "application/json",
-                    br#"{"error":"payload too large"}"#,
-                )
-                .await;
-                return;
-            }
-
-            while buf.len().saturating_sub(header_end) < content_length {
-                match stream.read(&mut tmp).await {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                }
-            }
-
-            let body = &buf[header_end..header_end + content_length];
-            let msg: Value = match serde_json::from_slice(body) {
-                Ok(v) => v,
-                Err(e) => {
-                    let err_json = json!({
-                        "jsonrpc": "2.0",
-                        "id": null,
-                        "error": { "code": -32700, "message": format!("Parse error: {e}") }
-                    });
-                    let bytes = serde_json::to_vec(&err_json).unwrap_or_default();
-                    let _ = write_mcp_http_response(
-                        &mut stream,
-                        "400 Bad Request",
-                        "application/json",
-                        &bytes,
-                    )
-                    .await;
-                    return;
-                }
-            };
-
-            match handle_mcp_request_with_sessions(msg, &cfg, &engine_cell, &session_pool).await {
-                Some(reply) => {
-                    let bytes = serde_json::to_vec(&reply).unwrap_or_default();
-                    let _ =
-                        write_mcp_http_response(&mut stream, "200 OK", "application/json", &bytes)
-                            .await;
-                }
-                None => {
-                    let _ = write_mcp_http_response(
-                        &mut stream,
-                        "202 Accepted",
-                        "application/json",
-                        b"",
-                    )
-                    .await;
+                        None => {
+                            write_mcp_http_response(
+                                &mut stream,
+                                "202 Accepted",
+                                "application/json",
+                                b"",
+                                keep_alive,
+                            )
+                            .await
+                        }
+                    };
+                if write_res.is_err() || !keep_alive {
+                    break;
                 }
             }
             let _ = stream.shutdown().await;
@@ -1226,10 +1316,16 @@ async fn write_mcp_http_response(
     status: &str,
     content_type: &str,
     body: &[u8],
+    keep_alive: bool,
 ) -> Result<()> {
     use tokio::io::AsyncWriteExt;
+    let conn_hdr = if keep_alive {
+        "Connection: keep-alive\r\nKeep-Alive: timeout=30"
+    } else {
+        "Connection: close"
+    };
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{conn_hdr}\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes()).await?;

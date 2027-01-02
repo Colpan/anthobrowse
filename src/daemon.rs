@@ -492,6 +492,10 @@ pub struct DaemonCrawlMeta {
     #[cfg(feature = "decision")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub investigation: Option<crate::decision::InvestigationReport>,
+    /// Optional decision-model HTTP-first escalation telemetry when `decision_escalate: true` ran.
+    #[cfg(feature = "decision")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation: Option<crate::decision::EscalationDecision>,
     #[serde(default)]
     pub visibility: Vec<ElementVisibility>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -533,6 +537,8 @@ impl DaemonCrawlMeta {
             action_snapshot: None,
             #[cfg(feature = "decision")]
             investigation: None,
+            #[cfg(feature = "decision")]
+            escalation: None,
             visibility: Vec::new(),
             captured_responses: Vec::new(),
             step_results: Vec::new(),
@@ -660,6 +666,18 @@ fn shared_daemon_decisions_client() -> Result<crate::decision::DecisionsClient> 
     Ok(fresh)
 }
 
+#[cfg(feature = "decision")]
+fn shared_daemon_decision_backend() -> Result<Arc<dyn crate::decision::DecisionBackend>> {
+    static BACKEND: std::sync::OnceLock<Arc<dyn crate::decision::DecisionBackend>> =
+        std::sync::OnceLock::new();
+    if let Some(b) = BACKEND.get() {
+        return Ok(Arc::clone(b));
+    }
+    let fresh = crate::decision::build_backend_from_env(None, None, None, None)?;
+    let _ = BACKEND.set(Arc::clone(&fresh));
+    Ok(fresh)
+}
+
 async fn shared_daemon_firefox_engine() -> Result<Arc<crate::bidi::FirefoxEngine>> {
     static FF_ENGINE: tokio::sync::OnceCell<Arc<crate::bidi::FirefoxEngine>> =
         tokio::sync::OnceCell::const_new();
@@ -684,6 +702,7 @@ struct LiveDaemonSession {
 
 struct DaemonSessionPool {
     next_id: AtomicU32,
+    live_count: std::sync::atomic::AtomicUsize,
     sessions: tokio::sync::Mutex<HashMap<String, LiveDaemonSession>>,
 }
 
@@ -694,8 +713,16 @@ fn shared_daemon_session_pool() -> &'static DaemonSessionPool {
     static POOL: std::sync::OnceLock<DaemonSessionPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| DaemonSessionPool {
         next_id: AtomicU32::new(1),
+        live_count: std::sync::atomic::AtomicUsize::new(0),
         sessions: tokio::sync::Mutex::new(HashMap::new()),
     })
+}
+
+/// Lock-free count of currently live persistent daemon sessions (for `/healthz` and `/metrics`).
+pub fn live_daemon_sessions_count() -> usize {
+    shared_daemon_session_pool()
+        .live_count
+        .load(Ordering::Relaxed)
 }
 
 impl DaemonSessionPool {
@@ -708,9 +735,12 @@ impl DaemonSessionPool {
                 .filter(|(_, s)| now.duration_since(s.last_used) > DAEMON_SESSION_IDLE_TTL)
                 .map(|(k, _)| k.clone())
                 .collect();
-            keys.into_iter()
+            let removed: Vec<_> = keys
+                .into_iter()
                 .filter_map(|k| map.remove(&k).map(|v| v.session))
-                .collect()
+                .collect();
+            self.live_count.store(map.len(), Ordering::Relaxed);
+            removed
         };
         for cell in expired {
             let maybe = cell.lock().await.take();
@@ -727,8 +757,7 @@ async fn observe_daemon_session(
     max_actions: usize,
     reconcile_goal: Option<&str>,
 ) -> Result<(DaemonCrawlMeta, ActionSnapshot)> {
-    let url_fut = session.evaluate("location.href");
-    let title_fut = session.evaluate("document.title");
+    // 3 pipelined CDP calls + local XHR drain (snapshot already provides url + title).
     let vis_fut = session.extract_visible(VisibleExtractOptions::default());
     let struct_fut = session.extract_structured();
     let probe_opts = ActionProbeOptions {
@@ -736,26 +765,39 @@ async fn observe_daemon_session(
         ..Default::default()
     };
     let act_fut = session.probe_actions(&probe_opts);
-    let (url_res, title_res, vis_res, struct_res, act_res) =
-        tokio::join!(url_fut, title_fut, vis_fut, struct_fut, act_fut);
+    let xhr_fut = session.take_captured_responses();
+    let (vis_res, struct_res, act_res, xhr_res) =
+        tokio::join!(vis_fut, struct_fut, act_fut, xhr_fut);
 
-    let cur_url = url_res
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default();
-    let title = title_res
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .filter(|s| !s.trim().is_empty());
     let vis = vis_res?;
     let snapshot = act_res?;
+    let cur_url = snapshot.url.clone();
+    let title = (!snapshot.title.trim().is_empty()).then(|| snapshot.title.clone());
     let md = vis.to_markdown(title.as_deref(), Some(&cur_url));
     let structured_data = struct_res.ok().filter(|s| !s.is_empty());
-    let reconciliation = structured_data.as_ref().and_then(|sd| {
-        let rec =
-            crate::structured::reconcile_embedded_with_visible(sd, &[], &md, reconcile_goal, 24);
+    let captured_responses = xhr_res.unwrap_or_default();
+    let xhr_pairs: Vec<(String, String)> = captured_responses
+        .iter()
+        .filter_map(|r| {
+            r.body_text
+                .as_ref()
+                .map(|b| (r.url.clone(), b.clone()))
+                .or_else(|| r.json.as_ref().map(|j| (r.url.clone(), j.to_string())))
+        })
+        .collect();
+    let reconciliation = if structured_data.is_some() || !xhr_pairs.is_empty() {
+        let sd_ref = structured_data.as_ref().cloned().unwrap_or_default();
+        let rec = crate::structured::reconcile_embedded_with_visible(
+            &sd_ref,
+            &xhr_pairs,
+            &md,
+            reconcile_goal,
+            24,
+        );
         (!rec.is_empty()).then_some(rec)
-    });
+    } else {
+        None
+    };
 
     let mut meta = DaemonCrawlMeta::ok_empty();
     meta.session_id = Some(sid.to_string());
@@ -763,6 +805,7 @@ async fn observe_daemon_session(
     meta.markdown = Some(md);
     meta.structured_data = structured_data;
     meta.reconciliation = reconciliation;
+    meta.captured_responses = captured_responses;
     meta.action_snapshot = Some(snapshot.clone());
     meta.telemetry = Some(session.telemetry());
     Ok((meta, snapshot))
@@ -801,6 +844,7 @@ async fn execute_daemon_session_command(
                 block_social_and_widgets: req.bandwidth_saver || req.block_social_and_widgets,
                 stub_blocked_resources: req.bandwidth_saver || req.stub_blocked_resources,
                 use_shared_cache: req.bandwidth_saver || req.use_shared_cache,
+                capture_url_patterns: req.capture_url_patterns.clone(),
                 extra_headers: req.extra_headers.clone(),
                 initial_cookies: req.cookies.clone(),
                 ..Default::default()
@@ -830,7 +874,8 @@ async fn execute_daemon_session_command(
             match observe_daemon_session(&session, &sid, max_a, req.reconcile_goal.as_deref()).await
             {
                 Ok((meta, snap)) => {
-                    pool.sessions.lock().await.insert(
+                    let mut map = pool.sessions.lock().await;
+                    map.insert(
                         sid,
                         LiveDaemonSession {
                             session: Arc::new(tokio::sync::Mutex::new(Some(session))),
@@ -838,6 +883,7 @@ async fn execute_daemon_session_command(
                             last_snapshot: Some(snap),
                         },
                     );
+                    pool.live_count.store(map.len(), Ordering::Relaxed);
                     (meta, Vec::new())
                 }
                 Err(e) => {
@@ -1050,7 +1096,12 @@ async fn execute_daemon_session_command(
             }
         }
         DaemonSessionCommand::Close { session_id } => {
-            let removed = pool.sessions.lock().await.remove(&session_id);
+            let removed = {
+                let mut map = pool.sessions.lock().await;
+                let r = map.remove(&session_id);
+                pool.live_count.store(map.len(), Ordering::Relaxed);
+                r
+            };
             if let Some(entry) = removed {
                 let maybe = entry.session.lock().await.take();
                 if let Some(sess) = maybe {
@@ -1619,6 +1670,10 @@ async fn execute_crawl_attempt(
                     #[allow(unused_mut)]
                     let mut escalated_by_decision = false;
                     #[cfg(feature = "decision")]
+                    let mut escalation_telemetry: Option<
+                        crate::decision::EscalationDecision,
+                    > = None;
+                    #[cfg(feature = "decision")]
                     if req.decision_escalate {
                         let vis_text = visible_page.to_markdown(title.as_deref(), Some(&final_url));
                         let sd_ref = structured_for_gate.as_ref().cloned().unwrap_or_default();
@@ -1628,12 +1683,10 @@ async fn execute_crawl_attempt(
                             &sd_ref,
                             req.escalation_goal.as_deref(),
                         ) {
-                            if let Ok(backend) =
-                                crate::decision::build_backend_from_env(None, None, None, None)
-                            {
+                            if let Ok(backend) = shared_daemon_decision_backend() {
                                 let threshold = req.escalation_threshold.unwrap_or(0.55);
                                 if let Ok(dec) = crate::decision::decide_browser_escalation(
-                                    &backend,
+                                    backend.as_ref(),
                                     &final_url,
                                     &html,
                                     &vis_text,
@@ -1649,6 +1702,7 @@ async fn execute_crawl_attempt(
                                         doc_last_modified = last_modified.clone();
                                         escalated_by_decision = true;
                                     }
+                                    escalation_telemetry = Some(dec);
                                 }
                             }
                         }
@@ -1727,6 +1781,8 @@ async fn execute_crawl_attempt(
                                 markdown,
                                 structured_data,
                                 reconciliation,
+                                #[cfg(feature = "decision")]
+                                escalation: escalation_telemetry,
                                 not_modified,
                                 content_hash,
                                 etag,

@@ -220,6 +220,11 @@ pub struct VisibleExtractOptions {
     /// extracted in a single crawl.
     #[serde(default = "default_true")]
     pub include_cross_origin_iframes: bool,
+    /// Opt-in boilerplate filter: skip text inside `<nav>`, `<footer>`, `<aside>`, and
+    /// `[role="navigation"|"contentinfo"|"complementary"]` containers (unless nested inside
+    /// `<main>`, `<article>`, or `[role="main"]`). Active overlays/modals are always preserved.
+    #[serde(default)]
+    pub main_content_only: bool,
 }
 
 fn default_true() -> bool {
@@ -235,6 +240,7 @@ impl Default for VisibleExtractOptions {
             include_under_overlay: true,
             max_blocks: 500,
             include_cross_origin_iframes: true,
+            main_content_only: false,
         }
     }
 }
@@ -1438,11 +1444,25 @@ pub fn build_visibility_query_js(selectors: &[&str]) -> String {
 pub fn build_visible_extract_js(opts: &VisibleExtractOptions) -> String {
     let include_under = opts.include_under_overlay;
     let max_blocks = opts.max_blocks;
+    let main_only = opts.main_content_only;
     format!(
         r#"(() => {{
   const INCLUDE_UNDER_OVERLAY = {include_under};
   const MAX_BLOCKS = {max_blocks};
+  const MAIN_CONTENT_ONLY = {main_only};
   {SHARED_VISIBILITY_HELPERS_JS}
+
+  const BOILERPLATE_SEL = 'nav, footer, aside, [role="navigation"], [role="contentinfo"], [role="complementary"]';
+  const MAIN_SEL = 'main, article, [role="main"]';
+  function isBoilerplateContainer(el) {{
+    if (!MAIN_CONTENT_ONLY || !el || !el.closest) return false;
+    const bp = el.closest(BOILERPLATE_SEL);
+    if (!bp) return false;
+    const main = el.closest(MAIN_SEL);
+    // If nested inside <main>/<article> that itself is inside the boilerplate (unlikely), keep;
+    // otherwise if <main> is an ancestor of bp (e.g. a <nav> inside <main>), still skip nav boilerplate.
+    return !main || bp.contains(main) === false;
+  }}
 
   const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'svg', 'CANVAS', 'HEAD']);
   const BLOCK_TAGS = new Set([
@@ -1614,6 +1634,11 @@ pub fn build_visible_extract_js(opts: &VisibleExtractOptions) -> String {
 
     if (occ.overlayBlocked && !INCLUDE_UNDER_OVERLAY) {{
       occludedSkipped++;
+      return;
+    }}
+
+    if (MAIN_CONTENT_ONLY && isBoilerplateContainer(parent)) {{
+      hiddenSkipped++;
       return;
     }}
 
