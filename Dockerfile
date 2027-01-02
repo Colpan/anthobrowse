@@ -3,6 +3,7 @@
 # --- Stage 1: Build Anthobrowse release binary ---
 FROM rust:1-bookworm AS builder
 
+ARG TARGETARCH
 ARG CARGO_FEATURES=decision,tls-impersonate
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -18,12 +19,16 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY examples ./examples
 
-RUN if [ -n "$CARGO_FEATURES" ]; then \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-reg-${TARGETARCH} \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETARCH} \
+    --mount=type=cache,target=/src/target,id=cargo-target-${TARGETARCH} \
+    if [ -n "$CARGO_FEATURES" ]; then \
         cargo build --release --bin anthobrowse --features "$CARGO_FEATURES"; \
     else \
         cargo build --release --bin anthobrowse; \
     fi \
-    && strip /src/target/release/anthobrowse
+    && cp /src/target/release/anthobrowse /usr/local/bin/anthobrowse \
+    && strip /usr/local/bin/anthobrowse
 
 # --- Stage 2: Minimal runtime with chrome-headless-shell ---
 FROM debian:bookworm-slim AS runtime
@@ -79,7 +84,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get purge -y --auto-remove curl unzip \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /src/target/release/anthobrowse /usr/local/bin/anthobrowse
+COPY --from=builder /usr/local/bin/anthobrowse /usr/local/bin/anthobrowse
 
 RUN groupadd --gid 10001 anthobrowse \
     && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin anthobrowse \

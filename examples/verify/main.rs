@@ -2034,8 +2034,183 @@ async fn verify_real_world_fixes(
         );
     }
 
+    // 11i) v0.4.2 stealth profiles, mobile DPR/touch, timezone, locale, deterministic Canvas noise,
+    // humanized isTrusted CDP Click/Fill, and optional Firefox BiDi daemon engine.
+    let probe_js = r#"(() => {
+        const c = document.createElement('canvas');
+        c.width = 64; c.height = 32;
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = '#123456'; ctx.fillRect(0, 0, 64, 32);
+        ctx.fillStyle = '#abcdef'; ctx.fillText('antho', 4, 20);
+        return {
+            w: window.innerWidth,
+            dpr: window.devicePixelRatio,
+            touch: navigator.maxTouchPoints,
+            lang: navigator.language,
+            tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+            canvas: c.toDataURL().slice(-32),
+        };
+    })()"#;
+
+    let desk_res = d_client
+        .crawl(&DaemonCrawlRequest {
+            url: format!("{base_url}/static-rich"),
+            profile: Some("linux_amd_1440".to_string()),
+            timezone: Some("Europe/Berlin".to_string()),
+            locale: Some("de-DE".to_string()),
+            extract_js: Some(probe_js.to_string()),
+            ..Default::default()
+        })
+        .await?;
+    let desk = desk_res
+        .meta
+        .extracted
+        .as_ref()
+        .context("Missing extracted JSON for linux_amd_1440")?;
+    if desk["w"].as_u64() != Some(2560)
+        || desk["tz"].as_str() != Some("Europe/Berlin")
+        || desk["lang"].as_str() != Some("de-DE")
+    {
+        bail!("Unexpected desktop profile/locale/tz probe: {desk}");
+    }
+
+    let mob_res = d_client
+        .crawl(&DaemonCrawlRequest {
+            url: format!("{base_url}/static-rich"),
+            profile: Some("android_pixel_9".to_string()),
+            extract_js: Some(probe_js.to_string()),
+            ..Default::default()
+        })
+        .await?;
+    let mob = mob_res
+        .meta
+        .extracted
+        .as_ref()
+        .context("Missing extracted JSON for android_pixel_9")?;
+    let mob_dpr = mob["dpr"].as_f64().unwrap_or(0.0);
+    if (mob_dpr - 2.625).abs() > 0.05 || mob["touch"].as_u64().unwrap_or(0) < 1 {
+        bail!("Unexpected android_pixel_9 mobile probe: {mob}");
+    }
+
+    let noise_k1 = d_client
+        .crawl(&DaemonCrawlRequest {
+            url: format!("{base_url}/static-rich"),
+            context_key: Some("verify-noise-tenant".to_string()),
+            fingerprint_noise: true,
+            extract_js: Some(probe_js.to_string()),
+            ..Default::default()
+        })
+        .await?;
+    let noise_k2 = d_client
+        .crawl(&DaemonCrawlRequest {
+            url: format!("{base_url}/static-rich"),
+            context_key: Some("verify-noise-tenant".to_string()),
+            fingerprint_noise: true,
+            extract_js: Some(probe_js.to_string()),
+            ..Default::default()
+        })
+        .await?;
+    let noise_other = d_client
+        .crawl(&DaemonCrawlRequest {
+            url: format!("{base_url}/static-rich"),
+            context_key: Some("verify-noise-tenant-b".to_string()),
+            fingerprint_noise: true,
+            extract_js: Some(probe_js.to_string()),
+            ..Default::default()
+        })
+        .await?;
+    let h1 = noise_k1
+        .meta
+        .extracted
+        .as_ref()
+        .and_then(|v| v["canvas"].as_str());
+    let h2 = noise_k2
+        .meta
+        .extracted
+        .as_ref()
+        .and_then(|v| v["canvas"].as_str());
+    let h3 = noise_other
+        .meta
+        .extracted
+        .as_ref()
+        .and_then(|v| v["canvas"].as_str());
+    if h1.is_none() || h1 != h2 || h1 == h3 {
+        bail!("Expected deterministic per-context_key Canvas noise (h1==h2!=h3), got h1={h1:?} h2={h2:?} h3={h3:?}");
+    }
+
+    // Humanized CDP Click & Fill must emit isTrusted: true events
+    let trusted_html = r#"<!doctype html><html><body>
+      <button id="btn" style="width:120px;height:40px;">Go</button>
+      <input id="inp" type="text" style="width:200px;height:32px;" />
+      <script>
+        window.__res = { clickTrusted: false, keyTrusted: false };
+        document.getElementById('btn').addEventListener('click', (e) => { window.__res.clickTrusted = !!e.isTrusted; });
+        document.getElementById('inp').addEventListener('keydown', (e) => { if (e.isTrusted) window.__res.keyTrusted = true; });
+      </script>
+    </body></html>"#;
+    let trusted_b64 = base64::engine::general_purpose::STANDARD.encode(trusted_html.as_bytes());
+    let step_res = d_client
+        .crawl(&DaemonCrawlRequest {
+            steps: vec![
+                CrawlStep::GotoDocument {
+                    url: format!("{base_url}/trusted-input"),
+                    headers: vec![("content-type".to_string(), "text/html; charset=utf-8".to_string())],
+                    body_base64: trusted_b64,
+                },
+                CrawlStep::Click {
+                    selector: "#btn".to_string(),
+                },
+                CrawlStep::Fill {
+                    selector: "#inp".to_string(),
+                    value: "hello42".to_string(),
+                },
+                CrawlStep::Evaluate {
+                    expression: "({ clickTrusted: window.__res.clickTrusted, keyTrusted: window.__res.keyTrusted, val: document.getElementById('inp').value })".to_string(),
+                },
+            ],
+            strict_steps: true,
+            ..Default::default()
+        })
+        .await?;
+    let eval_out = step_res
+        .meta
+        .step_results
+        .last()
+        .and_then(|s| s.extracted.as_ref())
+        .context("Missing humanized input step evaluation")?;
+    if eval_out["clickTrusted"] != serde_json::Value::Bool(true)
+        || eval_out["keyTrusted"] != serde_json::Value::Bool(true)
+        || eval_out["val"].as_str() != Some("hello42")
+    {
+        bail!("Expected humanized CDP Click/Fill to produce isTrusted:true + 'hello42', got {eval_out}");
+    }
+
+    let ff_checked = if anthobrowse::locate_firefox_binary().is_ok() {
+        let ff_res = d_client
+            .crawl(&DaemonCrawlRequest {
+                url: format!("{base_url}/static-rich"),
+                engine: Some("firefox".to_string()),
+                profile: Some("linux_amd_1440".to_string()),
+                locale: Some("en-GB".to_string()),
+                extract_js: Some(probe_js.to_string()),
+                ..Default::default()
+            })
+            .await?;
+        let ff = ff_res
+            .meta
+            .extracted
+            .as_ref()
+            .context("Missing extracted JSON for daemon Firefox BiDi")?;
+        if ff["w"].as_u64() != Some(2560) || ff["lang"].as_str() != Some("en-GB") {
+            bail!("Unexpected daemon Firefox BiDi probe: {ff}");
+        }
+        true
+    } else {
+        false
+    };
+
     println!(
-        "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok | deferred popovers + click settle ok ({def_ms}ms) | stacked-overlay + fixed-escape + anim-settle ok ({edge_ms}ms) | cookie-dismiss + monotonic dynamic-disclosures ok | shared-cache + single-flight + 200-stubbing ok (1/3 bundle hits, 0 img/analytics/iframe hits, {}B -> {}B gzip) | xorigin-iframe + proxy-escalation + /healthz+/metrics + POST /crawl+/batch+ndjson+auth + 304/hash + PDF + Browser<->HTTP handoff + noisy-carousel ({noisy_ms}ms) ok",
+        "      goto_document ok (0 main hits, asset+cookie+iframe ok, SSRF blocked) | hung-request exit ({hung_ms}ms < 15s) | JS-redirect slow data ok | fixed-popup strip ok | deferred popovers + click settle ok ({def_ms}ms) | stacked-overlay + fixed-escape + anim-settle ok ({edge_ms}ms) | cookie-dismiss + monotonic dynamic-disclosures ok | shared-cache + single-flight + 200-stubbing ok (1/3 bundle hits, 0 img/analytics/iframe hits, {}B -> {}B gzip) | xorigin-iframe + proxy-escalation + /healthz+/metrics + POST /crawl+/batch+ndjson+auth + 304/hash + PDF + Browser<->HTTP handoff + noisy-carousel ({noisy_ms}ms) + v0.4.2 profiles/mobile/locale/tz/noise/isTrusted-input (firefox_bidi={ff_checked}) ok",
         cache_stats.uncompressed_bytes,
         cache_stats.compressed_bytes
     );
