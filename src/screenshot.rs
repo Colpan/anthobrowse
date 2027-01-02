@@ -143,7 +143,7 @@ pub(crate) fn encode_image_bytes(
             encoder.set_color(png::ColorType::Rgba);
             encoder.set_depth(png::BitDepth::Eight);
             encoder.set_compression(png::Compression::Fast);
-            encoder.set_filter(png::FilterType::Sub);
+            encoder.set_filter(png::Filter::Sub);
             let mut writer = encoder.write_header()?;
             writer.write_image_data(pixels)?;
         }
@@ -216,7 +216,10 @@ fn append_decoded_tile_band(
         let mut decoder = png::Decoder::new(std::io::Cursor::new(tile_bytes));
         decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
         let mut reader = decoder.read_info()?;
-        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let buf_len = reader
+            .output_buffer_size()
+            .ok_or_else(|| anyhow!("PNG tile dimensions overflow output buffer size"))?;
+        let mut buf = vec![0u8; buf_len];
         let info = reader.next_frame(&mut buf)?;
         let (x, y, w, h, next_target_w) = rect_fn(info.width, info.height, target_w);
         append_pixel_band(out_rows, &buf, &info, (x, y, w, h), next_target_w, channels)?;

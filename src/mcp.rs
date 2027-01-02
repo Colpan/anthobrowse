@@ -123,7 +123,8 @@ pub fn mcp_tools_schema() -> Value {
                     "bandwidth_saver": { "type": "boolean", "default": true, "description": "Enable shared compressed cache + analytics/social stubbing." },
                     "force_dynamic": { "type": "boolean", "default": false, "description": "Trigger lazy-load scroll, deferred timers, and cookie dismissal." },
                     "if_none_match": { "type": "string", "description": "Optional ETag for HTTP 304 conditional fetch." },
-                    "previous_content_hash": { "type": "string", "description": "Optional prior content_hash to detect unchanged pages." }
+                    "previous_content_hash": { "type": "string", "description": "Optional prior content_hash to detect unchanged pages." },
+                    "allow_private_network": { "type": "boolean", "default": false, "description": "Allow localhost/RFC1918/private IP URLs (default false for SSRF safety)." }
                 },
                 "required": ["url"]
             }
@@ -503,6 +504,11 @@ async fn dispatch_tool_call(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
+            let allow_private = args
+                .get("allow_private_network")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
             let req = DaemonCrawlRequest {
                 url,
                 extract_visible: (visible_only || main_content_only).then(|| {
@@ -532,6 +538,7 @@ async fn dispatch_tool_call(
                 fingerprint_noise,
                 proxy: opt_str("proxy"),
                 bandwidth_saver,
+                block_private_network: !allow_private,
                 force_dynamic: force_dynamic.then(DynamicLoadOptions::default),
                 if_none_match: opt_str("if_none_match"),
                 previous_content_hash: opt_str("previous_content_hash"),
@@ -1149,6 +1156,8 @@ pub async fn run_mcp_http(
 
                 let mut content_length = 0usize;
                 let mut auth_header: Option<String> = None;
+                let mut origin_header: Option<String> = None;
+                let mut content_type_header: Option<String> = None;
                 let mut conn_header = String::new();
                 for line in lines {
                     if let Some((k, v)) = line.split_once(':') {
@@ -1157,6 +1166,10 @@ pub async fn run_mcp_http(
                             content_length = v.trim().parse().unwrap_or(0);
                         } else if kl == "authorization" {
                             auth_header = Some(v.trim().to_string());
+                        } else if kl == "origin" {
+                            origin_header = Some(v.trim().to_string());
+                        } else if kl == "content-type" {
+                            content_type_header = Some(v.trim().to_ascii_lowercase());
                         } else if kl == "connection" {
                             conn_header = v.trim().to_ascii_lowercase();
                         }
@@ -1191,6 +1204,25 @@ pub async fn run_mcp_http(
 
                 let body = buf[header_end..header_end + content_length].to_vec();
                 buf.drain(..header_end + content_length);
+
+                // MCP Streamable HTTP DNS-rebinding & CSRF protection: if a browser sends an
+                // `Origin` header, only allow loopback origins (`localhost`, `127.0.0.1`, `[::1]`).
+                if let Some(ref origin) = origin_header {
+                    let allowed_origin = crate::security::parse_http_authority(origin)
+                        .map(|a| matches!(a.host.as_str(), "localhost" | "127.0.0.1" | "::1"))
+                        .unwrap_or(false);
+                    if !allowed_origin {
+                        let _ = write_mcp_http_response(
+                            &mut stream,
+                            "403 Forbidden",
+                            "application/json",
+                            br#"{"error":"forbidden origin"}"#,
+                            false,
+                        )
+                        .await;
+                        return;
+                    }
+                }
 
                 if method == "GET" && (path == "/health" || path == "/healthz") {
                     if write_mcp_http_response(
@@ -1248,6 +1280,23 @@ pub async fn run_mcp_http(
                         break;
                     }
                     continue;
+                }
+
+                if let Some(ref ct) = content_type_header {
+                    if !ct.starts_with("application/json") {
+                        let _ = write_mcp_http_response(
+                            &mut stream,
+                            "415 Unsupported Media Type",
+                            "application/json",
+                            br#"{"error":"Content-Type must be application/json"}"#,
+                            keep_alive,
+                        )
+                        .await;
+                        if !keep_alive {
+                            break;
+                        }
+                        continue;
+                    }
                 }
 
                 let msg: Value = match serde_json::from_slice(&body) {
