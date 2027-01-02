@@ -248,6 +248,27 @@ impl SessionNetworkTracker {
         }
     }
 
+    pub(crate) fn record_bidi_request(
+        &self,
+        req_id: &str,
+        started: bool,
+        is_critical: bool,
+        encoded_delta: u64,
+        meta: Option<(&str, &str)>,
+    ) {
+        self.update(req_id, started, is_critical, encoded_delta, meta);
+    }
+
+    pub(crate) fn record_bidi_main_response(
+        &self,
+        frame_id: &str,
+        url: &str,
+        status: u16,
+        mime_type: &str,
+    ) {
+        self.on_response_received("", frame_id, "Document", url, status, mime_type);
+    }
+
     pub fn main_status_code(&self) -> Option<u16> {
         self.state.lock().ok().and_then(|g| g.main_status_code)
     }

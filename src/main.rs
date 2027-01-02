@@ -744,8 +744,10 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     let mut nav_timeout_ms: Option<u64> = None;
     let mut ready_timeout_ms: Option<u64> = None;
     let mut headed = false;
+    let mut use_firefox = false;
     let mut display: Option<String> = None;
     let mut chrome_bin: Option<std::path::PathBuf> = None;
+    let mut firefox_bin: Option<std::path::PathBuf> = None;
     let mut flush_timers_ms: Option<u64> = None;
     let mut dismiss_cookies: Option<bool> = None;
     let mut expand_clicks: Option<usize> = None;
@@ -894,6 +896,21 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
                 chrome_bin = Some(std::path::PathBuf::from(&args[i + 1]));
                 i += 1;
             }
+            "--firefox-bin" if i + 1 < args.len() => {
+                firefox_bin = Some(std::path::PathBuf::from(&args[i + 1]));
+                use_firefox = true;
+                i += 1;
+            }
+            "--engine" if i + 1 < args.len() => {
+                match args[i + 1].trim().to_ascii_lowercase().as_str() {
+                    "firefox" | "gecko" | "bidi" => use_firefox = true,
+                    "chrome" | "chromium" => use_firefox = false,
+                    other => {
+                        anyhow::bail!("Unknown --engine '{other}' (expected chrome or firefox)")
+                    }
+                }
+                i += 1;
+            }
             arg if !arg.starts_with('-') && url.is_none() => url = Some(arg.to_string()),
             _ => {}
         }
@@ -1025,6 +1042,155 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
                 _ => {}
             }
         }
+    }
+
+    if use_firefox {
+        let ff_engine = anthobrowse::FirefoxEngine::launch(anthobrowse::FirefoxConfig {
+            binary_path: firefox_bin,
+        })
+        .await?;
+        let active_proxy_raw = if use_fallback {
+            fallback_proxy_raw.as_deref()
+        } else {
+            proxy_raw.as_deref()
+        };
+        let proxy = active_proxy_raw.map(UpstreamProxy::parse).transpose()?;
+        let target_host = target_url
+            .split_once("://")
+            .map(|(_, r)| r)
+            .unwrap_or(&target_url)
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let initial_cookies: Vec<anthobrowse::SessionCookie> = cli_cookies
+            .iter()
+            .map(|(k, v)| anthobrowse::SessionCookie {
+                name: k.clone(),
+                value: v.clone(),
+                domain: target_host.clone(),
+                path: "/".to_string(),
+                secure: target_url.starts_with("https://"),
+                ..Default::default()
+            })
+            .collect();
+        let ff_opts = SessionOptions {
+            proxy,
+            block_private_network,
+            navigation_timeout_ms: nav_timeout_ms.unwrap_or(defaults.navigation_timeout_ms),
+            ready_timeout_ms: ready_timeout_ms.unwrap_or(defaults.ready_timeout_ms),
+            viewport_width,
+            extra_headers: extra_headers.clone(),
+            initial_cookies,
+            ..defaults.clone()
+        };
+        let ff_sess = ff_engine.new_session(ff_opts).await?;
+        ff_sess
+            .goto_ready(&target_url, None, ready_selector.as_deref())
+            .await?;
+        if dismiss_cookies == Some(true) || force_dynamic {
+            let _ = ff_sess.dismiss_cookie_banners().await;
+        }
+        let visible_page = ff_sess
+            .extract_visible(VisibleExtractOptions {
+                include_cross_origin_iframes: false,
+                ..Default::default()
+            })
+            .await?;
+        let title = ff_sess
+            .evaluate("document.title")
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string));
+        let structured_data = if extract_structured {
+            ff_sess.extract_structured().await.ok()
+        } else {
+            None
+        };
+        let html_res = if include_html || include_visible_html {
+            Some(
+                ff_sess
+                    .extract_html(HtmlExtractOptions {
+                        include_html,
+                        include_visible_html,
+                        compact_attributes: compact_html,
+                        ..Default::default()
+                    })
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let actions = if include_actions {
+            Some(
+                ff_sess
+                    .probe_actions(&anthobrowse::ActionProbeOptions::default())
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let visibility = if selectors.is_empty() {
+            Vec::new()
+        } else {
+            let refs: Vec<&str> = selectors.iter().map(String::as_str).collect();
+            ff_sess.query_visibility(&refs).await?
+        };
+        let mut screenshot_saved: Option<String> = None;
+        if let Some(ref sp) = screenshot_path {
+            let fmt = ImageFormat::from_path(sp);
+            let bytes = ff_sess
+                .capture_screenshot(ScreenshotOptions {
+                    format: fmt,
+                    full_page,
+                    strip_overlays,
+                    output_width,
+                    ..Default::default()
+                })
+                .await?;
+            std::fs::write(sp, &bytes)?;
+            screenshot_saved = Some(sp.clone());
+        }
+        let exported_session = if export_session {
+            ff_sess.export_session().await.ok()
+        } else {
+            None
+        };
+        let telemetry = ff_sess.telemetry();
+        let content_hash = anthobrowse::compute_content_hash(
+            Some(&visible_page),
+            structured_data.as_ref(),
+            html_res.as_ref().and_then(|h| h.html.as_deref()),
+        );
+        let not_modified = previous_content_hash
+            .as_deref()
+            .zip(content_hash.as_deref())
+            .is_some_and(|(prev, cur)| prev == cur);
+        let _ = ff_sess.close().await;
+        ff_engine.shutdown();
+
+        let out = serde_json::json!({
+            "url": target_url,
+            "engine": "firefox",
+            "browser_version": ff_engine.browser_version,
+            "title": title,
+            "visible_page": visible_page,
+            "structured_data": structured_data,
+            "html": html_res.as_ref().and_then(|h| h.html.as_ref()),
+            "visible_html": html_res.as_ref().and_then(|h| h.visible_html.as_ref()),
+            "actions": actions,
+            "visibility": visibility,
+            "screenshot": screenshot_saved,
+            "content_hash": content_hash,
+            "not_modified": not_modified,
+            "session": exported_session,
+            "telemetry": telemetry,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
     }
 
     let engine = AnthoEngine::launch(EngineConfig {
