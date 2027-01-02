@@ -395,8 +395,9 @@ impl FirefoxEngine {
             env::temp_dir().join(format!("anthobrowse-ff-{}-{}", std::process::id(), port));
         std::fs::create_dir_all(&profile_dir)?;
 
-        // Minimal headless profile prefs: disable telemetry, crash reporter, first-run & disk cache bloat.
+        // Minimal headless profile prefs: disable telemetry, crash reporter, webdriver flag & disk cache bloat.
         let user_js = r#"
+user_pref("dom.webdriver.enabled", false);
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
 user_pref("datareporting.healthreport.uploadEnabled", false);
@@ -474,6 +475,72 @@ user_pref("media.peerconnection.enabled", false);
             .and_then(Value::as_str)
             .unwrap_or("Mozilla/5.0 (X11; Linux x86_64; rv:139.0) Gecko/20100101 Firefox/139.0")
             .to_string();
+
+        // Install stealth preload script (masks webdriver, PluginArray, and software Mesa/llvmpipe WebGL).
+        const FF_STEALTH_PRELOAD: &str = r#"() => {
+  try {
+    Object.defineProperty(Navigator.prototype, 'webdriver', {
+      get: () => false,
+      configurable: true
+    });
+  } catch (_) {}
+  try {
+    if (navigator.plugins && navigator.plugins.length === 0 && typeof PluginArray !== 'undefined') {
+      const defs = [
+        { name: 'PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
+        { name: 'Chrome PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
+        { name: 'Chromium PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
+        { name: 'Microsoft Edge PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
+        { name: 'WebKit built-in PDF', filename: 'internal-pdf-viewer', description: 'Portable Document Format' }
+      ];
+      const fakePlugins = Object.create(PluginArray.prototype);
+      const items = defs.map((d) => {
+        const p = typeof Plugin !== 'undefined' ? Object.create(Plugin.prototype) : {};
+        Object.defineProperties(p, {
+          name: { value: d.name, enumerable: true },
+          filename: { value: d.filename, enumerable: true },
+          description: { value: d.description, enumerable: true },
+          length: { value: 0, enumerable: true }
+        });
+        return p;
+      });
+      items.forEach((p, idx) => {
+        Object.defineProperty(fakePlugins, idx, { value: p, enumerable: true });
+        Object.defineProperty(fakePlugins, p.name, { value: p, enumerable: false });
+      });
+      Object.defineProperties(fakePlugins, {
+        length: { value: items.length, enumerable: true },
+        item: { value: (i) => items[i] || null },
+        namedItem: { value: (n) => items.find((p) => p.name === n) || null },
+        refresh: { value: () => {} },
+        [Symbol.iterator]: { value: function* () { yield* items; } }
+      });
+      Object.defineProperty(Navigator.prototype, 'plugins', {
+        get: () => fakePlugins,
+        configurable: true
+      });
+    }
+  } catch (_) {}
+  try {
+    const patchWebGL = (proto) => {
+      if (!proto || !proto.getParameter) return;
+      const orig = proto.getParameter;
+      proto.getParameter = function(param) {
+        if (param === 37445) return 'Intel Inc.';
+        if (param === 37446) return 'Intel(R) UHD Graphics 630';
+        return orig.call(this, param);
+      };
+    };
+    if (typeof WebGLRenderingContext !== 'undefined') patchWebGL(WebGLRenderingContext.prototype);
+    if (typeof WebGL2RenderingContext !== 'undefined') patchWebGL(WebGL2RenderingContext.prototype);
+  } catch (_) {}
+}"#;
+        let _ = bidi
+            .call(
+                "script.addPreloadScript",
+                json!({ "functionDeclaration": FF_STEALTH_PRELOAD }),
+            )
+            .await;
 
         // Subscribe to network events once at the session level for settle tracking & telemetry.
         let _ = bidi
