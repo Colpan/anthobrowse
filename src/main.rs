@@ -142,11 +142,17 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
     let mut enable_backtracking = true;
     let mut multimodal_fallback = true;
     let mut capture_xhr_json = true;
+    let mut reconcile_embedded_json = true;
+    let mut use_visibility_pass = true;
     let mut allow_private_network = false;
     let mut strict_site_isolation = false;
     let mut provider: Option<String> = None;
     let mut model: Option<String> = None;
     let mut proxy_raw: Option<String> = None;
+    let mut profile_raw: Option<String> = None;
+    let mut locale_raw: Option<String> = None;
+    let mut timezone_raw: Option<String> = None;
+    let mut fingerprint_noise = false;
     let mut out_path: Option<String> = None;
     let mut jsonl_path: Option<String> = None;
     let mut resume = false;
@@ -255,6 +261,8 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
             "--no-backtrack" => enable_backtracking = false,
             "--no-multimodal" => multimodal_fallback = false,
             "--no-xhr" => capture_xhr_json = false,
+            "--no-reconcile-embedded" => reconcile_embedded_json = false,
+            "--no-visibility-pass" => use_visibility_pass = false,
             "--allow-private-net" => allow_private_network = true,
             "--strict-isolation" => strict_site_isolation = true,
             "--resume" => resume = true,
@@ -270,6 +278,19 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
                 proxy_raw = Some(args[i + 1].clone());
                 i += 1;
             }
+            "--profile" if i + 1 < args.len() => {
+                profile_raw = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--locale" if i + 1 < args.len() => {
+                locale_raw = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--timezone" if i + 1 < args.len() => {
+                timezone_raw = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--fingerprint-noise" => fingerprint_noise = true,
             "--out" if i + 1 < args.len() => {
                 out_path = Some(args[i + 1].clone());
                 i += 1;
@@ -376,6 +397,14 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
         anthobrowse::build_backend_from_env(provider.as_deref(), model.as_deref(), rpm, tpm)?;
 
     let proxy = proxy_raw.as_deref().map(UpstreamProxy::parse).transpose()?;
+    let sess_opts = SessionOptions {
+        proxy,
+        profile: profile_raw,
+        timezone: timezone_raw,
+        locale: locale_raw,
+        fingerprint_noise,
+        ..Default::default()
+    };
     let opts = anthobrowse::InvestigationOptions {
         max_steps,
         hybrid_deterministic_first,
@@ -383,16 +412,15 @@ async fn run_investigate_cli(args: &[String]) -> Result<()> {
         enable_backtracking,
         multimodal_fallback,
         capture_xhr_json,
+        reconcile_embedded_json,
+        use_visibility_pass,
         allow_private_network,
         form_inputs,
         max_input_tokens,
         max_wall_time_ms,
         checks,
         extract,
-        session: SessionOptions {
-            proxy,
-            ..Default::default()
-        },
+        session: sess_opts,
         ..Default::default()
     };
 

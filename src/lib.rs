@@ -37,13 +37,14 @@ pub use daemon::{
 };
 #[cfg(feature = "decision")]
 pub use decision::{
-    build_backend_from_env, investigate_batch, investigate_batch_with_sink, investigate_url,
-    load_completed_jsonl_keys, resolve_effective_goal, AuditCheck, AuditCheckResult,
-    CapturedApiEvidence, DecisionAnswer, DecisionBackend, DecisionCapabilities,
-    DecisionContentBlock, DecisionFuture, DecisionInput, DecisionQuestion, DecisionResponse,
-    DecisionUsage, DecisionsClient, EvidencePage, ExtractionResult, ExtractionSpec,
-    GeminiDecisionClient, InvestigationOptions, InvestigationReport, InvestigationStatus,
-    OpenAiCompatDecisionClient, RateLimitGovernor, StepDecisionRecord, DEFAULT_DECISION_PROVIDER,
+    build_backend_from_env, build_http_escalation_context, decide_browser_escalation,
+    investigate_batch, investigate_batch_with_sink, investigate_url, load_completed_jsonl_keys,
+    resolve_effective_goal, AuditCheck, AuditCheckResult, CapturedApiEvidence, DecisionAnswer,
+    DecisionBackend, DecisionCapabilities, DecisionContentBlock, DecisionFuture, DecisionInput,
+    DecisionQuestion, DecisionResponse, DecisionUsage, DecisionsClient, EscalationDecision,
+    EvidencePage, ExtractionResult, ExtractionSpec, GeminiDecisionClient, InvestigationOptions,
+    InvestigationReport, InvestigationStatus, OpenAiCompatDecisionClient, RateLimitGovernor,
+    StepDecisionRecord, DEFAULT_DECISION_PROVIDER,
 };
 pub use domain_profile::{DomainProfile, DomainProfileStore};
 pub use engine::{
@@ -69,7 +70,10 @@ pub use session::{
 };
 pub use setup::{install_headless_shell, probe_shell_version};
 pub use stealth::{PlatformOs, StealthProfile};
-pub use structured::{extract_structured_from_html, StructuredPageData};
+pub use structured::{
+    extract_structured_from_html, reconcile_embedded_with_visible, EmbeddedFact, FactVisibility,
+    ReconciliationSummary, StructuredPageData, VisibilityReconciliation,
+};
 pub use visibility::{
     render_visible_markdown, BoundingRect, ElementVisibility, HtmlExtractOptions,
     HtmlExtractionResult, VisibilityState, VisibleExtractOptions, VisibleExtractionStats,

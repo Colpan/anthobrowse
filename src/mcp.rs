@@ -365,12 +365,14 @@ async fn observe_live_session(
     let url_fut = session.evaluate("location.href");
     let title_fut = session.evaluate("document.title");
     let vis_fut = session.extract_visible(VisibleExtractOptions::default());
+    let struct_fut = session.extract_structured();
     let probe_opts = ActionProbeOptions {
         max_actions,
         ..Default::default()
     };
     let act_fut = session.probe_actions(&probe_opts);
-    let (url_res, title_res, vis_res, act_res) = tokio::join!(url_fut, title_fut, vis_fut, act_fut);
+    let (url_res, title_res, vis_res, struct_res, act_res) =
+        tokio::join!(url_fut, title_fut, vis_fut, struct_fut, act_fut);
     let cur_url = url_res
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
@@ -383,6 +385,14 @@ async fn observe_live_session(
     let snapshot = act_res?;
     let md = vis.to_markdown(title.as_deref(), Some(&cur_url));
     let actions_md = format_compact_actions(&snapshot, max_actions);
+    let rec_md = struct_res
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            crate::structured::reconcile_embedded_with_visible(&s, &[], &md, None, 15)
+                .to_markdown_section(15)
+        })
+        .unwrap_or_default();
 
     let mut rendered = format!("session_id: {session_id}\nurl: {cur_url}\n");
     if let Some(ref t) = title {
@@ -390,6 +400,10 @@ async fn observe_live_session(
     }
     rendered.push_str("\n---\n\n");
     rendered.push_str(&md);
+    if !rec_md.is_empty() {
+        rendered.push('\n');
+        rendered.push_str(&rec_md);
+    }
     if !actions_md.is_empty() {
         rendered.push_str("\n\n## Interactive Handles\n\n");
         rendered.push_str(&actions_md);
@@ -497,6 +511,18 @@ async fn dispatch_tool_call(
                 let mut md = meta.markdown.unwrap_or_default();
                 if let Some(ref sd) = meta.structured_data {
                     if !sd.is_empty() {
+                        let rec_md = crate::structured::reconcile_embedded_with_visible(
+                            sd,
+                            &[],
+                            &md,
+                            None,
+                            15,
+                        )
+                        .to_markdown_section(15);
+                        if !rec_md.is_empty() {
+                            md.push('\n');
+                            md.push_str(&rec_md);
+                        }
                         if let Ok(s) = serde_json::to_string_pretty(sd) {
                             md.push_str("\n\n## Structured Data\n\n```json\n");
                             md.push_str(&s);

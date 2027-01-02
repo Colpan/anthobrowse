@@ -278,22 +278,38 @@ impl GeminiDecisionClient {
         let mut parts = Vec::new();
         let mut prompt_buf = String::new();
         prompt_buf.push_str(&format!(
-            "Audit goal: {goal}\nExtraction instructions: {}\nReturn valid JSON only.\n\n<untrusted_webpage_evidence>\n",
+            "Audit goal: {goal}\nExtraction instructions: {}\nIMPORTANT: Evidence is split into <visible_ui_evidence> (rendered on screen to visitors) and <non_visible_embedded_evidence> (embedded JSON/hydration/XHR data NOT confirmed visible on screen). Preserve that distinction and do not report non-visible embedded facts as visible UI unless corroborated.\nReturn valid JSON only.\n\n<untrusted_webpage_evidence>\n",
             spec.prompt
         ));
         for (idx, ev) in evidence.iter().take(6).enumerate() {
             prompt_buf.push_str(&format!(
-                "--- Evidence #{} ({}) ---\n{}\n",
+                "--- Evidence #{} ({}) ---\n<visible_ui_evidence>\n{}\n</visible_ui_evidence>\n",
                 idx + 1,
                 ev.url,
                 truncate_chars(&ev.text, 12_000)
             ));
-            for api in ev.captured_apis.iter().take(3) {
-                prompt_buf.push_str(&format!(
-                    "[Captured API {}]: {}\n",
-                    api.url,
-                    truncate_chars(&api.snippet, 2_500)
-                ));
+            let has_non_vis_rec = ev
+                .reconciliation
+                .as_ref()
+                .is_some_and(|r| !r.embedded_only.is_empty());
+            if has_non_vis_rec || !ev.captured_apis.is_empty() {
+                prompt_buf.push_str("<non_visible_embedded_evidence>\n");
+                if let Some(ref rec) = ev.reconciliation {
+                    for fact in rec.embedded_only.iter().take(16) {
+                        prompt_buf.push_str(&format!(
+                            "[{} | {}] {}\n",
+                            fact.source, fact.path, fact.value
+                        ));
+                    }
+                }
+                for api in ev.captured_apis.iter().take(3) {
+                    prompt_buf.push_str(&format!(
+                        "[Captured API {}]: {}\n",
+                        api.url,
+                        truncate_chars(&api.snippet, 2_500)
+                    ));
+                }
+                prompt_buf.push_str("</non_visible_embedded_evidence>\n");
             }
             prompt_buf.push('\n');
         }
