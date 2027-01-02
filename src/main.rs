@@ -18,10 +18,17 @@ async fn main() -> Result<()> {
     match subcmd {
         "setup" | "install-browser" => run_setup_cli(&args[1..]),
         "--version" | "-V" | "version" => {
-            let features = if cfg!(feature = "decision") {
-                "decision"
+            let mut feats: Vec<&str> = Vec::new();
+            if cfg!(feature = "decision") {
+                feats.push("decision");
+            }
+            if cfg!(feature = "tls-impersonate") {
+                feats.push("tls-impersonate");
+            }
+            let features = if feats.is_empty() {
+                "default".to_string()
             } else {
-                "default"
+                feats.join(",")
             };
             println!("anthobrowse {} ({features})", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -43,8 +50,8 @@ async fn main() -> Result<()> {
             println!("Usage:");
             println!("  anthobrowse setup [--dir <path>] [--force] [--check]");
             println!("  anthobrowse --version");
-            println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--metrics-http 127.0.0.1:9877] [--workers 2] [--max-workers <N>] [--idle-scale-down-secs 120] [--domain-profiles <path>] [--recycle-every 500] [--max-contexts-per-worker 4] [--prewarm-tabs 1] [--js-max-heap-mb 256] [--asset-cache-mb 64] [--asset-cache-dir <path>] [--asset-cache-disk-mb 512] [--asset-cache-ttl-secs 86400] [--fallback-proxy <url>] [--fallback-proxy-ttl-secs 3600] [--strict-isolation] [--headed] [--display :99] [--chrome-bin <path>]");
-            println!("  anthobrowse crawl <url> [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--extract-structured] [--no-cross-origin-iframes] [--http-first] [--if-none-match <etag>] [--if-modified-since <date>] [--previous-content-hash <hash>] [--actions] [--force-dynamic] [--flush-timers-ms <ms>] [--dismiss-cookies] [--no-dismiss-cookies] [--expand-clicks <N>] [--accelerate-timers] [--bandwidth-saver] [--asset-cache] [--asset-cache-dir <path>] [--stub-blocked] [--block-analytics] [--block-social-widgets] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--block-private-net] [--strict-isolation] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--viewport-width <px>] [--output-width <px>] [--proxy <url>] [--fallback-proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse serve [--tcp 127.0.0.1:9876] [--unix /tmp/anthobrowse.sock] [--metrics-http 127.0.0.1:9877] [--api-token <token>] [--workers 2] [--max-workers <N>] [--idle-scale-down-secs 120] [--domain-profiles <path>] [--session-store <path>] [--recycle-every 500] [--max-contexts-per-worker 4] [--prewarm-tabs 1] [--js-max-heap-mb 256] [--asset-cache-mb 64] [--asset-cache-dir <path>] [--asset-cache-disk-mb 512] [--asset-cache-ttl-secs 86400] [--fallback-proxy <url>] [--fallback-proxy-ttl-secs 3600] [--strict-isolation] [--headed] [--display :99] [--chrome-bin <path>]");
+            println!("  anthobrowse crawl <url> [--engine chrome|firefox] [--firefox-bin <path>] [--profile <name|random>] [--timezone <IANA|auto>] [--locale <BCP-47>] [--fingerprint-noise] [--selector <css>]... [--ready-selector <css>] [--html] [--visible-html] [--compact-html] [--visible-only] [--extract-structured] [--no-cross-origin-iframes] [--http-first] [--http-profile <auto|random|chrome|edge|firefox|safari|...>] [--if-none-match <etag>] [--if-modified-since <date>] [--previous-content-hash <hash>] [--export-session] [--header <K: V>]... [--cookie <K=V>]... [--actions] [--force-dynamic] [--flush-timers-ms <ms>] [--dismiss-cookies] [--no-dismiss-cookies] [--expand-clicks <N>] [--accelerate-timers] [--bandwidth-saver] [--asset-cache] [--asset-cache-dir <path>] [--stub-blocked] [--block-analytics] [--block-social-widgets] [--no-block-media] [--no-block-video] [--block-url <pattern>]... [--block-fonts] [--block-trackers] [--block-private-net] [--strict-isolation] [--capture-url <pattern>]... [--nav-timeout-ms <ms>] [--ready-timeout-ms <ms>] [--scroll-to <css>] [--screenshot <out.png>] [--full-page] [--strip-overlays] [--clip <css>] [--viewport-width <px>] [--output-width <px>] [--proxy <url>] [--fallback-proxy <url>] [--headed] [--display :99] [--chrome-bin <path>]");
             #[cfg(feature = "decision")]
             println!("  anthobrowse investigate [<url> | --batch <urls.txt>] [--goal <text>] [--check <id=question>]... [--checks-file <checks.json>] [--input <key=value>]... [--extract <prompt>] [--extract-schema <schema.json>] [--extract-model gemini-flash-lite-latest] [--max-steps 6] [--parallel-branches 1] [--no-hybrid-deterministic] [--concurrency 4] [--workers 2] [--max-contexts-per-worker 4] [--rpm <N>] [--tpm <N>] [--max-tokens <N>] [--timeout-ms <ms>] [--no-backtrack] [--no-multimodal] [--no-xhr] [--allow-private-net] [--strict-isolation] [--provider gemini|openai-compat] [--model gemini-decision-2] [--proxy <url>] [--out <report.json>] [--jsonl <out.jsonl>] [--resume] [--headed] [--display :99] [--chrome-bin <path>]");
             println!("  anthobrowse batch [urls.txt] [--workers 2] [--concurrency 16] [--per-domain-concurrency 2] [--recycle-every 40] [--retries 1] [--timeout 15] [--screenshots 4] [--bandwidth-saver] [--http-first] [--visible-only] [--extract-structured] [--proxy <url>] [--fallback-proxy <url>] [--out <out.jsonl>] [--resume]");
