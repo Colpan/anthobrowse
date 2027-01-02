@@ -634,6 +634,30 @@ user_pref("media.peerconnection.enabled", false);
             )
             .await;
 
+        let local_proxy = proxy_bridge.as_ref().map(|b| b.browser_context_proxy_arg());
+        let cache_key = opts
+            .context_key
+            .clone()
+            .or_else(|| opts.proxy.as_ref().map(|p| format!("{p:?}")));
+        if let Some(tz) = crate::stealth::resolve_timezone_opt(
+            opts.timezone.as_deref(),
+            local_proxy.as_deref(),
+            cache_key.as_deref(),
+        )
+        .await
+        {
+            let _ = self
+                .bidi
+                .call(
+                    "emulation.setTimezoneOverride",
+                    json!({
+                        "timezone": tz,
+                        "contexts": [context_id],
+                    }),
+                )
+                .await;
+        }
+
         let net_tracker = self.bidi.register_tracker(&context_id);
         let sess = FirefoxSession {
             engine: self.clone(),

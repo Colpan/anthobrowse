@@ -57,7 +57,8 @@ impl StealthProfile {
             viewport_height: 1080,
             locale: "en-US".to_string(),
             accept_language: "en-US,en;q=0.9".to_string(),
-            timezone_id: "America/New_York".to_string(),
+            // Empty = inherit host OS / TZ environment so direct crawls match egress IP & WebWorkers.
+            timezone_id: String::new(),
             hardware_concurrency: 8,
             device_memory_gb: 8,
             webgl_vendor,
@@ -159,11 +160,18 @@ pub async fn apply_stealth_to_session(
         profile.viewport_width,
         profile.viewport_height,
     );
-    let tz_fut = cdp.call(
-        "Emulation.setTimezoneOverride",
-        json!({ "timezoneId": profile.timezone_id }),
-        Some(session_id),
-    );
+    let tz_id = profile.timezone_id.trim().to_string();
+    let tz_fut = async {
+        if !tz_id.is_empty() {
+            let _ = cdp
+                .call(
+                    "Emulation.setTimezoneOverride",
+                    json!({ "timezoneId": tz_id }),
+                    Some(session_id),
+                )
+                .await;
+        }
+    };
     let loc_fut = cdp.call(
         "Emulation.setLocaleOverride",
         json!({ "locale": profile.locale }),
@@ -487,6 +495,105 @@ pub async fn install_timer_accelerator(cdp: &CdpConnection, session_id: &str) ->
     install_runtime_observers(cdp, session_id, false, true).await
 }
 
+/// Validates that `tz` looks like a safe IANA timezone identifier (e.g. `America/Los_Angeles`,
+/// `Europe/London`, `UTC`, `Etc/GMT+5`).
+pub fn is_valid_iana_timezone(tz: &str) -> bool {
+    let t = tz.trim();
+    if t.is_empty() || t.len() > 64 {
+        return false;
+    }
+    t.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+'))
+}
+
+/// Resolves an optional timezone setting:
+/// - `None` or empty → `None` (inherit host OS / `TZ` timezone with zero network calls).
+/// - Explicit IANA ID (e.g. `"Europe/London"`) → `Some("Europe/London")` (zero network calls).
+/// - `"auto"` (opt-in) → performs a cached (1h TTL) GeoIP timezone probe through `proxy_url`
+///   (if set) or direct, returning `None` gracefully on failure.
+pub async fn resolve_timezone_opt(
+    requested: Option<&str>,
+    proxy_url: Option<&str>,
+    cache_key: Option<&str>,
+) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    let raw = requested?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if !raw.eq_ignore_ascii_case("auto") {
+        return is_valid_iana_timezone(raw).then(|| raw.to_string());
+    }
+
+    static TZ_CACHE: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
+    let cache = TZ_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = match (cache_key, proxy_url) {
+        (Some(k), Some(p)) if !k.is_empty() => format!("ctx:{k}|proxy:{p}"),
+        (_, Some(p)) => format!("proxy:{p}"),
+        (Some(k), None) if !k.is_empty() => format!("ctx:{k}|direct"),
+        _ => "direct".to_string(),
+    };
+    const TTL: Duration = Duration::from_secs(3_600);
+    if let Ok(guard) = cache.lock() {
+        if let Some((tz, ts)) = guard.get(&key) {
+            if ts.elapsed() < TTL {
+                return Some(tz.clone());
+            }
+        }
+    }
+
+    let proxy_owned = proxy_url.map(str::to_string);
+    let probed = tokio::task::spawn_blocking(move || -> Option<String> {
+        let mut builder = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(3)))
+            .http_status_as_error(false)
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::Rustls)
+                    .root_certs(ureq::tls::RootCerts::WebPki)
+                    .build(),
+            );
+        if let Some(ref p) = proxy_owned {
+            let proxy = ureq::Proxy::new(p).ok()?;
+            builder = builder.proxy(Some(proxy));
+        }
+        let agent: ureq::Agent = builder.build().into();
+        let mut resp = agent
+            .get("https://ipwho.is/")
+            .header("Accept", "application/json")
+            .call()
+            .ok()?;
+        if resp.status().as_u16() != 200 {
+            return None;
+        }
+        let body = resp.body_mut().read_to_string().ok()?;
+        let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+        if v.get("success").and_then(|b| b.as_bool()) == Some(false) {
+            return None;
+        }
+        let tz = v
+            .pointer("/timezone/id")
+            .and_then(|s| s.as_str())?
+            .trim()
+            .to_string();
+        is_valid_iana_timezone(&tz).then_some(tz)
+    })
+    .await
+    .ok()
+    .flatten()?;
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 1024 {
+            guard.retain(|_, (_, ts)| ts.elapsed() < TTL);
+        }
+        guard.insert(key, (probed.clone(), Instant::now()));
+    }
+    Some(probed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,5 +605,16 @@ mod tests {
         let ua = p.user_agent();
         assert!(ua.contains("Chrome/158.0.0.0"));
         assert!(!ua.contains("HeadlessChrome"));
+        assert!(p.timezone_id.is_empty());
+    }
+
+    #[test]
+    fn validates_iana_timezone_strings() {
+        assert!(is_valid_iana_timezone("America/Los_Angeles"));
+        assert!(is_valid_iana_timezone("Europe/London"));
+        assert!(is_valid_iana_timezone("Etc/GMT+5"));
+        assert!(is_valid_iana_timezone("UTC"));
+        assert!(!is_valid_iana_timezone(""));
+        assert!(!is_valid_iana_timezone("America/New York; drop"));
     }
 }

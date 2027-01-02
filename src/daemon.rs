@@ -261,6 +261,10 @@ pub struct DaemonCrawlRequest {
     /// `--features tls-impersonate`; default builds apply matching browser headers + Brotli.
     #[serde(default)]
     pub http_profile: Option<crate::http_first::HttpProfile>,
+    /// Optional IANA timezone override (e.g. `"Europe/London"`), or `"auto"` (opt-in cached GeoIP
+    /// lookup through the session's proxy). `None` inherits the host OS / `TZ` timezone.
+    #[serde(default)]
+    pub timezone: Option<String>,
     /// Optional `If-None-Match` ETag validator for conditional `--http-first` requests (`304 Not Modified`).
     #[serde(default)]
     pub if_none_match: Option<String>,
@@ -363,6 +367,7 @@ impl Default for DaemonCrawlRequest {
             steps: Vec::new(),
             strict_steps: false,
             viewport_width: None,
+            timezone: None,
             screenshot: None,
             export_session: false,
             extra_headers: std::collections::BTreeMap::new(),
@@ -639,6 +644,7 @@ async fn execute_crawl_attempt(
         fail_fast_on_not_found: req.fail_fast_on_not_found,
         block_private_network: req.block_private_network,
         viewport_width: req.viewport_width,
+        timezone: req.timezone.clone(),
         extra_blocked_urls: req.extra_blocked_urls,
         capture_url_patterns: req.capture_url_patterns,
         context_key: req.context_key.clone(),
