@@ -918,6 +918,14 @@ pub struct InvestigationOptions {
     pub max_visual_frames: usize,
     /// Opportunistically attach high-signal XHR/Fetch JSON API payloads to evidence pages.
     pub capture_xhr_json: bool,
+    /// Extract embedded page JSON (`JSON-LD`, `__NEXT_DATA__`, hydration globals, `application/json`,
+    /// RSC chunks) in parallel and cross-check it against the visibility pass (`verified_visible` vs.
+    /// `embedded_only` vs. `visible_only`). Default `true`.
+    pub reconcile_embedded_json: bool,
+    /// Run Anthobrowse's occlusion-aware `VisiblePageExtraction` pass (including cross-origin iframes
+    /// and active overlays) alongside `action_probe` to enrich evidence and visibility cross-checks.
+    /// Default `true`.
+    pub use_visibility_pass: bool,
     /// Allow navigations, redirects, and PDF fetches targeting loopback/private/LAN hosts
     /// (`localhost`, `127.0.0.0/8`, RFC1918, `169.254.0.0/16`). Default `false` (SSRF-hardened).
     pub allow_private_network: bool,
@@ -958,6 +966,8 @@ impl Default for InvestigationOptions {
             multimodal_fallback: true,
             max_visual_frames: 2,
             capture_xhr_json: true,
+            reconcile_embedded_json: true,
+            use_visibility_pass: true,
             allow_private_network: false,
             form_inputs: BTreeMap::new(),
             max_input_tokens: None,
@@ -1021,6 +1031,9 @@ pub struct EvidencePage {
     pub captured_apis: Vec<CapturedApiEvidence>,
     #[serde(default)]
     pub signals: ExtractedSignals,
+    /// Cross-check diff between non-visible embedded/XHR JSON and the rendered visible UI pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciliation: Option<crate::structured::VisibilityReconciliation>,
     pub text: String,
     #[serde(skip_serializing, skip_deserializing)]
     pub(crate) media_mime_type: Option<String>,
@@ -1769,6 +1782,7 @@ pub async fn investigate_url<B: DecisionBackend + ?Sized>(
                                 embeds_found: Vec::new(),
                                 captured_apis: Vec::new(),
                                 signals: dummy_snap.signals,
+                                reconciliation: None,
                                 text: format!(
                                     "[PDF document {} ({} bytes)]",
                                     pdf_url,
@@ -1883,14 +1897,63 @@ pub async fn investigate_url<B: DecisionBackend + ?Sized>(
         let mut step_capture_ms = snap.probe_ms;
         visited_urls.insert(canon_snap_url.clone());
 
-        let captured_apis = if opts.capture_xhr_json {
-            session
-                .take_captured_responses()
-                .await
-                .map(filter_captured_apis)
-                .unwrap_or_default()
+        let (captured_apis, step_structured, step_visible_md) = tokio::join!(
+            async {
+                if opts.capture_xhr_json {
+                    session
+                        .take_captured_responses()
+                        .await
+                        .map(filter_captured_apis)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            },
+            async {
+                if opts.reconcile_embedded_json {
+                    session.extract_structured().await.ok()
+                } else {
+                    None
+                }
+            },
+            async {
+                if opts.use_visibility_pass {
+                    session
+                        .extract_visible(crate::visibility::VisibleExtractOptions::default())
+                        .await
+                        .ok()
+                        .map(|vp| vp.to_markdown(Some(&snap.title), Some(&snap.url)))
+                } else {
+                    None
+                }
+            }
+        );
+
+        let visible_for_reconcile = step_visible_md
+            .as_deref()
+            .filter(|m| m.len() >= snap.text_evidence.len().min(200))
+            .unwrap_or(&snap.text_evidence);
+
+        let step_reconciliation = if opts.reconcile_embedded_json {
+            let structured_ref = step_structured.as_ref().cloned().unwrap_or_default();
+            let xhr_pairs: Vec<(String, String)> = captured_apis
+                .iter()
+                .map(|a| (a.url.clone(), a.snippet.clone()))
+                .collect();
+            if !structured_ref.is_empty() || !xhr_pairs.is_empty() {
+                let rec = crate::structured::reconcile_embedded_with_visible(
+                    &structured_ref,
+                    &xhr_pairs,
+                    visible_for_reconcile,
+                    Some(&effective_goal),
+                    20,
+                );
+                (!rec.is_empty()).then_some(rec)
+            } else {
+                None
+            }
         } else {
-            Vec::new()
+            None
         };
 
         let use_visual = opts.multimodal_fallback
@@ -1928,7 +1991,7 @@ pub async fn investigate_url<B: DecisionBackend + ?Sized>(
                 &mut check_results,
                 &mut best_check_scores,
                 &snap.signals,
-                &snap.text_evidence,
+                visible_for_reconcile,
                 &captured_apis,
                 &snap.url,
                 step_idx,
@@ -1936,6 +1999,10 @@ pub async fn investigate_url<B: DecisionBackend + ?Sized>(
             if det_resolved > 0 && check_results.iter().all(|c| c.resolved) {
                 merge_signals(&mut report.aggregated_signals, &snap.signals);
                 if captured_evidence_urls.insert(canon_snap_url.clone()) {
+                    let ev_text = step_visible_md
+                        .as_deref()
+                        .filter(|m| m.len() > snap.view.len())
+                        .unwrap_or(&snap.view);
                     report.evidence.push(EvidencePage {
                         url: snap.url.clone(),
                         title: snap.title.clone(),
@@ -1946,7 +2013,8 @@ pub async fn investigate_url<B: DecisionBackend + ?Sized>(
                         embeds_found: Vec::new(),
                         captured_apis,
                         signals: snap.signals.clone(),
-                        text: truncate_chars(&snap.view, 22_000),
+                        reconciliation: step_reconciliation.clone(),
+                        text: truncate_chars(ev_text, 22_000),
                         media_mime_type: None,
                         media_base64: None,
                     });
@@ -1992,8 +2060,26 @@ pub async fn investigate_url<B: DecisionBackend + ?Sized>(
         );
 
         let mut view_with_apis = snap.view.clone();
+        if step_idx > 1 {
+            let mem = build_evidence_memory_block(
+                &report.evidence,
+                &check_results,
+                &report.aggregated_signals,
+            );
+            if !mem.is_empty() {
+                view_with_apis.push('\n');
+                view_with_apis.push_str(&mem);
+            }
+        }
+        if let Some(ref rec) = step_reconciliation {
+            let block = rec.to_prompt_block(1800);
+            if !block.is_empty() {
+                view_with_apis.push('\n');
+                view_with_apis.push_str(&block);
+            }
+        }
         if !captured_apis.is_empty() {
-            view_with_apis.push_str("\n# captured_xhr_json:");
+            view_with_apis.push_str("\n# captured_xhr_json (non-visible API payload):");
             for api in captured_apis.iter().take(2) {
                 view_with_apis.push_str(&format!(
                     "\n[XHR {}] {}",
@@ -2199,6 +2285,7 @@ pub async fn investigate_url<B: DecisionBackend + ?Sized>(
                             embeds_found: Vec::new(),
                             captured_apis: branch_apis,
                             signals: branch_snap.signals,
+                            reconciliation: None,
                             text: truncate_chars(&branch_snap.view, 18_000),
                             media_mime_type: None,
                             media_base64: None,
@@ -2219,7 +2306,7 @@ pub async fn investigate_url<B: DecisionBackend + ?Sized>(
         if (has_target >= 0.45 || relevance >= 2.2 || any_check_resolved_here)
             && captured_evidence_urls.insert(canon_snap_url.clone())
         {
-            let full_text = if opts.harvest_full_scroll
+            let mut full_text = if opts.harvest_full_scroll
                 && snap.scroll_height > snap.viewport_height * 1.35
                 && (has_target >= 0.55 || any_check_resolved_here)
             {
@@ -2233,6 +2320,11 @@ pub async fn investigate_url<B: DecisionBackend + ?Sized>(
             } else {
                 snap.view.clone()
             };
+            if let Some(ref vmd) = step_visible_md {
+                if vmd.len() > full_text.len() {
+                    full_text = vmd.clone();
+                }
+            }
 
             let all_urls: Vec<String> = snap.actions.iter().filter_map(|a| a.url.clone()).collect();
             let page_signals = extract_deterministic_signals(&full_text, &all_urls);
@@ -2254,6 +2346,7 @@ pub async fn investigate_url<B: DecisionBackend + ?Sized>(
                 embeds_found: embeds_found.clone(),
                 captured_apis,
                 signals: page_signals,
+                reconciliation: step_reconciliation.clone(),
                 text: truncate_chars(&full_text, 22_000),
                 media_mime_type: (opts.extract.is_some() && frame_b64.is_some())
                     .then(|| "image/jpeg".to_string()),
@@ -2514,6 +2607,7 @@ pub async fn investigate_url<B: DecisionBackend + ?Sized>(
                                         embeds_found: Vec::new(),
                                         captured_apis: Vec::new(),
                                         signals: sig,
+                                        reconciliation: None,
                                         text: ptxt.clone(),
                                         media_mime_type: None,
                                         media_base64: None,
@@ -2626,14 +2720,46 @@ pub async fn investigate_url<B: DecisionBackend + ?Sized>(
             if let Ok(post_snap) = session.probe_actions(&opts.probe).await {
                 report.total_capture_ms += post_snap.probe_ms;
                 report.final_url = post_snap.url.clone();
-                let post_apis = if opts.capture_xhr_json {
-                    session
-                        .take_captured_responses()
-                        .await
-                        .map(filter_captured_apis)
-                        .unwrap_or_default()
+                let (post_apis, post_structured) = tokio::join!(
+                    async {
+                        if opts.capture_xhr_json {
+                            session
+                                .take_captured_responses()
+                                .await
+                                .map(filter_captured_apis)
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        }
+                    },
+                    async {
+                        if opts.reconcile_embedded_json {
+                            session.extract_structured().await.ok()
+                        } else {
+                            None
+                        }
+                    }
+                );
+                let post_reconciliation = if opts.reconcile_embedded_json {
+                    let s_ref = post_structured.unwrap_or_default();
+                    let xhr_pairs: Vec<(String, String)> = post_apis
+                        .iter()
+                        .map(|a| (a.url.clone(), a.snippet.clone()))
+                        .collect();
+                    if !s_ref.is_empty() || !xhr_pairs.is_empty() {
+                        let rec = crate::structured::reconcile_embedded_with_visible(
+                            &s_ref,
+                            &xhr_pairs,
+                            &post_snap.text_evidence,
+                            Some(&effective_goal),
+                            20,
+                        );
+                        (!rec.is_empty()).then_some(rec)
+                    } else {
+                        None
+                    }
                 } else {
-                    Vec::new()
+                    None
                 };
                 let all_urls: Vec<String> = post_snap
                     .actions
@@ -2663,6 +2789,7 @@ pub async fn investigate_url<B: DecisionBackend + ?Sized>(
                         embeds_found: Vec::new(),
                         captured_apis: post_apis,
                         signals: post_sig,
+                        reconciliation: post_reconciliation,
                         text: truncate_chars(&post_snap.view, 22_000),
                         media_mime_type: None,
                         media_base64: None,
@@ -2712,6 +2839,217 @@ pub async fn investigate_url<B: DecisionBackend + ?Sized>(
         report.extraction.is_none() && (saw_low_confidence || !report.evidence.is_empty());
     report.total_wall_ms = wall_start.elapsed().as_secs_f64() * 1000.0;
     report
+}
+
+/// Compact cross-step evidence memory injected on `step_idx > 1` so the decision model knows what
+/// was already captured on prior pages and which audit checks remain open.
+pub(crate) fn build_evidence_memory_block(
+    evidence: &[EvidencePage],
+    check_results: &[AuditCheckResult],
+    signals: &ExtractedSignals,
+) -> String {
+    if evidence.is_empty() && check_results.iter().all(|c| !c.resolved) {
+        return String::new();
+    }
+    let mut out = String::from("# evidence_collected_so_far:\n");
+    for ev in evidence.iter().rev().take(4).rev() {
+        out.push_str(&format!(
+            "- page: {} (reason={}, target={:.2})\n",
+            truncate_chars(&ev.url, 90),
+            ev.reason,
+            ev.has_target_data
+        ));
+    }
+    let resolved_ids: Vec<&str> = check_results
+        .iter()
+        .filter(|c| c.resolved)
+        .map(|c| c.id.as_str())
+        .collect();
+    let open_ids: Vec<&str> = check_results
+        .iter()
+        .filter(|c| !c.resolved)
+        .map(|c| c.id.as_str())
+        .collect();
+    if !resolved_ids.is_empty() {
+        out.push_str(&format!("- checks_resolved: {}\n", resolved_ids.join(", ")));
+    }
+    if !open_ids.is_empty() {
+        out.push_str(&format!("- checks_still_open: {}\n", open_ids.join(", ")));
+    }
+    if !signals.promo_snippets.is_empty() {
+        let top: Vec<&str> = signals
+            .promo_snippets
+            .iter()
+            .take(3)
+            .map(String::as_str)
+            .collect();
+        out.push_str(&format!("- promos_seen: {}\n", top.join(" | ")));
+    }
+    if !signals.currency_amounts.is_empty() {
+        let top: Vec<&str> = signals
+            .currency_amounts
+            .iter()
+            .take(5)
+            .map(String::as_str)
+            .collect();
+        out.push_str(&format!("- amounts_seen: {}\n", top.join(", ")));
+    }
+    out
+}
+
+/// Result of asking a [`DecisionBackend`] whether an HTTP-first static HTML response is sufficient
+/// or should escalate to a full headless browser.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EscalationDecision {
+    pub escalate: bool,
+    pub confidence: f64,
+    pub static_prob: f64,
+    pub escalate_prob: f64,
+    pub latency_ms: f64,
+    pub input_tokens: u64,
+    pub cost_usd: f64,
+    pub reason: String,
+}
+
+/// Build a compact (~300-500 token) inspection summary of a static HTTP-first HTML document for
+/// decision-model browser-escalation classification.
+pub fn build_http_escalation_context(
+    url: &str,
+    html: &str,
+    visible_text: &str,
+    structured: &crate::structured::StructuredPageData,
+    goal: Option<&str>,
+) -> String {
+    let lower = html.to_ascii_lowercase();
+    let script_count = lower.matches("<script").count();
+    let iframe_count = lower.matches("<iframe").count();
+    let mut dynamic_hints: Vec<&str> = Vec::new();
+    for (needle, label) in [
+        ("settimeout", "setTimeout"),
+        ("sightmap", "sightmap_embed"),
+        ("rentcafe", "rentcafe_widget"),
+        ("__next_data__", "next_hydration"),
+        ("__next_f", "next_rsc"),
+        ("__nuxt__", "nuxt_hydration"),
+        ("data-reactroot", "react_root"),
+        ("modal", "modal_markup"),
+        ("popup", "popup_markup"),
+        ("popover", "popover_markup"),
+        ("loading...", "loading_placeholder"),
+        ("enable javascript", "js_required_msg"),
+    ] {
+        if lower.contains(needle) {
+            dynamic_hints.push(label);
+        }
+    }
+    let rec =
+        crate::structured::reconcile_embedded_with_visible(structured, &[], visible_text, goal, 10);
+    let mut ctx = format!(
+        "URL: {url}\nHTML bytes: {}\nVisible text chars: {}\nScripts: {script_count}, Iframes: {iframe_count}\nDynamic hints: {}\n",
+        html.len(),
+        visible_text.chars().count(),
+        if dynamic_hints.is_empty() {
+            "none".to_string()
+        } else {
+            dynamic_hints.join(", ")
+        }
+    );
+    if let Some(g) = goal {
+        if !g.trim().is_empty() {
+            ctx.push_str(&format!("Goal: {}\n", g.trim()));
+        }
+    }
+    ctx.push_str("\n# static_visible_text_preview:\n");
+    ctx.push_str(&truncate_chars(visible_text, 1000));
+    ctx.push('\n');
+    let rec_block = rec.to_prompt_block(700);
+    if !rec_block.is_empty() {
+        ctx.push('\n');
+        ctx.push_str(&rec_block);
+    }
+    ctx
+}
+
+/// Ask a [`DecisionBackend`] whether an HTTP-first static HTML fetch is sufficient or should
+/// escalate to a real headless browser (e.g., client-rendered pricing/inventory, delayed promo
+/// popovers, or hydration-only data not yet rendered in static HTML).
+pub async fn decide_browser_escalation<B: DecisionBackend + ?Sized>(
+    backend: &B,
+    url: &str,
+    html: &str,
+    visible_text: &str,
+    structured: &crate::structured::StructuredPageData,
+    goal: Option<&str>,
+    escalate_threshold: f64,
+) -> Result<EscalationDecision> {
+    let ctx = build_http_escalation_context(url, html, visible_text, structured, goal);
+    let prompt = match goal.map(str::trim).filter(|g| !g.is_empty()) {
+        Some(g) => format!(
+            "Goal: {g}. Is the static HTTP HTML already sufficient, or should we escalate to a real browser to render JS, delayed popovers, or dynamic widgets?"
+        ),
+        None => "Is this static HTTP HTML already complete and human-readable, or should we escalate to a real browser to render JS, delayed popovers, or dynamic widgets?".to_string(),
+    };
+    let mut criteria = BTreeMap::new();
+    criteria.insert(
+        "static_sufficient".to_string(),
+        "The static HTTP HTML already contains complete, human-readable content for the goal without needing JS execution or delayed overlays.".to_string(),
+    );
+    criteria.insert(
+        "escalate_browser".to_string(),
+        "Escalate to a real browser because key data requires JS rendering, interactive/iframe widgets, or delayed popovers/hydration.".to_string(),
+    );
+    let mut questions = BTreeMap::new();
+    questions.insert(
+        "needs_browser".to_string(),
+        DecisionQuestion::Choice {
+            instructions: prompt,
+            criteria,
+        },
+    );
+    let timed = backend.decide(DecisionInput::Text(ctx), questions).await?;
+    let ans = timed.response.answers.get("needs_browser");
+    let (static_prob, escalate_prob) = match ans {
+        Some(DecisionAnswer::Choice {
+            choice,
+            probabilities,
+            ..
+        }) => {
+            let sp = probabilities.get("static_sufficient").copied().unwrap_or(
+                if choice == "static_sufficient" {
+                    1.0
+                } else {
+                    0.0
+                },
+            );
+            let ep = probabilities.get("escalate_browser").copied().unwrap_or(
+                if choice == "escalate_browser" {
+                    1.0
+                } else {
+                    0.0
+                },
+            );
+            (sp, ep)
+        }
+        _ => (0.5, 0.5),
+    };
+    let escalate = escalate_prob >= escalate_threshold.clamp(0.1, 0.99);
+    let confidence = if escalate { escalate_prob } else { static_prob };
+    let cost_usd = backend.estimate_cost_usd(&timed.response.usage);
+    let reason = if escalate {
+        format!("decision_model_escalate (p={escalate_prob:.2})")
+    } else {
+        format!("decision_model_static_ok (p={static_prob:.2})")
+    };
+    Ok(EscalationDecision {
+        escalate,
+        confidence,
+        static_prob,
+        escalate_prob,
+        latency_ms: timed.latency_ms,
+        input_tokens: timed.response.usage.total_input_tokens,
+        cost_usd,
+        reason,
+    })
 }
 
 /// Run many investigations concurrently over a single shared [`AnthoEngine`] worker/context pool
