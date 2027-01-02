@@ -124,6 +124,9 @@ pub fn mcp_tools_schema() -> Value {
                     "force_dynamic": { "type": "boolean", "default": false, "description": "Trigger lazy-load scroll, deferred timers, and cookie dismissal." },
                     "if_none_match": { "type": "string", "description": "Optional ETag for HTTP 304 conditional fetch." },
                     "previous_content_hash": { "type": "string", "description": "Optional prior content_hash to detect unchanged pages." },
+                    "extract_prompt": { "type": "string", "description": "Optional one-shot LLM structured extraction prompt (returns JSON in extracted; auto-attaches a screenshot when an image-only overlay is present)." },
+                    "extract_schema": { "type": "object", "description": "Optional JSON Schema enforced on one-shot LLM structured extraction." },
+                    "extract_model": { "type": "string", "description": "Optional model override for one-shot structured extraction." },
                     "allow_private_network": { "type": "boolean", "default": false, "description": "Allow localhost/RFC1918/private IP URLs (default false for SSRF safety)." }
                 },
                 "required": ["url"]
@@ -542,6 +545,9 @@ async fn dispatch_tool_call(
                 force_dynamic: force_dynamic.then(DynamicLoadOptions::default),
                 if_none_match: opt_str("if_none_match"),
                 previous_content_hash: opt_str("previous_content_hash"),
+                extract_prompt: opt_str("extract_prompt"),
+                extract_schema: args.get("extract_schema").cloned(),
+                extract_model: opt_str("extract_model"),
                 ..Default::default()
             };
             let engine = get_or_launch_engine(cfg, engine_cell).await?;
@@ -550,6 +556,7 @@ async fn dispatch_tool_call(
                 && want_markdown
                 && !visible_only
                 && !want_actions
+                && meta.extracted.is_none()
                 && meta.markdown.is_some()
             {
                 let mut md = meta.markdown.unwrap_or_default();
@@ -1496,24 +1503,38 @@ mod tests {
                     frame_url: Some("https://widget.example.com/embed".into()),
                 },
             ],
-            overlays: vec![VisibleOverlaySection {
-                kind: "banner".into(),
-                selector_hint: ".promo".into(),
-                rect,
-                text: "1 Month Free!".into(),
-                links: vec![VisibleLink {
-                    text: "Details".into(),
-                    href: "https://example.com/specials".into(),
-                }],
-            }],
+            overlays: vec![
+                VisibleOverlaySection {
+                    kind: "banner".into(),
+                    selector_hint: ".promo".into(),
+                    rect: rect.clone(),
+                    text: "1 Month Free!".into(),
+                    links: vec![VisibleLink {
+                        text: "Details".into(),
+                        href: "https://example.com/specials".into(),
+                    }],
+                    image_urls: Vec::new(),
+                    image_only: false,
+                },
+                VisibleOverlaySection {
+                    kind: "drawer".into(),
+                    selector_hint: "#promo-tab".into(),
+                    rect,
+                    text: String::new(),
+                    links: Vec::new(),
+                    image_urls: vec!["https://example.com/promo-banner.jpg".into()],
+                    image_only: true,
+                },
+            ],
             stats: VisibleExtractionStats {
                 total_dom_elements: 10,
                 hidden_elements_skipped: 2,
                 occluded_elements_skipped: 0,
                 main_blocks_count: 3,
-                overlays_count: 1,
+                overlays_count: 2,
             },
         };
+        assert!(vp.has_image_only_overlay());
         let md = vp.to_markdown(Some("Example Apts"), Some("https://example.com"));
         assert!(md.contains("# Example Apts"));
         assert!(md.contains("Source: https://example.com"));
@@ -1523,5 +1544,6 @@ mod tests {
         assert!(md.contains("[Apply Now](https://example.com/apply)"));
         assert!(md.contains("## Overlays & Popups"));
         assert!(md.contains("1 Month Free! [Details](https://example.com/specials)"));
+        assert!(md.contains("[image-only overlay] ![](https://example.com/promo-banner.jpg)"));
     }
 }

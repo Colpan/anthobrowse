@@ -5,7 +5,7 @@ use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use flate2::read::GzDecoder;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::io::Read as _;
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ const MAX_REDIRECTS: usize = 5;
 /// Generic family names (`Chrome`, `Edge`, `Firefox`, `Safari`) randomly select a concrete profile
 /// from that browser family per request; use the explicit versioned/OS variants (e.g.
 /// `chrome_149_win`, `edge_148_win`, `firefox_151_win`, `safari_26_4_mac`) to pin a specific one.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HttpProfile {
     /// Default browser profile (resolves to a random modern Chrome profile).
@@ -35,38 +35,59 @@ pub enum HttpProfile {
     /// Randomly selects a Safari profile per request (`SAFARI_PROFILES`).
     Safari,
     /// Google Chrome 149 on Windows.
+    #[serde(rename = "chrome_149_win")]
     Chrome149Win,
     /// Google Chrome 149 on macOS.
+    #[serde(rename = "chrome_149_mac")]
     Chrome149Mac,
     /// Google Chrome 149 on Linux.
+    #[serde(rename = "chrome_149_linux")]
     Chrome149Linux,
     /// Google Chrome 146 on Windows.
+    #[serde(rename = "chrome_146_win")]
     Chrome146Win,
     /// Google Chrome 142 on Windows.
+    #[serde(rename = "chrome_142_win")]
     Chrome142Win,
     /// Microsoft Edge 148 on Windows.
+    #[serde(rename = "edge_148_win")]
     Edge148Win,
     /// Microsoft Edge 148 on macOS.
+    #[serde(rename = "edge_148_mac")]
     Edge148Mac,
     /// Mozilla Firefox 151 on Windows.
+    #[serde(rename = "firefox_151_win")]
     Firefox151Win,
     /// Mozilla Firefox 151 on macOS.
+    #[serde(rename = "firefox_151_mac")]
     Firefox151Mac,
     /// Mozilla Firefox 151 on Linux.
+    #[serde(rename = "firefox_151_linux")]
     Firefox151Linux,
     /// Mozilla Firefox 146 on Windows.
+    #[serde(rename = "firefox_146_win")]
     Firefox146Win,
     /// Apple Safari 26.4 on macOS.
-    #[serde(rename = "safari_26_4_mac", alias = "safari_26.4_mac")]
+    #[serde(rename = "safari_26_4_mac")]
     Safari26_4Mac,
     /// Apple Safari 18.5 on macOS.
-    #[serde(rename = "safari_18_5_mac", alias = "safari_18.5_mac")]
+    #[serde(rename = "safari_18_5_mac")]
     Safari18_5Mac,
     /// Apple Safari iOS 26.2 on iPhone.
-    #[serde(rename = "safari_ios_26_2", alias = "safari_ios_26.2")]
+    #[serde(rename = "safari_ios_26_2")]
     SafariIos26_2,
     /// Opera 131 on Windows.
+    #[serde(rename = "opera_131_win")]
     Opera131Win,
+}
+
+impl<'de> serde::Deserialize<'de> for HttpProfile {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::parse(&s).map_err(serde::de::Error::custom)
+    }
 }
 
 impl HttpProfile {

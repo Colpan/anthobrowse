@@ -298,6 +298,17 @@ pub struct DaemonCrawlRequest {
     /// Optional goal/keywords to prioritize when computing `meta.reconciliation`.
     #[serde(default)]
     pub reconcile_goal: Option<String>,
+    /// Optional one-shot LLM structured extraction prompt (requires `--features decision` and a
+    /// configured decision backend; uses visibility-filtered Markdown + reconciled embedded JSON,
+    /// and auto-attaches a JPEG screenshot when an image-only overlay is detected).
+    #[serde(default)]
+    pub extract_prompt: Option<String>,
+    /// Optional JSON Schema enforced on one-shot LLM structured extraction (`meta.extracted`).
+    #[serde(default)]
+    pub extract_schema: Option<serde_json::Value>,
+    /// Optional model override for one-shot structured extraction (defaults to `DEFAULT_EXTRACTION_MODEL`).
+    #[serde(default)]
+    pub extract_model: Option<String>,
     /// Optional stateful persistent session command (`open`, `act`, `screenshot`, `export`, `close`).
     #[serde(default)]
     pub session_cmd: Option<DaemonSessionCommand>,
@@ -438,6 +449,9 @@ impl Default for DaemonCrawlRequest {
             extract_structured: false,
             reconcile_embedded: false,
             reconcile_goal: None,
+            extract_prompt: None,
+            extract_schema: None,
+            extract_model: None,
             session_cmd: None,
             proxy_bypass_list: None,
             proxy_connect_timeout_ms: None,
@@ -676,6 +690,74 @@ fn shared_daemon_decision_backend() -> Result<Arc<dyn crate::decision::DecisionB
     let fresh = crate::decision::build_backend_from_env(None, None, None, None)?;
     let _ = BACKEND.set(Arc::clone(&fresh));
     Ok(fresh)
+}
+
+#[cfg(feature = "decision")]
+async fn run_one_shot_schema_extraction(
+    req: &DaemonCrawlRequest,
+    url: &str,
+    title: Option<&str>,
+    visible_md: &str,
+    reconciliation: Option<crate::structured::VisibilityReconciliation>,
+    screenshot_bytes: Option<&[u8]>,
+) -> Option<serde_json::Value> {
+    if req.extract_prompt.is_none() && req.extract_schema.is_none() {
+        return None;
+    }
+    let backend = shared_daemon_decision_backend().ok()?;
+    let prompt = req
+        .extract_prompt
+        .clone()
+        .unwrap_or_else(|| "Extract the requested structured fields from the page.".to_string());
+    let model = req
+        .extract_model
+        .clone()
+        .unwrap_or_else(|| crate::decision::DEFAULT_EXTRACTION_MODEL.to_string());
+    let spec = crate::decision::ExtractionSpec {
+        prompt: prompt.clone(),
+        response_schema: req.extract_schema.clone(),
+        model,
+    };
+    let (media_mime_type, media_base64) = match screenshot_bytes {
+        Some(bytes) if !bytes.is_empty() => {
+            use base64::Engine as _;
+            let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                "image/png"
+            } else {
+                "image/jpeg"
+            };
+            (
+                Some(mime.to_string()),
+                Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+            )
+        }
+        _ => (None, None),
+    };
+    let ev = crate::decision::EvidencePage {
+        url: url.to_string(),
+        title: title.unwrap_or_default().to_string(),
+        reason: "one_shot_crawl".to_string(),
+        modality: if media_base64.is_some() {
+            "multimodal".to_string()
+        } else {
+            "text".to_string()
+        },
+        has_target_data: 1.0,
+        page_relevance: 1.0,
+        embeds_found: Vec::new(),
+        captured_apis: Vec::new(),
+        signals: crate::action_probe::ExtractedSignals::default(),
+        reconciliation,
+        text: visible_md.to_string(),
+        media_mime_type,
+        media_base64,
+    };
+    let goal = req.reconcile_goal.as_deref().unwrap_or(prompt.as_str());
+    backend
+        .extract_structured(&spec, goal, &[ev])
+        .await
+        .ok()
+        .map(|r| r.data)
 }
 
 async fn shared_daemon_firefox_engine() -> Result<Arc<crate::bidi::FirefoxEngine>> {
@@ -1174,15 +1256,19 @@ async fn execute_firefox_daemon_crawl(
             }
         }
     }
+    let want_schema_extract = req.extract_prompt.is_some() || req.extract_schema.is_some();
     let vis_opts_opt = req.extract_visible.clone().or_else(|| {
-        (req.extract_markdown || req.reconcile_embedded).then(VisibleExtractOptions::default)
+        (req.extract_markdown || req.reconcile_embedded || want_schema_extract)
+            .then(VisibleExtractOptions::default)
     });
     let mut vis_text_for_reconcile: Option<String> = None;
+    let mut has_image_only_overlay = false;
     if let Some(vis_opts) = vis_opts_opt {
         match session.extract_visible(vis_opts).await {
             Ok(vp) => {
+                has_image_only_overlay = vp.has_image_only_overlay();
                 let md = vp.to_markdown(meta.title.as_deref(), Some(&req.url));
-                if req.reconcile_embedded {
+                if req.reconcile_embedded || want_schema_extract {
                     vis_text_for_reconcile = Some(md.clone());
                 }
                 if req.extract_markdown {
@@ -1198,7 +1284,7 @@ async fn execute_firefox_daemon_crawl(
             }
         }
     }
-    if let Some(html_opts) = req.extract_html {
+    if let Some(html_opts) = req.extract_html.clone() {
         match session.extract_html(html_opts).await {
             Ok(h) => {
                 meta.html = h.html;
@@ -1210,14 +1296,14 @@ async fn execute_firefox_daemon_crawl(
             }
         }
     }
-    if let Some(probe_opts) = req.probe_actions {
-        if let Ok(p) = session.probe_actions(&probe_opts).await {
+    if let Some(ref probe_opts) = req.probe_actions {
+        if let Ok(p) = session.probe_actions(probe_opts).await {
             meta.action_snapshot = Some(p);
         }
     }
-    if req.extract_structured || req.reconcile_embedded {
+    if req.extract_structured || req.reconcile_embedded || want_schema_extract {
         if let Ok(sd) = session.extract_structured().await {
-            if req.reconcile_embedded {
+            if req.reconcile_embedded || want_schema_extract {
                 if let Some(ref vt) = vis_text_for_reconcile {
                     let rec = crate::structured::reconcile_embedded_with_visible(
                         &sd,
@@ -1237,7 +1323,7 @@ async fn execute_firefox_daemon_crawl(
         }
     }
     let mut img = Vec::new();
-    if let Some(ss) = req.screenshot {
+    if let Some(ss) = req.screenshot.clone() {
         let fmt = if ss.format.eq_ignore_ascii_case("png") {
             ImageFormat::Png
         } else {
@@ -1262,6 +1348,39 @@ async fn execute_firefox_daemon_crawl(
             }
         }
     }
+    #[cfg(feature = "decision")]
+    if want_schema_extract && meta.extracted.is_none() {
+        let vision_shot: Option<Vec<u8>> = if !img.is_empty() {
+            None
+        } else if has_image_only_overlay {
+            session
+                .capture_screenshot(ScreenshotOptions::default())
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let shot_ref = if !img.is_empty() {
+            Some(img.as_slice())
+        } else {
+            vision_shot.as_deref()
+        };
+        let md_for_ext = vis_text_for_reconcile
+            .as_deref()
+            .or(meta.markdown.as_deref())
+            .unwrap_or("");
+        meta.extracted = run_one_shot_schema_extraction(
+            &req,
+            &req.url,
+            meta.title.as_deref(),
+            md_for_ext,
+            meta.reconciliation.clone(),
+            shot_ref,
+        )
+        .await;
+    }
+    #[cfg(not(feature = "decision"))]
+    let _ = has_image_only_overlay;
     if req.export_session {
         meta.session_state = session.export_session().await.ok();
     }
@@ -1769,13 +1888,35 @@ async fn execute_crawl_attempt(
                             http_first_hit: true,
                         };
                         let markdown = if req.extract_markdown {
-                            vis_md_str
+                            vis_md_str.clone()
                         } else {
                             None
                         };
+                        #[cfg(feature = "decision")]
+                        let extracted =
+                            if req.extract_prompt.is_some() || req.extract_schema.is_some() {
+                                let eff_url = tel.final_url.as_deref().unwrap_or(&req.url);
+                                let md_for_ext = vis_md_str.unwrap_or_else(|| {
+                                    visible_page.to_markdown(title.as_deref(), Some(eff_url))
+                                });
+                                run_one_shot_schema_extraction(
+                                    &req,
+                                    eff_url,
+                                    title.as_deref(),
+                                    &md_for_ext,
+                                    reconciliation.clone(),
+                                    None,
+                                )
+                                .await
+                            } else {
+                                None
+                            };
+                        #[cfg(not(feature = "decision"))]
+                        let extracted: Option<serde_json::Value> = None;
                         return (
                             DaemonCrawlMeta {
                                 title,
+                                extracted,
                                 html: if include_html { Some(html) } else { None },
                                 visible_page: req.extract_visible.as_ref().map(|_| visible_page),
                                 markdown,

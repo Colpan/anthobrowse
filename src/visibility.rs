@@ -58,6 +58,12 @@ pub struct VisibleOverlaySection {
     pub text: String,
     #[serde(default)]
     pub links: Vec<VisibleLink>,
+    /// Prominent visible image URLs (`<img>` or CSS `background-image`, >= 100x40px) inside this overlay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_urls: Vec<String>,
+    /// True when this overlay contains a prominent visible image with little or no text (e.g. an image-only promo banner/drawer).
+    #[serde(default)]
+    pub image_only: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -77,6 +83,11 @@ pub struct VisiblePageExtraction {
 }
 
 impl VisiblePageExtraction {
+    /// True when at least one active overlay contains a prominent visible image with little or no text.
+    pub fn has_image_only_overlay(&self) -> bool {
+        self.overlays.iter().any(|ov| ov.image_only)
+    }
+
     /// Renders visibility-filtered `main_blocks` and `overlays` into clean, token-efficient
     /// Markdown (headings, lists, links, blockquotes, code blocks, cross-origin iframe sections,
     /// and active overlay banners) with zero extra browser roundtrips.
@@ -184,7 +195,7 @@ pub fn render_visible_markdown(
         out.push_str("## Overlays & Popups\n\n");
         for ov in &vp.overlays {
             let txt = ov.text.trim();
-            if txt.is_empty() && ov.links.is_empty() {
+            if txt.is_empty() && ov.links.is_empty() && ov.image_urls.is_empty() {
                 continue;
             }
             out.push_str("- **[");
@@ -194,7 +205,21 @@ pub fn render_visible_markdown(
                 &ov.kind
             });
             out.push_str("]** ");
-            out.push_str(txt);
+            if !txt.is_empty() {
+                out.push_str(txt);
+            }
+            if ov.image_only {
+                if !txt.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str("[image-only overlay]");
+            }
+            for img in ov.image_urls.iter().take(4) {
+                let iu = img.trim();
+                if !iu.is_empty() {
+                    out.push_str(&format!(" ![]({iu})"));
+                }
+            }
             for lk in &ov.links {
                 let lt = lk.text.trim();
                 let lh = lk.href.trim();
@@ -1680,16 +1705,52 @@ pub fn build_visible_extract_js(opts: &VisibleExtractOptions) -> String {
   }}
 
   const overlays = [];
-  for (const ov of overlayMap.values()) {{
+  for (const [ovNode, ov] of overlayMap.entries()) {{
+    const imageUrlsSet = new Set();
+    try {{
+      const imgs = ovNode.querySelectorAll ? ovNode.querySelectorAll('img') : [];
+      for (const img of imgs) {{
+        const ir = rectInViewport(img);
+        if (ir.width < 100 || ir.height < 40) continue;
+        const cs = getComputedStyle(img);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) <= 0.02) continue;
+        const src = (img.currentSrc || img.src || '').trim();
+        if (src && !src.startsWith('data:image/gif;base64,R0lGOD') && imageUrlsSet.size < 6) {{
+          imageUrlsSet.add(src);
+        }}
+        const alt = (img.alt || '').trim();
+        if (alt && !ov.parts.includes(alt)) {{
+          ov.parts.push(alt);
+        }}
+      }}
+      const bgNodes = ovNode.querySelectorAll ? [ovNode, ...Array.from(ovNode.querySelectorAll('*')).slice(0, 64)] : [ovNode];
+      for (const bn of bgNodes) {{
+        if (imageUrlsSet.size >= 6) break;
+        const cs = getComputedStyle(bn);
+        const bg = cs && cs.backgroundImage;
+        if (!bg || bg === 'none' || !bg.includes('url(')) continue;
+        const br = rectInViewport(bn);
+        if (br.width < 100 || br.height < 40) continue;
+        const m = bg.match(/url\(["']?([^"')]+)["']?\)/);
+        if (m && m[1] && !m[1].startsWith('data:image/gif;base64,R0lGOD')) {{
+          imageUrlsSet.add(m[1]);
+        }}
+      }}
+    }} catch (_e) {{}}
     const text = ov.parts.join(' ').replace(/\s+/g, ' ').trim();
-    if (!text) continue;
+    const image_urls = Array.from(imageUrlsSet);
+    if (!text && image_urls.length === 0) continue;
+    const alnumLen = text.replace(/[^a-zA-Z0-9]/g, '').length;
+    const image_only = image_urls.length > 0 && alnumLen < 16;
     const links = Array.from(ov.linksMap.entries()).map(([href, ltext]) => ({{ text: ltext, href }}));
     overlays.push({{
       kind: ov.kind,
       selector_hint: ov.selector_hint,
       rect: ov.rect,
       text,
-      links
+      links,
+      image_urls,
+      image_only
     }});
   }}
 
