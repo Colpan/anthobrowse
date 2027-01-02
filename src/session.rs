@@ -1524,11 +1524,16 @@ impl CrawlSession {
         );
         let cdp = &self.worker.cdp;
         let sid = Some(self.session_id.as_str());
-        let tree = cdp.call("Page.getFrameTree", json!({}), sid).await?;
-        let frame = tree
-            .pointer("/frameTree/frame/id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("Missing top-level frame id"))?;
+        let frame = match self.net_tracker.main_frame_id() {
+            Some(fid) if !fid.is_empty() => fid,
+            _ => {
+                let tree = cdp.call("Page.getFrameTree", json!({}), sid).await?;
+                tree.pointer("/frameTree/frame/id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("Missing top-level frame id"))?
+                    .to_string()
+            }
+        };
         let paused = self.net_tracker.expect_document()?;
         let result = async {
             self.sync_fetch_interception(true, true).await?;

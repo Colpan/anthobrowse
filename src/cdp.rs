@@ -467,11 +467,10 @@ impl CdpConnection {
                     {
                         let _ = waiter.send(val);
                     }
-                } else if let (Some(method), Some(sid)) = (
-                    val.get("method").and_then(|s| s.as_str()),
-                    val.get("sessionId").and_then(|s| s.as_str()),
-                ) {
-                    dispatch_network_event(&trackers_reader, sid, method, &val);
+                } else if val.get("method").and_then(|s| s.as_str()).is_some()
+                    && val.get("sessionId").and_then(|s| s.as_str()).is_some()
+                {
+                    dispatch_network_event(&trackers_reader, val);
                 }
             }
             disc_reader.store(true, Ordering::Release);
@@ -553,7 +552,7 @@ impl CdpConnection {
             .send(Message::Text(payload.to_string()))
             .map_err(|_| anyhow!("CDP WebSocket writer closed"))?;
 
-        let resp = match tokio::time::timeout(timeout_dur, orx).await {
+        let mut resp = match tokio::time::timeout(timeout_dur, orx).await {
             Ok(Ok(v)) => v,
             Ok(Err(_)) => return Err(anyhow!("CDP response channel dropped on {method}")),
             Err(_) => {
@@ -567,25 +566,28 @@ impl CdpConnection {
         if let Some(err) = resp.get("error") {
             return Err(anyhow!("CDP error on {method}: {err}"));
         }
-        Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+        Ok(resp
+            .as_object_mut()
+            .and_then(|obj| obj.remove("result"))
+            .unwrap_or(Value::Null))
     }
 }
 
 fn dispatch_network_event(
     trackers: &Arc<Mutex<HashMap<String, Arc<SessionNetworkTracker>>>>,
-    session_id: &str,
-    method: &str,
-    val: &Value,
+    mut val: Value,
 ) {
-    let Some(tracker) = trackers
-        .lock()
-        .ok()
-        .and_then(|map| map.get(session_id).cloned())
-    else {
+    let Some(sid) = val.get("sessionId").and_then(|s| s.as_str()) else {
         return;
     };
-    if method == "Fetch.requestPaused" {
-        let params = val["params"].clone();
+    let Some(tracker) = trackers.lock().ok().and_then(|map| map.get(sid).cloned()) else {
+        return;
+    };
+    if val.get("method").and_then(|s| s.as_str()) == Some("Fetch.requestPaused") {
+        let params = val
+            .as_object_mut()
+            .and_then(|obj| obj.remove("params"))
+            .unwrap_or(Value::Null);
         let is_doc = params
             .get("resourceType")
             .and_then(Value::as_str)
@@ -606,6 +608,9 @@ fn dispatch_network_event(
         }
         return;
     }
+    let Some(method) = val.get("method").and_then(|s| s.as_str()) else {
+        return;
+    };
     let Some(req_id) = val.pointer("/params/requestId").and_then(|s| s.as_str()) else {
         return;
     };
@@ -783,103 +788,80 @@ mod tests {
             tracker.clone(),
         )])));
 
+        let send = |method: &str, params: serde_json::Value| {
+            dispatch_network_event(
+                &trackers,
+                json!({ "sessionId": "sess-1", "method": method, "params": params }),
+            );
+        };
+
         // Document main response captures 200 status
-        dispatch_network_event(
-            &trackers,
-            "sess-1",
+        send(
             "Network.requestWillBeSent",
-            &json!({
-                "params": {
-                    "requestId": "req-doc",
-                    "type": "Document",
-                    "request": { "url": "https://example.com/" }
-                }
+            json!({
+                "requestId": "req-doc",
+                "type": "Document",
+                "request": { "url": "https://example.com/" }
             }),
         );
-        dispatch_network_event(
-            &trackers,
-            "sess-1",
+        send(
             "Network.responseReceived",
-            &json!({
-                "params": {
-                    "requestId": "req-doc",
-                    "type": "Document",
-                    "frameId": "main-frame-1",
-                    "response": { "url": "https://example.com/", "status": 200 }
-                }
+            json!({
+                "requestId": "req-doc",
+                "type": "Document",
+                "frameId": "main-frame-1",
+                "response": { "url": "https://example.com/", "status": 200 }
             }),
         );
-        dispatch_network_event(
-            &trackers,
-            "sess-1",
+        send(
             "Network.loadingFinished",
-            &json!({ "params": { "requestId": "req-doc", "encodedDataLength": 1024 } }),
+            json!({ "requestId": "req-doc", "encodedDataLength": 1024 }),
         );
         assert_eq!(tracker.main_status_code(), Some(200));
 
         // Critical Script + Fetch requests count toward critical_inflight
-        dispatch_network_event(
-            &trackers,
-            "sess-1",
+        send(
             "Network.requestWillBeSent",
-            &json!({
-                "params": {
-                    "requestId": "req-js",
-                    "type": "Script",
-                    "request": { "url": "https://example.com/app.js" }
-                }
+            json!({
+                "requestId": "req-js",
+                "type": "Script",
+                "request": { "url": "https://example.com/app.js" }
             }),
         );
-        dispatch_network_event(
-            &trackers,
-            "sess-1",
+        send(
             "Network.requestWillBeSent",
-            &json!({
-                "params": {
-                    "requestId": "req-api",
-                    "type": "Fetch",
-                    "request": { "url": "https://example.com/api/units" }
-                }
+            json!({
+                "requestId": "req-api",
+                "type": "Fetch",
+                "request": { "url": "https://example.com/api/units" }
             }),
         );
         // Image & analytics beacon XHR do not count toward critical_inflight
-        dispatch_network_event(
-            &trackers,
-            "sess-1",
+        send(
             "Network.requestWillBeSent",
-            &json!({
-                "params": {
-                    "requestId": "req-img",
-                    "type": "Image",
-                    "request": { "url": "https://example.com/hero.jpg" }
-                }
+            json!({
+                "requestId": "req-img",
+                "type": "Image",
+                "request": { "url": "https://example.com/hero.jpg" }
             }),
         );
-        dispatch_network_event(
-            &trackers,
-            "sess-1",
+        send(
             "Network.requestWillBeSent",
-            &json!({
-                "params": {
-                    "requestId": "req-ga",
-                    "type": "XHR",
-                    "request": { "url": "https://www.google-analytics.com/g/collect?v=2" }
-                }
+            json!({
+                "requestId": "req-ga",
+                "type": "XHR",
+                "request": { "url": "https://www.google-analytics.com/g/collect?v=2" }
             }),
         );
         assert_eq!(tracker.critical_inflight_and_quiet().0, 2);
 
-        dispatch_network_event(
-            &trackers,
-            "sess-1",
+        send(
             "Network.loadingFinished",
-            &json!({ "params": { "requestId": "req-js", "encodedDataLength": 2048 } }),
+            json!({ "requestId": "req-js", "encodedDataLength": 2048 }),
         );
-        dispatch_network_event(
-            &trackers,
-            "sess-1",
+        send(
             "Network.loadingFinished",
-            &json!({ "params": { "requestId": "req-api", "encodedDataLength": 512 } }),
+            json!({ "requestId": "req-api", "encodedDataLength": 512 }),
         );
         assert_eq!(tracker.critical_inflight_and_quiet().0, 0);
     }
