@@ -301,9 +301,18 @@ pub struct DaemonCrawlRequest {
     pub strict_steps: bool,
     #[serde(default)]
     pub viewport_width: Option<u32>,
-    /// Optional named browser stealth preset (e.g. `"win11_desktop_1080"`, `"mac_m3_pro"`, `"random"`).
+    /// Optional named browser stealth preset (e.g. `"win11_desktop_1080"`, `"mac_m3_pro"`, `"android_pixel_9"`, `"random"`).
     #[serde(default)]
     pub profile: Option<String>,
+    /// Optional BCP-47 locale override (e.g. `"en-GB"`, `"de-DE"`, `"ja-JP"`).
+    #[serde(default)]
+    pub locale: Option<String>,
+    /// Enable deterministic per-session Canvas & AudioContext micro-noise.
+    #[serde(default)]
+    pub fingerprint_noise: bool,
+    /// Browser engine to use for this request: `"chrome"` (default) or `"firefox"` (WebDriver BiDi).
+    #[serde(default)]
+    pub engine: Option<String>,
     #[serde(default)]
     pub screenshot: Option<DaemonScreenshotSpec>,
     /// When `true`, exports Chrome cookies (including `HttpOnly`), matching `User-Agent`, and
@@ -371,6 +380,9 @@ impl Default for DaemonCrawlRequest {
             strict_steps: false,
             viewport_width: None,
             profile: None,
+            locale: None,
+            fingerprint_noise: false,
+            engine: None,
             timezone: None,
             screenshot: None,
             export_session: false,
@@ -556,6 +568,177 @@ fn shared_daemon_decisions_client() -> Result<crate::decision::DecisionsClient> 
     Ok(fresh)
 }
 
+async fn shared_daemon_firefox_engine() -> Result<Arc<crate::bidi::FirefoxEngine>> {
+    static FF_ENGINE: tokio::sync::OnceCell<Arc<crate::bidi::FirefoxEngine>> =
+        tokio::sync::OnceCell::const_new();
+    FF_ENGINE
+        .get_or_try_init(|| async {
+            let binary_path = std::env::var("ANTHOBROWSE_FIREFOX_BIN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from);
+            crate::bidi::FirefoxEngine::launch(crate::bidi::FirefoxConfig { binary_path }).await
+        })
+        .await
+        .cloned()
+}
+
+async fn execute_firefox_daemon_crawl(
+    req: DaemonCrawlRequest,
+    sess_opts: SessionOptions,
+    proxy_escalated: bool,
+) -> (DaemonCrawlMeta, Vec<u8>) {
+    let ff = match shared_daemon_firefox_engine().await {
+        Ok(e) => e,
+        Err(e) => return (DaemonCrawlMeta::err(format!("{e:#}")), Vec::new()),
+    };
+    let session = match ff.new_session(sess_opts).await {
+        Ok(s) => s,
+        Err(e) => return (DaemonCrawlMeta::err(format!("{e:#}")), Vec::new()),
+    };
+    if let Err(e) = session
+        .goto_ready(
+            &req.url,
+            req.ready_js.as_deref(),
+            req.ready_selector.as_deref(),
+        )
+        .await
+    {
+        let mut tel = session.telemetry();
+        tel.proxy_escalated = proxy_escalated;
+        let _ = session.close().await;
+        let mut meta = DaemonCrawlMeta::err(format!("{e:#}"));
+        meta.telemetry = Some(tel);
+        return (meta, Vec::new());
+    }
+    if req.dismiss_cookies == Some(true) || req.force_dynamic.is_some() {
+        let _ = session.dismiss_cookie_banners().await;
+    }
+
+    let mut meta = DaemonCrawlMeta {
+        ok: true,
+        error: None,
+        title: session
+            .evaluate("document.title")
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string)),
+        html: None,
+        visible_html: None,
+        extracted: None,
+        visible_page: None,
+        structured_data: None,
+        action_snapshot: None,
+        #[cfg(feature = "decision")]
+        investigation: None,
+        visibility: Vec::new(),
+        captured_responses: Vec::new(),
+        step_results: Vec::new(),
+        step_screenshots: Vec::new(),
+        not_modified: false,
+        content_hash: None,
+        etag: None,
+        last_modified: None,
+        session_state: None,
+        telemetry: None,
+    };
+    if !req.selectors.is_empty() {
+        let refs: Vec<&str> = req.selectors.iter().map(String::as_str).collect();
+        match session.query_visibility(&refs).await {
+            Ok(v) => meta.visibility = v,
+            Err(e) => {
+                let _ = session.close().await;
+                return (DaemonCrawlMeta::err(format!("{e:#}")), Vec::new());
+            }
+        }
+    }
+    if let Some(ref js) = req.extract_js {
+        match session.evaluate(js).await {
+            Ok(v) => meta.extracted = Some(v),
+            Err(e) => {
+                let _ = session.close().await;
+                return (DaemonCrawlMeta::err(format!("{e:#}")), Vec::new());
+            }
+        }
+    }
+    if let Some(vis_opts) = req.extract_visible {
+        match session.extract_visible(vis_opts).await {
+            Ok(vp) => meta.visible_page = Some(vp),
+            Err(e) => {
+                let _ = session.close().await;
+                return (DaemonCrawlMeta::err(format!("{e:#}")), Vec::new());
+            }
+        }
+    }
+    if let Some(html_opts) = req.extract_html {
+        match session.extract_html(html_opts).await {
+            Ok(h) => {
+                meta.html = h.html;
+                meta.visible_html = h.visible_html;
+            }
+            Err(e) => {
+                let _ = session.close().await;
+                return (DaemonCrawlMeta::err(format!("{e:#}")), Vec::new());
+            }
+        }
+    }
+    if let Some(probe_opts) = req.probe_actions {
+        if let Ok(p) = session.probe_actions(&probe_opts).await {
+            meta.action_snapshot = Some(p);
+        }
+    }
+    if req.extract_structured {
+        if let Ok(sd) = session.extract_structured().await {
+            meta.structured_data = Some(sd);
+        }
+    }
+    let mut img = Vec::new();
+    if let Some(ss) = req.screenshot {
+        let fmt = if ss.format.eq_ignore_ascii_case("png") {
+            ImageFormat::Png
+        } else {
+            ImageFormat::Jpeg(ss.quality)
+        };
+        match session
+            .capture_screenshot(ScreenshotOptions {
+                format: fmt,
+                full_page: ss.full_page,
+                strip_overlays: ss.strip_overlays,
+                output_width: ss.output_width,
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(bytes) => {
+                img = bytes;
+            }
+            Err(e) => {
+                let _ = session.close().await;
+                return (DaemonCrawlMeta::err(format!("{e:#}")), Vec::new());
+            }
+        }
+    }
+    if req.export_session {
+        meta.session_state = session.export_session().await.ok();
+    }
+    meta.content_hash = crate::http_first::compute_content_hash(
+        meta.visible_page.as_ref(),
+        meta.structured_data.as_ref(),
+        meta.html.as_deref(),
+    );
+    meta.not_modified = req
+        .previous_content_hash
+        .as_deref()
+        .zip(meta.content_hash.as_deref())
+        .is_some_and(|(prev, cur)| prev == cur);
+    let mut tel = session.telemetry();
+    tel.proxy_escalated = proxy_escalated;
+    meta.telemetry = Some(tel);
+    let _ = session.close().await;
+    (meta, img)
+}
+
 pub(crate) async fn execute_crawl_request(
     engine: &Arc<AnthoEngine>,
     req: DaemonCrawlRequest,
@@ -635,7 +818,7 @@ async fn execute_crawl_attempt(
         stub_blocked_resources: req.stub_blocked_resources || req.bandwidth_saver,
         use_shared_cache: req.use_shared_cache || req.bandwidth_saver,
         accelerate_timers: req.accelerate_timers,
-        proxy_bypass_list: req.proxy_bypass_list.unwrap_or_default(),
+        proxy_bypass_list: req.proxy_bypass_list.clone().unwrap_or_default(),
         proxy_connect_timeout_ms: req
             .proxy_connect_timeout_ms
             .unwrap_or(defaults.proxy_connect_timeout_ms),
@@ -650,8 +833,10 @@ async fn execute_crawl_attempt(
         viewport_width: req.viewport_width,
         timezone: req.timezone.clone(),
         profile: req.profile.clone(),
-        extra_blocked_urls: req.extra_blocked_urls,
-        capture_url_patterns: req.capture_url_patterns,
+        locale: req.locale.clone(),
+        fingerprint_noise: req.fingerprint_noise,
+        extra_blocked_urls: req.extra_blocked_urls.clone(),
+        capture_url_patterns: req.capture_url_patterns.clone(),
         context_key: req.context_key.clone(),
         context_ttl_secs: req.context_ttl_secs.unwrap_or(defaults.context_ttl_secs),
         clear_cookies_on_reuse: req.clear_cookies_on_reuse,
@@ -659,6 +844,28 @@ async fn execute_crawl_attempt(
         extra_headers: req.extra_headers.clone(),
         initial_cookies: req.cookies.clone(),
     };
+
+    if let Some(eng) = req
+        .engine
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if eng.eq_ignore_ascii_case("firefox")
+            || eng.eq_ignore_ascii_case("gecko")
+            || eng.eq_ignore_ascii_case("bidi")
+        {
+            return execute_firefox_daemon_crawl(req, sess_opts, proxy_escalated).await;
+        }
+        if !eng.eq_ignore_ascii_case("chrome") && !eng.eq_ignore_ascii_case("chromium") {
+            return (
+                DaemonCrawlMeta::err(format!(
+                    "Unknown engine '{eng}' (expected chrome or firefox)"
+                )),
+                Vec::new(),
+            );
+        }
+    }
 
     if let Some(inv_spec) = req.investigate {
         #[cfg(not(feature = "decision"))]

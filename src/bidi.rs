@@ -621,18 +621,125 @@ user_pref("media.peerconnection.enabled", false);
             .ok_or_else(|| anyhow!("Missing context in BiDi response: {tab_res}"))?
             .to_string();
 
-        let vw = opts.viewport_width.unwrap_or(1920);
-        let vh = 1080u32;
+        let mut profile = match (&opts.stealth, opts.profile.as_deref()) {
+            (Some(s), _) => s.clone(),
+            (None, Some(name)) => {
+                crate::stealth::StealthProfile::from_preset(name, &self.browser_version)?
+            }
+            (None, None) => {
+                crate::stealth::StealthProfile::default_for_version(&self.browser_version)
+            }
+        };
+        if let Some(vw) = opts.viewport_width.filter(|&w| w > 0) {
+            profile.viewport_width = vw;
+        }
+        let mut vp_params = json!({
+            "context": context_id,
+            "viewport": { "width": profile.viewport_width, "height": profile.viewport_height },
+        });
+        if profile.device_scale_factor > 1.0 {
+            vp_params["devicePixelRatio"] = json!(profile.device_scale_factor);
+        }
         let _ = self
             .bidi
-            .call(
-                "browsingContext.setViewport",
-                json!({
-                    "context": context_id,
-                    "viewport": { "width": vw, "height": vh }
-                }),
-            )
+            .call("browsingContext.setViewport", vp_params)
             .await;
+
+        if let Some(loc) = opts
+            .locale
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+        {
+            anyhow::ensure!(
+                crate::stealth::is_valid_bcp47_locale(loc),
+                "Invalid BCP-47 locale '{loc}' (expected e.g. en-GB, de-DE, ja-JP)"
+            );
+            let _ = self
+                .bidi
+                .call(
+                    "emulation.setLocaleOverride",
+                    json!({
+                        "contexts": [context_id],
+                        "locale": loc,
+                    }),
+                )
+                .await;
+        }
+
+        if opts.profile.is_some() || opts.stealth.is_some() || opts.fingerprint_noise {
+            let noise_js = if opts.fingerprint_noise {
+                let seed = crate::stealth::deterministic_noise_seed(opts.context_key.as_deref());
+                let s32 = ((seed ^ (seed >> 32)) as u32) | 1;
+                format!(
+                    r#"
+  try {{
+    const SEED = {s32} >>> 0;
+    if (typeof CanvasRenderingContext2D !== 'undefined' && CanvasRenderingContext2D.prototype.getImageData) {{
+      const origGet = CanvasRenderingContext2D.prototype.getImageData;
+      CanvasRenderingContext2D.prototype.getImageData = function(...args) {{
+        const img = origGet.apply(this, args);
+        try {{
+          if (img && img.data && img.data.length >= 16) {{
+            const n = img.data.length >>> 2;
+            const idx = (SEED % n) * 4;
+            if (img.data[idx + 3] > 0) {{
+              img.data[idx] = img.data[idx] === 255 ? 254 : img.data[idx] + 1;
+            }}
+          }}
+        }} catch (_) {{}}
+        return img;
+      }};
+    }}
+    if (typeof AudioBuffer !== 'undefined' && AudioBuffer.prototype.getChannelData) {{
+      const touched = new WeakSet();
+      const origChan = AudioBuffer.prototype.getChannelData;
+      AudioBuffer.prototype.getChannelData = function(ch) {{
+        const arr = origChan.call(this, ch);
+        try {{
+          if (arr && arr.length > 8 && !touched.has(arr)) {{
+            touched.add(arr);
+            arr[SEED % arr.length] += 1e-7;
+          }}
+        }} catch (_) {{}}
+        return arr;
+      }};
+    }}
+  }} catch (_) {{}}
+"#
+                )
+            } else {
+                String::new()
+            };
+            let ctx_preload = format!(
+                r#"() => {{
+  const patchGL = (proto) => {{
+    if (!proto || !proto.getParameter) return;
+    const orig = proto.getParameter;
+    proto.getParameter = function(p) {{
+      if (p === 37445) return {vendor:?};
+      if (p === 37446) return {renderer:?};
+      return orig.call(this, p);
+    }};
+  }};
+  if (typeof WebGLRenderingContext !== 'undefined') patchGL(WebGLRenderingContext.prototype);
+  if (typeof WebGL2RenderingContext !== 'undefined') patchGL(WebGL2RenderingContext.prototype);
+{noise_js}}}"#,
+                vendor = profile.webgl_vendor,
+                renderer = profile.webgl_renderer,
+                noise_js = noise_js,
+            );
+            let _ = self
+                .bidi
+                .call(
+                    "script.addPreloadScript",
+                    json!({
+                        "functionDeclaration": ctx_preload,
+                        "contexts": [context_id],
+                    }),
+                )
+                .await;
+        }
 
         let local_proxy = proxy_bridge.as_ref().map(|b| b.browser_context_proxy_arg());
         let cache_key = opts

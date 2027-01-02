@@ -142,8 +142,13 @@ pub struct SessionOptions {
     /// host OS / `TZ` timezone with zero network calls.
     pub timezone: Option<String>,
     /// Optional named browser stealth preset (e.g. `"win11_desktop_1080"`, `"mac_m3_pro"`,
-    /// `"linux_amd_1440"`, `"random"`, `"random_host"`). Ignored when `stealth` is explicitly set.
+    /// `"linux_amd_1440"`, `"android_pixel_9"`, `"random"`, `"random_host"`). Ignored when `stealth` is explicitly set.
     pub profile: Option<String>,
+    /// Optional BCP-47 locale override (e.g. `"en-GB"`, `"de-DE"`, `"ja-JP"`). Defaults to `"en-US"`.
+    pub locale: Option<String>,
+    /// Enable deterministic per-session Canvas & AudioContext micro-noise (seeded from `context_key`
+    /// when set, or uniquely per session). Default `false`.
+    pub fingerprint_noise: bool,
 }
 
 /// Serializable browser/HTTP cookie for two-way Browser ↔ HTTP session handoff.
@@ -265,6 +270,8 @@ impl Default for SessionOptions {
             initial_cookies: Vec::new(),
             timezone: None,
             profile: None,
+            locale: None,
+            fingerprint_noise: false,
         }
     }
 }
@@ -996,6 +1003,24 @@ impl CrawlSession {
         };
         if let Some(vw) = opts.viewport_width.filter(|&w| w > 0) {
             profile.viewport_width = vw;
+        }
+        if let Some(loc) = opts
+            .locale
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+        {
+            anyhow::ensure!(
+                crate::stealth::is_valid_bcp47_locale(loc),
+                "Invalid BCP-47 locale '{loc}' (expected e.g. en-GB, de-DE, ja-JP)"
+            );
+            profile.locale = loc.to_string();
+            profile.accept_language = loc.to_string();
+        }
+        if opts.fingerprint_noise && profile.fingerprint_noise_seed.is_none() {
+            profile.fingerprint_noise_seed = Some(crate::stealth::deterministic_noise_seed(
+                opts.context_key.as_deref(),
+            ));
         }
         let local_proxy = proxy_bridge.as_ref().map(|b| b.browser_context_proxy_arg());
         let tz_cache_key = opts.context_key.as_deref().map(str::to_string).or_else(|| {
@@ -3469,6 +3494,107 @@ impl CrawlSession {
         Ok(out)
     }
 
+    /// Dispatches a genuine, `isTrusted: true` mouse click at `(x, y)` via CDP
+    /// `Input.dispatchMouseEvent`, tracing a short quadratic Bezier curve with realistic hover
+    /// and press-release dwell timing so behavioral anti-bot checks see natural pointer motion.
+    pub async fn humanized_click(&self, x: f64, y: f64) -> Result<()> {
+        let jitter = |max: usize| crate::stealth::pick_pseudo_random_index(max.max(1));
+        let start_x = (x - 80.0 - (jitter(90) as f64)).max(12.0);
+        let start_y = (y - 45.0 + (jitter(90) as f64)).max(12.0);
+        let ctrl_x = (start_x + x) * 0.5 + (jitter(40) as f64 - 20.0);
+        let ctrl_y = (start_y + y) * 0.5 + (jitter(40) as f64 - 20.0);
+        let target_x = (x + (jitter(5) as f64 - 2.0)).max(1.0);
+        let target_y = (y + (jitter(5) as f64 - 2.0)).max(1.0);
+
+        let steps = 6usize;
+        for s in 1..=steps {
+            let t = s as f64 / steps as f64;
+            let inv = 1.0 - t;
+            let px = inv * inv * start_x + 2.0 * inv * t * ctrl_x + t * t * target_x;
+            let py = inv * inv * start_y + 2.0 * inv * t * ctrl_y + t * t * target_y;
+            let _ = self
+                .worker
+                .cdp
+                .call(
+                    "Input.dispatchMouseEvent",
+                    json!({
+                        "type": "mouseMoved",
+                        "x": px,
+                        "y": py,
+                    }),
+                    Some(&self.session_id),
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(8 + jitter(12) as u64)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(18 + jitter(24) as u64)).await;
+        self.worker
+            .cdp
+            .call(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mousePressed",
+                    "x": target_x,
+                    "y": target_y,
+                    "button": "left",
+                    "clickCount": 1,
+                }),
+                Some(&self.session_id),
+            )
+            .await?;
+        tokio::time::sleep(Duration::from_millis(28 + jitter(40) as u64)).await;
+        self.worker
+            .cdp
+            .call(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseReleased",
+                    "x": target_x,
+                    "y": target_y,
+                    "button": "left",
+                    "clickCount": 1,
+                }),
+                Some(&self.session_id),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Dispatches genuine, `isTrusted: true` keyboard input via CDP `Input.dispatchKeyEvent`
+    /// with realistic per-keystroke timing jitter.
+    pub async fn humanized_type(&self, text: &str) -> Result<()> {
+        for ch in text.chars() {
+            let s = ch.to_string();
+            self.worker
+                .cdp
+                .call(
+                    "Input.dispatchKeyEvent",
+                    json!({
+                        "type": "keyDown",
+                        "text": s,
+                        "unmodifiedText": s,
+                        "key": s,
+                    }),
+                    Some(&self.session_id),
+                )
+                .await?;
+            self.worker
+                .cdp
+                .call(
+                    "Input.dispatchKeyEvent",
+                    json!({
+                        "type": "keyUp",
+                        "key": s,
+                    }),
+                    Some(&self.session_id),
+                )
+                .await?;
+            let delay_ms = 14 + crate::stealth::pick_pseudo_random_index(28) as u64;
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        Ok(())
+    }
+
     /// Executes an ordered sequence of stateful interactions, waits, extractions, and on-demand
     /// screenshots inside this single isolated `CrawlSession` at 0 FPS. Post-navigation step
     /// failures record `StepOutput::error` without discarding earlier HTML or screenshots.
@@ -3543,45 +3669,105 @@ impl CrawlSession {
                 self.goto_document(url, headers, body_base64).await?;
             }
             CrawlStep::Click { selector } => {
-                let clicked = self
+                let target = self
                     .evaluate(&format!(
                         r#"(() => {{
                             {DEEP_QUERY_HELPERS_JS}
                             const el = deepQuerySelector({selector:?});
-                            if (!el) return false;
+                            if (!el) return null;
                             el.scrollIntoView({{ behavior: 'instant', block: 'center' }});
+                            const r = el.getBoundingClientRect();
+                            if (r && r.width > 0 && r.height > 0) {{
+                                return {{ x: r.left + r.width * 0.5, y: r.top + r.height * 0.5, visible: true }};
+                            }}
                             el.click();
-                            return true;
+                            return {{ visible: false }};
                         }})()"#
                     ))
                     .await?;
-                if clicked != Value::Bool(true) {
+                if target.is_null() {
                     return Err(anyhow!("Click target not found: {selector}"));
+                }
+                if target.get("visible").and_then(|v| v.as_bool()) == Some(true) {
+                    if let (Some(x), Some(y)) = (
+                        target.get("x").and_then(|v| v.as_f64()),
+                        target.get("y").and_then(|v| v.as_f64()),
+                    ) {
+                        self.humanized_click(x, y).await?;
+                    }
                 }
                 let _ = self.tick_paintless(2).await;
                 self.wait_for_interaction_settle(2_500, false).await;
             }
             CrawlStep::Fill { selector, value } => {
-                let filled = self
+                let target = self
                     .evaluate(&format!(
                         r#"(() => {{
                             {DEEP_QUERY_HELPERS_JS}
                             const el = deepQuerySelector({selector:?});
-                            if (!el) return false;
-                            const proto = el.tagName === 'TEXTAREA'
-                                ? HTMLTextAreaElement.prototype
-                                : HTMLInputElement.prototype;
-                            const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                            if (setter) setter.call(el, {value:?});
-                            else el.value = {value:?};
-                            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                            el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                            return true;
+                            if (!el) return null;
+                            el.scrollIntoView({{ behavior: 'instant', block: 'center' }});
+                            const r = el.getBoundingClientRect();
+                            if (r && r.width > 0 && r.height > 0) {{
+                                return {{ x: r.left + r.width * 0.5, y: r.top + r.height * 0.5, visible: true }};
+                            }}
+                            return {{ visible: false }};
                         }})()"#
                     ))
                     .await?;
-                if filled != Value::Bool(true) {
+                if target.is_null() {
                     return Err(anyhow!("Fill target not found: {selector}"));
+                }
+                let is_visible = target.get("visible").and_then(|v| v.as_bool()) == Some(true);
+                if is_visible && value.chars().count() <= 120 {
+                    if let (Some(x), Some(y)) = (
+                        target.get("x").and_then(|v| v.as_f64()),
+                        target.get("y").and_then(|v| v.as_f64()),
+                    ) {
+                        self.humanized_click(x, y).await?;
+                    }
+                    // Clear any pre-existing value cleanly before typing
+                    let _ = self
+                        .evaluate(&format!(
+                            r#"(() => {{
+                                {DEEP_QUERY_HELPERS_JS}
+                                const el = deepQuerySelector({selector:?});
+                                if (el) {{ el.focus(); if ('value' in el) el.value = ''; }}
+                            }})()"#
+                        ))
+                        .await;
+                    self.humanized_type(value).await?;
+                    let _ = self
+                        .evaluate(&format!(
+                            r#"(() => {{
+                                {DEEP_QUERY_HELPERS_JS}
+                                const el = deepQuerySelector({selector:?});
+                                if (el) el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                            }})()"#
+                        ))
+                        .await;
+                } else {
+                    let filled = self
+                        .evaluate(&format!(
+                            r#"(() => {{
+                                {DEEP_QUERY_HELPERS_JS}
+                                const el = deepQuerySelector({selector:?});
+                                if (!el) return false;
+                                const proto = el.tagName === 'TEXTAREA'
+                                    ? HTMLTextAreaElement.prototype
+                                    : HTMLInputElement.prototype;
+                                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                                if (setter) setter.call(el, {value:?});
+                                else el.value = {value:?};
+                                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                                el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                                return true;
+                            }})()"#
+                        ))
+                        .await?;
+                    if filled != Value::Bool(true) {
+                        return Err(anyhow!("Fill target not found: {selector}"));
+                    }
                 }
                 let _ = self.tick_paintless(1).await;
             }
