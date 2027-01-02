@@ -1,4 +1,5 @@
 pub mod action_probe;
+pub mod bidi;
 pub mod cache;
 pub mod cdp;
 pub mod daemon;
@@ -23,6 +24,9 @@ pub use action_probe::{
     canonicalize_visit_url, extract_deterministic_signals, is_junk_embed_url, is_pdf_url,
     merge_scrolled_views, ActionItem, ActionKind, ActionProbeOptions, ActionSnapshot,
     ExtractedSignals,
+};
+pub use bidi::{
+    locate_firefox_binary, BiDiConnection, FirefoxConfig, FirefoxEngine, FirefoxSession,
 };
 pub use cache::{AssetCacheConfig, AssetCacheStats, SharedAssetCache, StubPolicy, SyntheticStub};
 #[cfg(unix)]
