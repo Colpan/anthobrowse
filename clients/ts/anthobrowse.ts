@@ -65,6 +65,7 @@ export interface CrawlRequest {
   profile?: string;
   locale?: string;
   fingerprint_noise?: boolean;
+  extract_markdown?: boolean;
   engine?: "chrome" | "firefox";
   export_session?: boolean;
   extra_headers?: Record<string, string>;
@@ -103,6 +104,7 @@ export interface CrawlResponse {
   html?: string;
   visible_html?: string;
   visible_page?: Record<string, unknown>;
+  markdown?: string;
   structured_data?: Record<string, unknown>;
   not_modified?: boolean;
   content_hash?: string;

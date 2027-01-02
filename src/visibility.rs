@@ -76,6 +76,131 @@ pub struct VisiblePageExtraction {
     pub stats: VisibleExtractionStats,
 }
 
+impl VisiblePageExtraction {
+    /// Renders visibility-filtered `main_blocks` and `overlays` into clean, token-efficient
+    /// Markdown (headings, lists, links, blockquotes, code blocks, cross-origin iframe sections,
+    /// and active overlay banners) with zero extra browser roundtrips.
+    pub fn to_markdown(&self, title: Option<&str>, url: Option<&str>) -> String {
+        render_visible_markdown(self, title, url)
+    }
+}
+
+/// Converts a [`VisiblePageExtraction`] into clean, token-efficient Markdown for LLM/agent/MCP use.
+pub fn render_visible_markdown(
+    vp: &VisiblePageExtraction,
+    title: Option<&str>,
+    url: Option<&str>,
+) -> String {
+    let mut out = String::with_capacity(vp.main_blocks.len() * 48 + 256);
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("# ");
+        out.push_str(t);
+        out.push('\n');
+    }
+    if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("Source: ");
+        out.push_str(u);
+        out.push_str("\n\n");
+    } else if !out.is_empty() {
+        out.push('\n');
+    }
+
+    let mut current_frame: Option<&str> = None;
+    let mut prev_line = String::new();
+
+    for b in &vp.main_blocks {
+        let raw = b.text.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let frame = b
+            .frame_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if frame != current_frame {
+            current_frame = frame;
+            if let Some(furl) = frame {
+                if !out.ends_with("\n\n") && !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str("### Embedded Frame (");
+                out.push_str(furl);
+                out.push_str(")\n\n");
+            }
+        }
+
+        let tag = b.tag.trim().to_ascii_lowercase();
+        let text = if let Some(href) = b.href.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if raw.contains("](") {
+                raw.to_string()
+            } else {
+                format!("[{raw}]({href})")
+            }
+        } else {
+            raw.to_string()
+        };
+
+        let formatted = match tag.as_str() {
+            "h1" => format!("# {text}\n"),
+            "h2" => format!("## {text}\n"),
+            "h3" => format!("### {text}\n"),
+            "h4" | "h5" | "h6" => format!("#### {text}\n"),
+            "li" => format!("- {text}"),
+            "blockquote" => format!("> {text}"),
+            "pre" => format!("```\n{raw}\n```"),
+            "code" => format!("`{raw}`"),
+            "tr" => format!("| {text} |"),
+            _ => text,
+        };
+
+        if formatted == prev_line {
+            continue;
+        }
+        prev_line = formatted.clone();
+
+        out.push_str(&formatted);
+        if tag == "li" || tag == "tr" {
+            out.push('\n');
+        } else if !formatted.ends_with('\n') {
+            out.push_str("\n\n");
+        } else {
+            out.push('\n');
+        }
+    }
+
+    if !vp.overlays.is_empty() {
+        if !out.ends_with("\n\n") && !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("## Overlays & Popups\n\n");
+        for ov in &vp.overlays {
+            let txt = ov.text.trim();
+            if txt.is_empty() && ov.links.is_empty() {
+                continue;
+            }
+            out.push_str("- **[");
+            out.push_str(if ov.kind.is_empty() {
+                "overlay"
+            } else {
+                &ov.kind
+            });
+            out.push_str("]** ");
+            out.push_str(txt);
+            for lk in &ov.links {
+                let lt = lk.text.trim();
+                let lh = lk.href.trim();
+                if !lt.is_empty() && !lh.is_empty() {
+                    out.push_str(&format!(" [{lt}]({lh})"));
+                }
+            }
+            out.push('\n');
+        }
+    }
+
+    out.trim_end().to_string()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VisibleExtractOptions {
     #[serde(default = "default_true")]

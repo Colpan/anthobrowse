@@ -310,6 +310,9 @@ pub struct DaemonCrawlRequest {
     /// Enable deterministic per-session Canvas & AudioContext micro-noise.
     #[serde(default)]
     pub fingerprint_noise: bool,
+    /// Render visibility-filtered content into clean Markdown (`DaemonCrawlMeta::markdown`).
+    #[serde(default)]
+    pub extract_markdown: bool,
     /// Browser engine to use for this request: `"chrome"` (default) or `"firefox"` (WebDriver BiDi).
     #[serde(default)]
     pub engine: Option<String>,
@@ -382,6 +385,7 @@ impl Default for DaemonCrawlRequest {
             profile: None,
             locale: None,
             fingerprint_noise: false,
+            extract_markdown: false,
             engine: None,
             timezone: None,
             screenshot: None,
@@ -404,6 +408,9 @@ pub struct DaemonCrawlMeta {
     pub extracted: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible_page: Option<VisiblePageExtraction>,
+    /// Clean, visibility-filtered Markdown rendered when `extract_markdown: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_data: Option<crate::structured::StructuredPageData>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -445,6 +452,7 @@ impl DaemonCrawlMeta {
             visible_html: None,
             extracted: None,
             visible_page: None,
+            markdown: None,
             structured_data: None,
             action_snapshot: None,
             #[cfg(feature = "decision")]
@@ -628,6 +636,7 @@ async fn execute_firefox_daemon_crawl(
         visible_html: None,
         extracted: None,
         visible_page: None,
+        markdown: None,
         structured_data: None,
         action_snapshot: None,
         #[cfg(feature = "decision")]
@@ -662,9 +671,20 @@ async fn execute_firefox_daemon_crawl(
             }
         }
     }
-    if let Some(vis_opts) = req.extract_visible {
+    let vis_opts_opt = req
+        .extract_visible
+        .clone()
+        .or_else(|| req.extract_markdown.then(VisibleExtractOptions::default));
+    if let Some(vis_opts) = vis_opts_opt {
         match session.extract_visible(vis_opts).await {
-            Ok(vp) => meta.visible_page = Some(vp),
+            Ok(vp) => {
+                if req.extract_markdown {
+                    meta.markdown = Some(vp.to_markdown(meta.title.as_deref(), Some(&req.url)));
+                }
+                if req.extract_visible.is_some() {
+                    meta.visible_page = Some(vp);
+                }
+            }
             Err(e) => {
                 let _ = session.close().await;
                 return (DaemonCrawlMeta::err(format!("{e:#}")), Vec::new());
@@ -976,6 +996,7 @@ async fn execute_crawl_attempt(
                     visible_html: None,
                     extracted: report.extraction.as_ref().map(|e| e.data.clone()),
                     visible_page: None,
+                    markdown: None,
                     structured_data: None,
                     action_snapshot: None,
                     investigation: Some(report),
@@ -1114,6 +1135,7 @@ async fn execute_crawl_attempt(
                             visible_html: None,
                             extracted: None,
                             visible_page: None,
+                            markdown: None,
                             structured_data: None,
                             action_snapshot: None,
                             #[cfg(feature = "decision")]
@@ -1184,6 +1206,9 @@ async fn execute_crawl_attempt(
                         proxy_escalated,
                         http_first_hit: true,
                     };
+                    let markdown = req.extract_markdown.then(|| {
+                        visible_page.to_markdown(title.as_deref(), tel.final_url.as_deref())
+                    });
                     return (
                         DaemonCrawlMeta {
                             ok: true,
@@ -1193,6 +1218,7 @@ async fn execute_crawl_attempt(
                             visible_html: None,
                             extracted: None,
                             visible_page: req.extract_visible.as_ref().map(|_| visible_page),
+                            markdown,
                             structured_data,
                             action_snapshot: None,
                             #[cfg(feature = "decision")]
@@ -1344,8 +1370,12 @@ async fn execute_crawl_attempt(
                 }
             };
             let visible_fut = async {
-                match req.extract_visible {
-                    Some(ref opts) => Ok(Some(sess.extract_visible(opts.clone()).await?)),
+                let eff = req
+                    .extract_visible
+                    .clone()
+                    .or_else(|| req.extract_markdown.then(VisibleExtractOptions::default));
+                match eff {
+                    Some(opts) => Ok(Some(sess.extract_visible(opts).await?)),
                     None => Ok::<_, anyhow::Error>(None),
                 }
             };
@@ -1548,6 +1578,18 @@ async fn execute_crawl_attempt(
             );
             let not_modified =
                 req.previous_content_hash.is_some() && req.previous_content_hash == content_hash;
+            let markdown = if req.extract_markdown {
+                visible_page
+                    .as_ref()
+                    .map(|vp| vp.to_markdown(title.as_deref(), Some(&req.url)))
+            } else {
+                None
+            };
+            let visible_page_out = if req.extract_visible.is_some() {
+                visible_page
+            } else {
+                None
+            };
             (
                 DaemonCrawlMeta {
                     ok: true,
@@ -1556,7 +1598,8 @@ async fn execute_crawl_attempt(
                     html,
                     visible_html,
                     extracted,
-                    visible_page,
+                    visible_page: visible_page_out,
+                    markdown,
                     structured_data,
                     action_snapshot,
                     #[cfg(feature = "decision")]
