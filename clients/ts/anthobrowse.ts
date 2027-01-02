@@ -69,6 +69,9 @@ export interface CrawlRequest {
   locale?: string;
   fingerprint_noise?: boolean;
   extract_markdown?: boolean;
+  reconcile_embedded?: boolean;
+  reconcile_goal?: string;
+  session_cmd?: Record<string, unknown>;
   engine?: "chrome" | "firefox";
   export_session?: boolean;
   extra_headers?: Record<string, string>;
@@ -103,12 +106,25 @@ export interface SessionHandoff {
 export interface CrawlResponse {
   ok: boolean;
   error?: string;
+  session_id?: string;
   title?: string;
   html?: string;
   visible_html?: string;
   visible_page?: Record<string, unknown>;
   markdown?: string;
   structured_data?: Record<string, unknown>;
+  reconciliation?: {
+    verified_visible?: Array<{ source: string; path: string; value: string; visibility: string; relevance: number }>;
+    embedded_only?: Array<{ source: string; path: string; value: string; visibility: string; relevance: number }>;
+    visible_only_highlights?: string[];
+    summary: {
+      total_embedded_candidates: number;
+      verified_visible_count: number;
+      embedded_only_count: number;
+      visible_only_highlight_count: number;
+    };
+  };
+  action_snapshot?: Record<string, unknown>;
   not_modified?: boolean;
   content_hash?: string;
   etag?: string;
@@ -153,6 +169,66 @@ export class AnthobrowseClient {
       throw new Error(`Anthobrowse HTTP ${res.status}: ${await res.text()}`);
     }
     return (await res.json()) as CrawlResponse;
+  }
+
+  async sessionOpen(
+    url: string,
+    options: Omit<CrawlRequest, "url" | "session_cmd"> & { max_actions?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<CrawlResponse> {
+    const { max_actions = 60, ...rest } = options;
+    return this.crawl(
+      { url, ...rest, session_cmd: { op: "open", max_actions } },
+      signal,
+    );
+  }
+
+  async sessionAct(
+    sessionId: string,
+    action: string,
+    params: {
+      handle?: string;
+      selector?: string;
+      value?: string;
+      url?: string;
+      max_actions?: number;
+      reconcile_goal?: string;
+    } = {},
+    signal?: AbortSignal,
+  ): Promise<CrawlResponse> {
+    return this.crawl(
+      {
+        url: params.url ?? "",
+        reconcile_goal: params.reconcile_goal,
+        session_cmd: { op: "act", session_id: sessionId, action, ...params },
+      },
+      signal,
+    );
+  }
+
+  async sessionScreenshot(
+    sessionId: string,
+    options: { full_page?: boolean; strip_overlays?: boolean } = {},
+    signal?: AbortSignal,
+  ): Promise<CrawlResponse> {
+    return this.crawl(
+      { url: "", session_cmd: { op: "screenshot", session_id: sessionId, ...options } },
+      signal,
+    );
+  }
+
+  async sessionExport(sessionId: string, signal?: AbortSignal): Promise<CrawlResponse> {
+    return this.crawl(
+      { url: "", session_cmd: { op: "export", session_id: sessionId } },
+      signal,
+    );
+  }
+
+  async sessionClose(sessionId: string, signal?: AbortSignal): Promise<CrawlResponse> {
+    return this.crawl(
+      { url: "", session_cmd: { op: "close", session_id: sessionId } },
+      signal,
+    );
   }
 
   async crawlBatch(

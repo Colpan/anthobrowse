@@ -33,7 +33,7 @@ pub use cache::{AssetCacheConfig, AssetCacheStats, SharedAssetCache, StubPolicy,
 pub use daemon::serve_unix;
 pub use daemon::{
     serve_tcp, DaemonClient, DaemonCrawlMeta, DaemonCrawlRequest, DaemonCrawlResult,
-    DaemonInvestigateSpec, DaemonScreenshotSlice, DaemonScreenshotSpec,
+    DaemonInvestigateSpec, DaemonScreenshotSlice, DaemonScreenshotSpec, DaemonSessionCommand,
 };
 #[cfg(feature = "decision")]
 pub use decision::{
@@ -56,8 +56,8 @@ pub use http_first::{
     tls_impersonation_compiled, ConditionalHeaders, HttpFirstOutcome, HttpProfile,
 };
 pub use mcp::{
-    handle_mcp_request, handle_mcp_request_with_sessions, mcp_tools_schema, run_mcp_stdio,
-    McpServerConfig, McpSessionPool,
+    handle_mcp_request, handle_mcp_request_with_sessions, mcp_tools_schema, run_mcp_http,
+    run_mcp_stdio, McpServerConfig, McpSessionPool,
 };
 pub use metrics::{render_prometheus, serve_metrics_http, serve_metrics_http_with_token};
 pub use pdf::{extract_pdf_text_from_bytes, fetch_and_extract_pdf, PdfExtraction};
