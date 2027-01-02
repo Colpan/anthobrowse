@@ -180,11 +180,17 @@ pub async fn apply_stealth_to_session(
     }});
   }} catch (_) {{}}
 
-  // Hardware & memory alignment
+  // Hardware & memory alignment (preserve realistic host values so WebWorkers stay consistent)
   try {{
-    Object.defineProperty(Navigator.prototype, 'hardwareConcurrency', {{ get: () => {hc}, configurable: true }});
-    Object.defineProperty(Navigator.prototype, 'deviceMemory', {{ get: () => {mem}, configurable: true }});
-    Object.defineProperty(Navigator.prototype, 'languages', {{ get: () => ['en-US', 'en'], configurable: true }});
+    if (!navigator.hardwareConcurrency || navigator.hardwareConcurrency < 2) {{
+      Object.defineProperty(Navigator.prototype, 'hardwareConcurrency', {{ get: () => {hc}, configurable: true }});
+    }}
+    if (!navigator.deviceMemory || navigator.deviceMemory < 2) {{
+      Object.defineProperty(Navigator.prototype, 'deviceMemory', {{ get: () => {mem}, configurable: true }});
+    }}
+    if (!navigator.languages || navigator.languages.length === 0) {{
+      Object.defineProperty(Navigator.prototype, 'languages', {{ get: () => ['en-US', 'en'], configurable: true }});
+    }}
   }} catch (_) {{}}
 
   // Window outer dimensions matching realistic browser chrome

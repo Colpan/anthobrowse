@@ -1328,8 +1328,23 @@ async fn spawn_worker(
         "--no-first-run",
         "--no-default-browser-check",
         "--password-store=basic",
-        "about:blank",
+        "--lang=en-US",
     ]);
+    if let Ok(out) = Command::new(bin).arg("--version").output() {
+        let ver_str = String::from_utf8_lossy(&out.stdout);
+        if let Some(ver) = ver_str
+            .split_whitespace()
+            .rev()
+            .find(|tok| tok.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        {
+            let clean_ua = crate::stealth::StealthProfile::default_for_version(ver).user_agent();
+            cmd.arg(format!("--user-agent={clean_ua}"));
+        }
+    }
+    cmd.arg("about:blank");
+    if env::var_os("TZ").is_none() {
+        cmd.env("TZ", "America/New_York");
+    }
     let stderr_file = std::fs::File::create(profile_dir.join("shell-stderr.log"))?;
     cmd.stdout(Stdio::null()).stderr(Stdio::from(stderr_file));
 
