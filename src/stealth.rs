@@ -211,12 +211,34 @@ pub async fn apply_stealth_to_session(
 
   // Realistic PDF plugin entries (headless shell defaults to empty PluginArray on some platforms)
   try {{
-    if (navigator.plugins && navigator.plugins.length === 0) {{
-      const fakePlugins = [
+    if (navigator.plugins && navigator.plugins.length === 0 && typeof PluginArray !== 'undefined') {{
+      const defs = [
         {{ name: 'PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' }},
         {{ name: 'Chrome PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' }},
         {{ name: 'Chromium PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' }}
       ];
+      const fakePlugins = Object.create(PluginArray.prototype);
+      const items = defs.map((d) => {{
+        const p = typeof Plugin !== 'undefined' ? Object.create(Plugin.prototype) : {{}};
+        Object.defineProperties(p, {{
+          name: {{ value: d.name, enumerable: true }},
+          filename: {{ value: d.filename, enumerable: true }},
+          description: {{ value: d.description, enumerable: true }},
+          length: {{ value: 0, enumerable: true }}
+        }});
+        return p;
+      }});
+      items.forEach((p, idx) => {{
+        Object.defineProperty(fakePlugins, idx, {{ value: p, enumerable: true }});
+        Object.defineProperty(fakePlugins, p.name, {{ value: p, enumerable: false }});
+      }});
+      Object.defineProperties(fakePlugins, {{
+        length: {{ value: items.length, enumerable: true }},
+        item: {{ value: (i) => items[i] || null }},
+        namedItem: {{ value: (n) => items.find((p) => p.name === n) || null }},
+        refresh: {{ value: () => {{}} }},
+        [Symbol.iterator]: {{ value: function* () {{ yield* items; }} }}
+      }});
       Object.defineProperty(Navigator.prototype, 'plugins', {{
         get: () => fakePlugins,
         configurable: true
