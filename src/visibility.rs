@@ -253,32 +253,52 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
 
   // Maps iframe Documents -> { host, ox, oy, clip } so visual parent walks cross Shadow DOM & iframes seamlessly
   const frameInfoMap = new Map();
+  const PRUNE_SUBTREE_TAGS = new Set([
+    'HEAD', 'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'META', 'LINK', 'TITLE', 'BASE'
+  ]);
+  let hasShadowOrFrame = false;
   function collectDeepElements() {
     const list = [];
-    const walkRoot = (root, ox, oy) => {
-      if (!root) return;
-      for (const el of root.querySelectorAll('*')) {
+    const walkChildren = (parent, ox, oy) => {
+      const children = parent && parent.children;
+      if (!children) return;
+      for (let i = 0; i < children.length; i++) {
+        const el = children[i];
+        const tag = el.tagName;
+        if (PRUNE_SUBTREE_TAGS.has(tag)) continue;
         list.push(el);
+        // SVG child shapes (<path>, <g>, <defs>, etc.) are never HTML text/disclosure/overlay roots.
+        if (tag === 'svg' || tag === 'SVG') continue;
         if (el.shadowRoot) {
-          walkRoot(el.shadowRoot, ox, oy);
+          hasShadowOrFrame = true;
+          walkChildren(el.shadowRoot, ox, oy);
         }
-        if (el.tagName === 'IFRAME') {
+        if (tag === 'IFRAME') {
           try {
             const idoc = el.contentDocument;
-            if (idoc) {
+            if (idoc && idoc.documentElement) {
+              hasShadowOrFrame = true;
               const ir = el.getBoundingClientRect();
               const is = getStyle(el);
               const nextOx = ox + ir.left + (parseFloat(is.borderLeftWidth) || 0) + (parseFloat(is.paddingLeft) || 0);
               const nextOy = oy + ir.top + (parseFloat(is.borderTopWidth) || 0) + (parseFloat(is.paddingTop) || 0);
               const frameClip = { left: ir.left + ox, top: ir.top + oy, right: ir.right + ox, bottom: ir.bottom + oy, width: ir.width, height: ir.height };
               frameInfoMap.set(idoc, { host: el, ox: nextOx, oy: nextOy, clip: frameClip });
-              walkRoot(idoc, nextOx, nextOy);
+              list.push(idoc.documentElement);
+              walkChildren(idoc.documentElement, nextOx, nextOy);
             }
           } catch (_) {}
+          continue;
+        }
+        if (el.children && el.children.length > 0) {
+          walkChildren(el, ox, oy);
         }
       }
     };
-    walkRoot(document, 0, 0);
+    if (document.documentElement) {
+      list.push(document.documentElement);
+      walkChildren(document.documentElement, 0, 0);
+    }
     return list;
   }
 
@@ -309,7 +329,17 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
   }
 
   function visualContains(ancestor, desc) {
-    let cur = desc;
+    if (!ancestor || !desc) return false;
+    if (ancestor === desc) return true;
+    if (!hasShadowOrFrame) {
+      return typeof ancestor.contains === 'function' && ancestor.contains(desc);
+    }
+    if (ancestor.ownerDocument === desc.ownerDocument
+      && ancestor.getRootNode && desc.getRootNode
+      && ancestor.getRootNode() === desc.getRootNode()) {
+      return typeof ancestor.contains === 'function' && ancestor.contains(desc);
+    }
+    let cur = parentVisual(desc);
     while (cur) {
       if (cur === ancestor) return true;
       cur = parentVisual(cur);
@@ -349,29 +379,35 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
     return cur;
   }
 
-  const zOrderCache = new Map();
-  function effectiveZOrder(el) {
+  const zOrderCache = new WeakMap();
+  const EMPTY_Z = [];
+  const ZERO_Z = [0];
+  function effectiveZOrderRaw(el) {
+    if (!el || el.nodeType !== 1) return EMPTY_Z;
     const cached = zOrderCache.get(el);
     if (cached) return cached;
-    const chain = [];
-    let cur = el;
-    while (cur && cur.nodeType === 1) {
-      const s = getStyle(cur);
-      const pos = s.position;
-      const zRaw = s.zIndex;
+    const parentZ = effectiveZOrderRaw(parentVisual(el));
+    const s = getStyle(el);
+    const pos = s.position;
+    const zRaw = s.zIndex;
+    const creates = (pos !== 'static' && zRaw !== 'auto')
+      || pos === 'fixed'
+      || pos === 'sticky'
+      || parseFloat(s.opacity || '1') < 1
+      || (s.transform && s.transform !== 'none')
+      || s.isolation === 'isolate';
+    let res = parentZ;
+    if (creates) {
       const z = (zRaw && zRaw !== 'auto') ? parseInt(zRaw, 10) : 0;
-      const creates = (pos !== 'static' && zRaw !== 'auto')
-        || pos === 'fixed'
-        || pos === 'sticky'
-        || parseFloat(s.opacity || '1') < 1
-        || (s.transform && s.transform !== 'none')
-        || s.isolation === 'isolate';
-      if (creates) chain.unshift(isNaN(z) ? 0 : z);
-      cur = parentVisual(cur);
+      res = parentZ.concat(isNaN(z) ? 0 : z);
     }
-    const res = chain.length ? chain : [0];
     zOrderCache.set(el, res);
     return res;
+  }
+
+  function effectiveZOrder(el) {
+    const res = effectiveZOrderRaw(el);
+    return res.length ? res : ZERO_Z;
   }
 
   function compareStacking(a, b, domIndexMap) {
@@ -521,39 +557,51 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
     return partialScene;
   }
 
-  function inDisallowedDisclosureScope(el, allowTabNav, allowModalRoot) {
-    let cur = el;
-    let atRoot = true;
-    while (cur && cur.nodeType === 1) {
-      if (cur === document.body || cur === document.documentElement) break;
-      const tag = cur.tagName;
-      const role = (cur.getAttribute('role') || '').toLowerCase();
-      if (tag === 'HEADER' || role === 'navigation' || role === 'menu' || role === 'menubar') {
+  const disallowedScopeCacheFalse = new WeakMap();
+  const disallowedScopeCacheTrue = new WeakMap();
+  function isSingleNodeDisallowedDisclosureScope(cur, allowTabNav, skipModalCheck) {
+    const tag = cur.tagName;
+    const role = (cur.getAttribute('role') || '').toLowerCase();
+    if (tag === 'HEADER' || role === 'navigation' || role === 'menu' || role === 'menubar') {
+      return true;
+    }
+    if (!skipModalCheck) {
+      if (role === 'dialog' || role === 'alertdialog' || cur.getAttribute('aria-modal') === 'true') {
         return true;
       }
-      if (!(allowModalRoot && atRoot)) {
-        if (role === 'dialog' || role === 'alertdialog' || cur.getAttribute('aria-modal') === 'true') {
-          return true;
-        }
-        if (hasClassToken(cur, /(?:^|\s)(?:modal|offcanvas|drawer|flyout)(?=$|\s)/i)) {
-          return true;
-        }
-      }
-      if (hasClassToken(cur, /(?:^|\s)(?:megamenu|mega-menu|nav-dropdown|mobile-nav|mobile-menu)(?=$|\s)/i)) {
+      if (hasClassToken(cur, /(?:^|\s)(?:modal|offcanvas|drawer|flyout)(?=$|\s)/i)) {
         return true;
       }
-      if (tag === 'NAV') {
-        if (!allowTabNav) return true;
-        const navLabel = (cur.getAttribute('aria-label') || '').toLowerCase();
-        if (/(?:main|primary|site|global|breadcrumb|footer)/i.test(navLabel)) return true;
-        const hasTabs = role === 'tablist'
-          || cur.querySelector('[role="tablist"], [role="tab"], [data-bs-toggle="tab"], [data-bs-toggle="pill"]') !== null;
-        if (!hasTabs) return true;
-      }
-      cur = parentVisual(cur);
-      atRoot = false;
+    }
+    if (hasClassToken(cur, /(?:^|\s)(?:megamenu|mega-menu|nav-dropdown|mobile-nav|mobile-menu)(?=$|\s)/i)) {
+      return true;
+    }
+    if (tag === 'NAV') {
+      if (!allowTabNav) return true;
+      const navLabel = (cur.getAttribute('aria-label') || '').toLowerCase();
+      if (/(?:main|primary|site|global|breadcrumb|footer)/i.test(navLabel)) return true;
+      const hasTabs = role === 'tablist'
+        || cur.querySelector('[role="tablist"], [role="tab"], [data-bs-toggle="tab"], [data-bs-toggle="pill"]') !== null;
+      if (!hasTabs) return true;
     }
     return false;
+  }
+
+  function inDisallowedDisclosureScope(el, allowTabNav, allowModalRoot) {
+    if (!el || el.nodeType !== 1 || el === document.body || el === document.documentElement) {
+      return false;
+    }
+    if (allowModalRoot) {
+      if (isSingleNodeDisallowedDisclosureScope(el, allowTabNav, true)) return true;
+      return inDisallowedDisclosureScope(parentVisual(el), allowTabNav, false);
+    }
+    const cache = allowTabNav ? disallowedScopeCacheTrue : disallowedScopeCacheFalse;
+    const cached = cache.get(el);
+    if (cached !== undefined) return cached;
+    const res = isSingleNodeDisallowedDisclosureScope(el, allowTabNav, false)
+      || inDisallowedDisclosureScope(parentVisual(el), allowTabNav, false);
+    cache.set(el, res);
+    return res;
   }
 
   function isScrollRevealEl(el, s) {
@@ -938,13 +986,21 @@ const SHARED_VISIBILITY_HELPERS_JS: &str = r#"
     return false;
   }
 
-  function fixedEscapesToViewport(node) {
-    let p = parentVisual(node);
-    while (p && p.nodeType === 1 && p !== document.body && p !== document.documentElement) {
-      if (createsFixedContainingBlock(getStyle(p))) return false;
-      p = parentVisual(p);
+  const fixedEscapesCache = new WeakMap();
+  function ancestorBlocksFixed(node) {
+    if (!node || node.nodeType !== 1 || node === document.body || node === document.documentElement) {
+      return false;
     }
-    return true;
+    const cached = fixedEscapesCache.get(node);
+    if (cached !== undefined) return cached;
+    const res = createsFixedContainingBlock(getStyle(node))
+      || ancestorBlocksFixed(parentVisual(node));
+    fixedEscapesCache.set(node, res);
+    return res;
+  }
+
+  function fixedEscapesToViewport(node) {
+    return !ancestorBlocksFixed(parentVisual(node));
   }
 
   function advanceClipAndCarousel(scene, node, s, clipBox, carouselCtx, activeOverlayRoot) {
@@ -1227,7 +1283,7 @@ pub fn build_visible_extract_js(opts: &VisibleExtractOptions) -> String {
   const MAX_BLOCKS = {max_blocks};
   {SHARED_VISIBILITY_HELPERS_JS}
 
-  const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'CANVAS', 'HEAD']);
+  const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'svg', 'CANVAS', 'HEAD']);
   const BLOCK_TAGS = new Set([
     'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'P', 'LI', 'TD', 'TH', 'DT', 'DD',
     'BLOCKQUOTE', 'FIGCAPTION', 'CAPTION', 'LABEL', 'BUTTON', 'SUMMARY', 'A'
@@ -1241,26 +1297,42 @@ pub fn build_visible_extract_js(opts: &VisibleExtractOptions) -> String {
   const blockMap = new Map();
   const blockOrder = [];
 
+  const semanticBlockCache = new WeakMap();
   function findSemanticBlock(el) {{
+    const cached = semanticBlockCache.get(el);
+    if (cached) return cached;
     let cur = el;
+    let res = el;
     while (cur && cur.tagName !== 'BODY' && cur.tagName !== 'HTML') {{
-      if (BLOCK_TAGS.has(cur.tagName)) return cur;
+      const hit = semanticBlockCache.get(cur);
+      if (hit) {{
+        res = hit;
+        break;
+      }}
+      if (BLOCK_TAGS.has(cur.tagName)) {{
+        res = cur;
+        break;
+      }}
       const s = getStyle(cur);
       if (s.display === 'block' || s.display === 'flex' || s.display === 'grid' || s.display === 'list-item') {{
-        return cur;
+        res = cur;
+        break;
       }}
       cur = parentVisual(cur);
     }}
-    return el;
+    semanticBlockCache.set(el, res);
+    return res;
   }}
 
+  const anchorHrefCache = new WeakMap();
   function findClosestAnchorHref(el) {{
-    let cur = el;
-    while (cur && cur.tagName !== 'BODY') {{
-      if (cur.tagName === 'A' && cur.href) return cur.href;
-      cur = parentVisual(cur);
-    }}
-    return null;
+    if (!el || el.tagName === 'BODY' || el.tagName === 'HTML') return null;
+    if (anchorHrefCache.has(el)) return anchorHrefCache.get(el);
+    const res = (el.tagName === 'A' && el.href)
+      ? el.href
+      : findClosestAnchorHref(parentVisual(el));
+    anchorHrefCache.set(el, res);
+    return res;
   }}
 
   function walk(node, clipBox, activeOverlayRoot, carouselCtx) {{
@@ -1322,20 +1394,44 @@ pub fn build_visible_extract_js(opts: &VisibleExtractOptions) -> String {
       return;
     }}
 
-    const doc = node.ownerDocument || document;
-    const range = doc.createRange();
-    range.selectNodeContents(node);
-    const rawRangeRect = range.getBoundingClientRect();
-    const {{ ox, oy }} = getDocOffset(doc);
-    const tr = {{
-      left: rawRangeRect.left + ox,
-      top: rawRangeRect.top + oy,
-      right: rawRangeRect.right + ox,
-      bottom: rawRangeRect.bottom + oy,
-      width: rawRangeRect.width,
-      height: rawRangeRect.height
-    }};
-    const vis = checkElementOrTextVisibility(scene, parent, tr, clipBox, activeOverlayRoot, carouselCtx);
+    let vis;
+    if (carouselCtx && carouselCtx.collapsedSlide) {{
+      vis = checkElementOrTextVisibility(scene, parent, null, clipBox, activeOverlayRoot, carouselCtx);
+    }} else if (parent.childNodes.length === 1) {{
+      const pr = rectInViewport(parent);
+      vis = checkElementOrTextVisibility(scene, parent, pr, clipBox, activeOverlayRoot, carouselCtx);
+      if (ps.display !== 'inline' && (!vis.visible || vis.overlayBlocked)) {{
+        const doc = node.ownerDocument || document;
+        const range = doc.createRange();
+        range.selectNodeContents(node);
+        const rawRangeRect = range.getBoundingClientRect();
+        const {{ ox, oy }} = getDocOffset(doc);
+        const tr = {{
+          left: rawRangeRect.left + ox,
+          top: rawRangeRect.top + oy,
+          right: rawRangeRect.right + ox,
+          bottom: rawRangeRect.bottom + oy,
+          width: rawRangeRect.width,
+          height: rawRangeRect.height
+        }};
+        vis = checkElementOrTextVisibility(scene, parent, tr, clipBox, activeOverlayRoot, carouselCtx);
+      }}
+    }} else {{
+      const doc = node.ownerDocument || document;
+      const range = doc.createRange();
+      range.selectNodeContents(node);
+      const rawRangeRect = range.getBoundingClientRect();
+      const {{ ox, oy }} = getDocOffset(doc);
+      const tr = {{
+        left: rawRangeRect.left + ox,
+        top: rawRangeRect.top + oy,
+        right: rawRangeRect.right + ox,
+        bottom: rawRangeRect.bottom + oy,
+        width: rawRangeRect.width,
+        height: rawRangeRect.height
+      }};
+      vis = checkElementOrTextVisibility(scene, parent, tr, clipBox, activeOverlayRoot, carouselCtx);
+    }}
     if (!vis.visible) {{
       if (vis.reason === 'occluded') occludedSkipped++;
       else hiddenSkipped++;
@@ -1517,7 +1613,7 @@ pub fn build_html_extract_js(opts: &HtmlExtractOptions) -> String {
   let visibleHtml = null;
   if (INCLUDE_VISIBLE && document.body) {{
     {SHARED_VISIBILITY_HELPERS_JS}
-    const VIS_SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'CANVAS', 'HEAD']);
+    const VIS_SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'svg', 'CANVAS', 'HEAD']);
     const LEAF_KEEP_TAGS = new Set(['IMG', 'BR', 'HR', 'INPUT', 'SELECT', 'TEXTAREA', 'VIDEO', 'AUDIO']);
     const scene = buildScene(VIS_SKIP_TAGS, true);
 
@@ -1542,13 +1638,30 @@ pub fn build_html_extract_js(opts: &HtmlExtractOptions) -> String {
           if (!inheritedFromSlide) return '';
         }}
         if (parseFloat(ps.fontSize || '14') <= 0.5) return '';
-        const doc = node.ownerDocument || document;
-        const range = doc.createRange();
-        range.selectNodeContents(node);
-        const rr = range.getBoundingClientRect();
-        const {{ ox, oy }} = getDocOffset(doc);
-        const tr = {{ left: rr.left + ox, top: rr.top + oy, right: rr.right + ox, bottom: rr.bottom + oy, width: rr.width, height: rr.height }};
-        const vis = checkElementOrTextVisibility(scene, parent, tr, clipBox, activeOverlayRoot, carouselCtx);
+        let vis;
+        if (carouselCtx && carouselCtx.collapsedSlide) {{
+          vis = checkElementOrTextVisibility(scene, parent, null, clipBox, activeOverlayRoot, carouselCtx);
+        }} else if (parent.childNodes.length === 1) {{
+          const pr = rectInViewport(parent);
+          vis = checkElementOrTextVisibility(scene, parent, pr, clipBox, activeOverlayRoot, carouselCtx);
+          if (ps.display !== 'inline' && (!vis.visible || vis.overlayBlocked)) {{
+            const doc = node.ownerDocument || document;
+            const range = doc.createRange();
+            range.selectNodeContents(node);
+            const rr = range.getBoundingClientRect();
+            const {{ ox, oy }} = getDocOffset(doc);
+            const tr = {{ left: rr.left + ox, top: rr.top + oy, right: rr.right + ox, bottom: rr.bottom + oy, width: rr.width, height: rr.height }};
+            vis = checkElementOrTextVisibility(scene, parent, tr, clipBox, activeOverlayRoot, carouselCtx);
+          }}
+        }} else {{
+          const doc = node.ownerDocument || document;
+          const range = doc.createRange();
+          range.selectNodeContents(node);
+          const rr = range.getBoundingClientRect();
+          const {{ ox, oy }} = getDocOffset(doc);
+          const tr = {{ left: rr.left + ox, top: rr.top + oy, right: rr.right + ox, bottom: rr.bottom + oy, width: rr.width, height: rr.height }};
+          vis = checkElementOrTextVisibility(scene, parent, tr, clipBox, activeOverlayRoot, carouselCtx);
+        }}
         if (!vis.visible) return '';
         if (vis.overlayBlocked && !INCLUDE_UNDER_OVERLAY) return '';
         return escText(rawText);
