@@ -717,6 +717,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
     let mut clip_selector: Option<String> = None;
     let mut viewport_width: Option<u32> = None;
     let mut timezone: Option<String> = None;
+    let mut profile: Option<String> = None;
     let mut output_width: Option<u32> = None;
     let mut proxy_raw: Option<String> = None;
     let mut fallback_proxy_raw: Option<String> = None;
@@ -872,6 +873,10 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
             }
             "--timezone" if i + 1 < args.len() => {
                 timezone = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--profile" if i + 1 < args.len() => {
+                profile = Some(args[i + 1].clone());
                 i += 1;
             }
             "--output-width" if i + 1 < args.len() => {
@@ -1089,6 +1094,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
             ready_timeout_ms: ready_timeout_ms.unwrap_or(defaults.ready_timeout_ms),
             viewport_width,
             timezone: timezone.clone(),
+            profile: profile.clone(),
             extra_headers: extra_headers.clone(),
             initial_cookies,
             ..defaults.clone()
@@ -1260,6 +1266,7 @@ async fn run_crawl_cli(args: &[String]) -> Result<()> {
         capture_url_patterns: capture_url_patterns.clone(),
         viewport_width,
         timezone: timezone.clone(),
+        profile: profile.clone(),
         extra_headers: extra_headers.clone(),
         initial_cookies: initial_cookies.clone(),
         ..defaults.clone()

@@ -40,6 +40,7 @@ export interface CrawlRequest {
   proxy?: string;
   fallback_proxy?: string;
   context_key?: string;
+  profile?: string;
   export_session?: boolean;
   extra_headers?: Record<string, string>;
   cookies?: SessionCookie[];

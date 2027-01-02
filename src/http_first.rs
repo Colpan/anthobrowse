@@ -15,28 +15,90 @@ const MAX_REDIRECTS: usize = 5;
 /// Browser fingerprint profile used by `--http-first` (both navigation headers and, when compiled
 /// with `--features tls-impersonate`, full BoringSSL JA3/JA4 TLS + HTTP/2 frame emulation).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum HttpProfile {
-    /// Default browser profile (currently Chrome 139).
+    /// Default browser profile (currently Chrome 149 on Windows).
     #[default]
     Auto,
-    /// Google Chrome 139 on Windows (Chromium JA4 + HTTP/2 + `Sec-CH-UA` Client Hints).
+    /// Randomly selects a modern desktop/mobile browser profile per request.
+    Random,
+    /// Google Chrome 149 on Windows.
     Chrome,
-    /// Mozilla Firefox 139 (Firefox JA4 + HTTP/2, no `Sec-CH-UA` headers).
+    /// Google Chrome 149 on macOS.
+    ChromeMac,
+    /// Google Chrome 149 on Linux.
+    ChromeLinux,
+    /// Google Chrome 146 on Windows.
+    Chrome146,
+    /// Google Chrome 142 on Windows.
+    Chrome142,
+    /// Microsoft Edge 148 on Windows.
+    Edge,
+    /// Microsoft Edge 148 on macOS.
+    EdgeMac,
+    /// Mozilla Firefox 151 on Windows.
     Firefox,
-    /// Apple Safari 18.5 on macOS (Safari JA4 + HTTP/2, no `Sec-CH-UA` headers).
+    /// Mozilla Firefox 151 on macOS.
+    FirefoxMac,
+    /// Mozilla Firefox 151 on Linux.
+    FirefoxLinux,
+    /// Mozilla Firefox 146 on Windows.
+    Firefox146,
+    /// Apple Safari 26.4 on macOS.
     Safari,
+    /// Apple Safari 18.5 on macOS.
+    #[serde(rename = "safari_18_5", alias = "safari_18.5")]
+    Safari18_5,
+    /// Apple Safari iOS 26.2 on iPhone.
+    SafariIos,
+    /// Opera 131 on Windows.
+    Opera,
 }
 
 impl HttpProfile {
+    /// All 15 concrete HTTP/TLS browser profiles (used by `HttpProfile::Random`).
+    pub const ALL_CONCRETE: &'static [Self] = &[
+        Self::Chrome,
+        Self::ChromeMac,
+        Self::ChromeLinux,
+        Self::Chrome146,
+        Self::Chrome142,
+        Self::Edge,
+        Self::EdgeMac,
+        Self::Firefox,
+        Self::FirefoxMac,
+        Self::FirefoxLinux,
+        Self::Firefox146,
+        Self::Safari,
+        Self::Safari18_5,
+        Self::SafariIos,
+        Self::Opera,
+    ];
+
     pub fn parse(s: &str) -> Result<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
+        let norm = s.trim().to_ascii_lowercase().replace(['-', '.'], "_");
+        match norm.as_str() {
             "" | "auto" => Ok(Self::Auto),
-            "chrome" | "chromium" => Ok(Self::Chrome),
-            "firefox" | "gecko" => Ok(Self::Firefox),
-            "safari" | "webkit" => Ok(Self::Safari),
+            "random" => Ok(Self::Random),
+            "chrome" | "chromium" | "chrome_149" | "chrome_win" => Ok(Self::Chrome),
+            "chrome_mac" | "chrome_macos" => Ok(Self::ChromeMac),
+            "chrome_linux" => Ok(Self::ChromeLinux),
+            "chrome_146" => Ok(Self::Chrome146),
+            "chrome_142" => Ok(Self::Chrome142),
+            "edge" | "edge_148" | "edge_win" => Ok(Self::Edge),
+            "edge_mac" | "edge_macos" => Ok(Self::EdgeMac),
+            "firefox" | "gecko" | "firefox_151" | "firefox_win" => Ok(Self::Firefox),
+            "firefox_mac" | "firefox_macos" => Ok(Self::FirefoxMac),
+            "firefox_linux" => Ok(Self::FirefoxLinux),
+            "firefox_146" => Ok(Self::Firefox146),
+            "safari" | "webkit" | "safari_26_4" | "safari_mac" => Ok(Self::Safari),
+            "safari_18_5" => Ok(Self::Safari18_5),
+            "safari_ios" | "ios" | "safari_ios_26_2" => Ok(Self::SafariIos),
+            "opera" | "opera_131" => Ok(Self::Opera),
             other => {
-                bail!("Invalid http_profile '{other}' (expected auto, chrome, firefox, or safari)")
+                bail!(
+                    "Invalid http_profile '{other}' (expected auto, random, chrome, chrome_mac, chrome_linux, chrome_146, chrome_142, edge, edge_mac, firefox, firefox_mac, firefox_linux, firefox_146, safari, safari_18_5, safari_ios, or opera)"
+                )
             }
         }
     }
@@ -44,46 +106,161 @@ impl HttpProfile {
     pub fn resolve(self) -> Self {
         match self {
             Self::Auto => Self::Chrome,
+            Self::Random => {
+                Self::ALL_CONCRETE
+                    [crate::stealth::pick_pseudo_random_index(Self::ALL_CONCRETE.len())]
+            }
             other => other,
         }
     }
 
     pub fn default_user_agent(self) -> &'static str {
         match self.resolve() {
-            Self::Chrome | Self::Auto => {
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36"
+            Self::Chrome | Self::Auto | Self::Random => {
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
+            }
+            Self::ChromeMac => {
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
+            }
+            Self::ChromeLinux => {
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
+            }
+            Self::Chrome146 => {
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
+            }
+            Self::Chrome142 => {
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+            }
+            Self::Edge => {
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36 Edg/148.0.0.0"
+            }
+            Self::EdgeMac => {
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36 Edg/148.0.0.0"
             }
             Self::Firefox => {
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:139.0) Gecko/20100101 Firefox/139.0"
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0"
+            }
+            Self::FirefoxMac => {
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:151.0) Gecko/20100101 Firefox/151.0"
+            }
+            Self::FirefoxLinux => {
+                "Mozilla/5.0 (X11; Linux x86_64; rv:151.0) Gecko/20100101 Firefox/151.0"
+            }
+            Self::Firefox146 => {
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:146.0) Gecko/20100101 Firefox/146.0"
             }
             Self::Safari => {
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Safari/605.1.15"
+            }
+            Self::Safari18_5 => {
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15"
+            }
+            Self::SafariIos => {
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.2 Mobile/15E148 Safari/604.1"
+            }
+            Self::Opera => {
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 OPR/131.0.0.0"
             }
         }
     }
 
     pub fn default_accept(self) -> &'static str {
         match self.resolve() {
-            Self::Chrome | Self::Auto => {
+            Self::Chrome
+            | Self::ChromeMac
+            | Self::ChromeLinux
+            | Self::Chrome146
+            | Self::Chrome142
+            | Self::Edge
+            | Self::EdgeMac
+            | Self::Opera
+            | Self::Auto
+            | Self::Random => {
                 "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"
             }
-            Self::Firefox | Self::Safari => {
-                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-            }
+            Self::Firefox
+            | Self::FirefoxMac
+            | Self::FirefoxLinux
+            | Self::Firefox146
+            | Self::Safari
+            | Self::Safari18_5
+            | Self::SafariIos => "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         }
     }
 
     pub fn client_hints_headers(self) -> &'static [(&'static str, &'static str)] {
         match self.resolve() {
-            Self::Chrome | Self::Auto => &[
+            Self::Chrome | Self::Auto | Self::Random => &[
                 (
                     "Sec-CH-UA",
-                    r#""Not;A=Brand";v="99", "Google Chrome";v="139", "Chromium";v="139""#,
+                    r#""Not;A=Brand";v="99", "Google Chrome";v="149", "Chromium";v="149""#,
                 ),
                 ("Sec-CH-UA-Mobile", "?0"),
                 ("Sec-CH-UA-Platform", r#""Windows""#),
             ],
-            Self::Firefox | Self::Safari => &[],
+            Self::ChromeMac => &[
+                (
+                    "Sec-CH-UA",
+                    r#""Not;A=Brand";v="99", "Google Chrome";v="149", "Chromium";v="149""#,
+                ),
+                ("Sec-CH-UA-Mobile", "?0"),
+                ("Sec-CH-UA-Platform", r#""macOS""#),
+            ],
+            Self::ChromeLinux => &[
+                (
+                    "Sec-CH-UA",
+                    r#""Not;A=Brand";v="99", "Google Chrome";v="149", "Chromium";v="149""#,
+                ),
+                ("Sec-CH-UA-Mobile", "?0"),
+                ("Sec-CH-UA-Platform", r#""Linux""#),
+            ],
+            Self::Chrome146 => &[
+                (
+                    "Sec-CH-UA",
+                    r#""Not;A=Brand";v="99", "Google Chrome";v="146", "Chromium";v="146""#,
+                ),
+                ("Sec-CH-UA-Mobile", "?0"),
+                ("Sec-CH-UA-Platform", r#""Windows""#),
+            ],
+            Self::Chrome142 => &[
+                (
+                    "Sec-CH-UA",
+                    r#""Not;A=Brand";v="99", "Google Chrome";v="142", "Chromium";v="142""#,
+                ),
+                ("Sec-CH-UA-Mobile", "?0"),
+                ("Sec-CH-UA-Platform", r#""Windows""#),
+            ],
+            Self::Edge => &[
+                (
+                    "Sec-CH-UA",
+                    r#""Not;A=Brand";v="99", "Microsoft Edge";v="148", "Chromium";v="148""#,
+                ),
+                ("Sec-CH-UA-Mobile", "?0"),
+                ("Sec-CH-UA-Platform", r#""Windows""#),
+            ],
+            Self::EdgeMac => &[
+                (
+                    "Sec-CH-UA",
+                    r#""Not;A=Brand";v="99", "Microsoft Edge";v="148", "Chromium";v="148""#,
+                ),
+                ("Sec-CH-UA-Mobile", "?0"),
+                ("Sec-CH-UA-Platform", r#""macOS""#),
+            ],
+            Self::Opera => &[
+                (
+                    "Sec-CH-UA",
+                    r#""Opera";v="131", "Not.A/Brand";v="8", "Chromium";v="147""#,
+                ),
+                ("Sec-CH-UA-Mobile", "?0"),
+                ("Sec-CH-UA-Platform", r#""Windows""#),
+            ],
+            Self::Firefox
+            | Self::FirefoxMac
+            | Self::FirefoxLinux
+            | Self::Firefox146
+            | Self::Safari
+            | Self::Safari18_5
+            | Self::SafariIos => &[],
         }
     }
 }
@@ -418,18 +595,36 @@ async fn fetch_http_first_wreq(
     force_browser: bool,
     cond: ConditionalHeaders,
 ) -> Result<HttpFirstOutcome> {
-    use wreq_util::Emulation;
+    use wreq_util::{Emulation, Platform, Profile};
 
     let initial = url.to_string();
     let initial_origin = origin_key(&initial);
     let timeout = Duration::from_millis(timeout_ms.clamp(2_000, 60_000));
     let resolve_dns = proxy_url.is_none();
     let profile = cond.http_profile.resolve();
-    let emulation = match profile {
-        HttpProfile::Chrome | HttpProfile::Auto => Emulation::Chrome139,
-        HttpProfile::Firefox => Emulation::Firefox139,
-        HttpProfile::Safari => Emulation::Safari18_5,
+    let (wreq_profile, wreq_platform) = match profile {
+        HttpProfile::Chrome | HttpProfile::Auto | HttpProfile::Random => {
+            (Profile::Chrome149, Platform::Windows)
+        }
+        HttpProfile::ChromeMac => (Profile::Chrome149, Platform::MacOS),
+        HttpProfile::ChromeLinux => (Profile::Chrome149, Platform::Linux),
+        HttpProfile::Chrome146 => (Profile::Chrome146, Platform::Windows),
+        HttpProfile::Chrome142 => (Profile::Chrome142, Platform::Windows),
+        HttpProfile::Edge => (Profile::Edge148, Platform::Windows),
+        HttpProfile::EdgeMac => (Profile::Edge148, Platform::MacOS),
+        HttpProfile::Firefox => (Profile::Firefox151, Platform::Windows),
+        HttpProfile::FirefoxMac => (Profile::Firefox151, Platform::MacOS),
+        HttpProfile::FirefoxLinux => (Profile::Firefox151, Platform::Linux),
+        HttpProfile::Firefox146 => (Profile::Firefox146, Platform::Windows),
+        HttpProfile::Safari => (Profile::Safari26_4, Platform::MacOS),
+        HttpProfile::Safari18_5 => (Profile::Safari18_5, Platform::MacOS),
+        HttpProfile::SafariIos => (Profile::SafariIos26_2, Platform::IOS),
+        HttpProfile::Opera => (Profile::Opera131, Platform::Windows),
     };
+    let emulation = Emulation::builder()
+        .profile(wreq_profile)
+        .platform(wreq_platform)
+        .build();
 
     let mut builder = wreq::Client::builder()
         .emulation(emulation)
@@ -1021,16 +1216,39 @@ mod tests {
 
     #[test]
     fn http_profile_headers_and_brotli_decoding() {
-        assert_eq!(HttpProfile::parse("chrome").unwrap(), HttpProfile::Chrome);
-        assert_eq!(HttpProfile::parse("firefox").unwrap(), HttpProfile::Firefox);
-        assert_eq!(HttpProfile::parse("safari").unwrap(), HttpProfile::Safari);
-        assert_eq!(HttpProfile::parse("auto").unwrap(), HttpProfile::Auto);
+        assert_eq!(HttpProfile::ALL_CONCRETE.len(), 15);
+        for (raw, expected) in [
+            ("auto", HttpProfile::Auto),
+            ("random", HttpProfile::Random),
+            ("chrome", HttpProfile::Chrome),
+            ("chrome_mac", HttpProfile::ChromeMac),
+            ("chrome-linux", HttpProfile::ChromeLinux),
+            ("chrome_146", HttpProfile::Chrome146),
+            ("chrome_142", HttpProfile::Chrome142),
+            ("edge", HttpProfile::Edge),
+            ("edge_mac", HttpProfile::EdgeMac),
+            ("firefox", HttpProfile::Firefox),
+            ("firefox_mac", HttpProfile::FirefoxMac),
+            ("firefox_linux", HttpProfile::FirefoxLinux),
+            ("firefox_146", HttpProfile::Firefox146),
+            ("safari", HttpProfile::Safari),
+            ("safari_18.5", HttpProfile::Safari18_5),
+            ("safari_ios", HttpProfile::SafariIos),
+            ("opera", HttpProfile::Opera),
+        ] {
+            let parsed = HttpProfile::parse(raw).unwrap();
+            assert_eq!(parsed, expected);
+            assert!(!parsed.default_user_agent().is_empty());
+        }
         assert!(HttpProfile::parse("invalid").is_err());
 
-        // Chrome sends Sec-CH-UA client hints; Firefox and Safari do not.
+        // Chromium-family profiles send Sec-CH-UA client hints; Firefox and Safari do not.
         assert!(!HttpProfile::Chrome.client_hints_headers().is_empty());
+        assert!(!HttpProfile::Edge.client_hints_headers().is_empty());
+        assert!(!HttpProfile::Opera.client_hints_headers().is_empty());
         assert!(HttpProfile::Firefox.client_hints_headers().is_empty());
         assert!(HttpProfile::Safari.client_hints_headers().is_empty());
+        assert!(HttpProfile::SafariIos.client_hints_headers().is_empty());
 
         // Valid Brotli stream for "hello brotli" (RFC 7932 uncompressed meta-block).
         let br_bytes = [

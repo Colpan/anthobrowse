@@ -69,6 +69,257 @@ impl StealthProfile {
         }
     }
 
+    /// Canonical names of the 18 built-in realistic desktop/laptop browser stealth presets
+    /// (4 Windows, 4 macOS, 10 Linux).
+    pub const PRESET_NAMES: &'static [&'static str] = &[
+        // Windows (0..4)
+        "win11_desktop_1080",
+        "win11_desktop_1440",
+        "win11_laptop_1366",
+        "win11_laptop_1536",
+        // macOS (4..8)
+        "mac_m3_air",
+        "mac_m3_pro",
+        "mac_m2_mini",
+        "mac_m4_studio",
+        // Linux (8..18)
+        "linux_intel_1080",
+        "linux_amd_1440",
+        "linux_nvidia_1080",
+        "linux_laptop_1366",
+        "linux_intel_1440",
+        "linux_nvidia_1440",
+        "linux_amd_1080",
+        "linux_laptop_1536",
+        "linux_workstation_1920x1200",
+        "linux_laptop_1600",
+    ];
+
+    /// Builds a realistic, internally coherent [`StealthProfile`] from a preset name:
+    /// - **Windows:** `win11_desktop_1080`, `win11_desktop_1440`, `win11_laptop_1366`, `win11_laptop_1536`.
+    /// - **macOS:** `mac_m3_air`, `mac_m3_pro`, `mac_m2_mini`, `mac_m4_studio`.
+    /// - **Linux:** `linux_intel_1080`, `linux_amd_1440`, `linux_nvidia_1080`, `linux_laptop_1366`,
+    ///   `linux_intel_1440`, `linux_nvidia_1440`, `linux_amd_1080`, `linux_laptop_1536`,
+    ///   `linux_workstation_1920x1200`, `linux_laptop_1600`.
+    /// - **Dynamic selectors:** `auto`/`default` (host default), `random` / `random_host` (random
+    ///   preset matching host OS so WebWorker `navigator.platform` stays 100% consistent),
+    ///   `random_all` (any of the 18 across OSes), `random_win`, `random_mac`, `random_linux`.
+    pub fn from_preset(name: &str, chrome_full_version: &str) -> Result<Self> {
+        let key = name.trim().to_ascii_lowercase().replace('-', "_");
+        let resolved: &str = match key.as_str() {
+            "" | "auto" | "default" => return Ok(Self::default_for_version(chrome_full_version)),
+            "random" | "random_host" => {
+                let pool: &[&str] = if cfg!(target_os = "macos") {
+                    &Self::PRESET_NAMES[4..8]
+                } else if cfg!(target_os = "windows") {
+                    &Self::PRESET_NAMES[0..4]
+                } else {
+                    &Self::PRESET_NAMES[8..18]
+                };
+                pool[pick_pseudo_random_index(pool.len())]
+            }
+            "random_all" => Self::PRESET_NAMES[pick_pseudo_random_index(Self::PRESET_NAMES.len())],
+            "random_win" | "random_windows" => {
+                let pool = &Self::PRESET_NAMES[0..4];
+                pool[pick_pseudo_random_index(pool.len())]
+            }
+            "random_mac" | "random_macos" => {
+                let pool = &Self::PRESET_NAMES[4..8];
+                pool[pick_pseudo_random_index(pool.len())]
+            }
+            "random_linux" => {
+                let pool = &Self::PRESET_NAMES[8..18];
+                pool[pick_pseudo_random_index(pool.len())]
+            }
+            other => other,
+        };
+
+        let (platform_os, vw, vh, hc, mem, vendor, renderer) = match resolved {
+            "win11_desktop_1080" => (
+                PlatformOs::WindowsX64,
+                1920,
+                1080,
+                8,
+                8,
+                "Google Inc. (Intel)",
+                "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x00009A49) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+            ),
+            "win11_desktop_1440" => (
+                PlatformOs::WindowsX64,
+                2560,
+                1440,
+                12,
+                16,
+                "Google Inc. (NVIDIA)",
+                "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+            ),
+            "win11_laptop_1366" => (
+                PlatformOs::WindowsX64,
+                1366,
+                768,
+                4,
+                8,
+                "Google Inc. (Intel)",
+                "ANGLE (Intel, Intel(R) UHD Graphics 620 (0x00005917) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+            ),
+            "win11_laptop_1536" => (
+                PlatformOs::WindowsX64,
+                1536,
+                864,
+                8,
+                16,
+                "Google Inc. (AMD)",
+                "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+            ),
+            "mac_m3_air" => (
+                PlatformOs::MacArm64,
+                1440,
+                900,
+                8,
+                8,
+                "Google Inc. (Apple)",
+                "ANGLE (Apple, ANGLE Metal Renderer: Apple M3, Unspecified Version)",
+            ),
+            "mac_m3_pro" => (
+                PlatformOs::MacArm64,
+                1728,
+                1117,
+                12,
+                16,
+                "Google Inc. (Apple)",
+                "ANGLE (Apple, ANGLE Metal Renderer: Apple M3 Pro, Unspecified Version)",
+            ),
+            "mac_m2_mini" => (
+                PlatformOs::MacArm64,
+                1920,
+                1080,
+                8,
+                8,
+                "Google Inc. (Apple)",
+                "ANGLE (Apple, ANGLE Metal Renderer: Apple M2, Unspecified Version)",
+            ),
+            "mac_m4_studio" => (
+                PlatformOs::MacArm64,
+                2560,
+                1440,
+                16,
+                16,
+                "Google Inc. (Apple)",
+                "ANGLE (Apple, ANGLE Metal Renderer: Apple M4 Max, Unspecified Version)",
+            ),
+            "linux_intel_1080" => (
+                PlatformOs::LinuxX64,
+                1920,
+                1080,
+                8,
+                8,
+                "Google Inc. (Intel)",
+                "ANGLE (Intel, Mesa Intel(R) UHD Graphics 630 (CFL GT2), OpenGL 4.6)",
+            ),
+            "linux_amd_1440" => (
+                PlatformOs::LinuxX64,
+                2560,
+                1440,
+                12,
+                16,
+                "Google Inc. (AMD)",
+                "ANGLE (AMD, AMD Radeon RX 6700 XT (radeonsi, navi22, LLVM 18.1.3, DRM 3.57, 6.8.0), OpenGL 4.6)",
+            ),
+            "linux_nvidia_1080" => (
+                PlatformOs::LinuxX64,
+                1920,
+                1080,
+                8,
+                8,
+                "Google Inc. (NVIDIA)",
+                "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 Ti/PCIe/SSE2, OpenGL 4.6)",
+            ),
+            "linux_laptop_1366" => (
+                PlatformOs::LinuxX64,
+                1366,
+                768,
+                4,
+                8,
+                "Google Inc. (Intel)",
+                "ANGLE (Intel, Mesa Intel(R) Iris(R) Plus Graphics (ICL GT2), OpenGL 4.6)",
+            ),
+            "linux_intel_1440" => (
+                PlatformOs::LinuxX64,
+                2560,
+                1440,
+                8,
+                16,
+                "Google Inc. (Intel)",
+                "ANGLE (Intel, Mesa Intel(R) Xe Graphics (TGL GT2), OpenGL 4.6)",
+            ),
+            "linux_nvidia_1440" => (
+                PlatformOs::LinuxX64,
+                2560,
+                1440,
+                16,
+                16,
+                "Google Inc. (NVIDIA)",
+                "ANGLE (NVIDIA, NVIDIA GeForce RTX 4070/PCIe/SSE2, OpenGL 4.6)",
+            ),
+            "linux_amd_1080" => (
+                PlatformOs::LinuxX64,
+                1920,
+                1080,
+                8,
+                8,
+                "Google Inc. (AMD)",
+                "ANGLE (AMD, AMD Radeon Vega 8 Graphics (radeonsi, raven, LLVM 18.1.3, DRM 3.57, 6.8.0), OpenGL 4.6)",
+            ),
+            "linux_laptop_1536" => (
+                PlatformOs::LinuxX64,
+                1536,
+                864,
+                8,
+                16,
+                "Google Inc. (Intel)",
+                "ANGLE (Intel, Mesa Intel(R) Graphics (ADL GT2), OpenGL 4.6)",
+            ),
+            "linux_workstation_1920x1200" => (
+                PlatformOs::LinuxX64,
+                1920,
+                1200,
+                12,
+                16,
+                "Google Inc. (AMD)",
+                "ANGLE (AMD, AMD Radeon RX 7800 XT (radeonsi, navi32, LLVM 18.1.3, DRM 3.57, 6.8.0), OpenGL 4.6)",
+            ),
+            "linux_laptop_1600" => (
+                PlatformOs::LinuxX64,
+                1600,
+                900,
+                4,
+                8,
+                "Google Inc. (Intel)",
+                "ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL 4.6)",
+            ),
+            other => {
+                anyhow::bail!(
+                    "Unknown browser profile '{other}' (expected one of: {}, random, random_host, random_all, random_win, random_mac, random_linux)",
+                    Self::PRESET_NAMES.join(", ")
+                );
+            }
+        };
+
+        Ok(Self {
+            chrome_full_version: chrome_full_version.to_string(),
+            platform_os,
+            viewport_width: vw,
+            viewport_height: vh,
+            locale: "en-US".to_string(),
+            accept_language: "en-US".to_string(),
+            timezone_id: String::new(),
+            hardware_concurrency: hc,
+            device_memory_gb: mem,
+            webgl_vendor: vendor.to_string(),
+            webgl_renderer: renderer.to_string(),
+        })
+    }
+
     pub fn major_version(&self) -> &str {
         self.chrome_full_version.split('.').next().unwrap_or("158")
     }
@@ -87,6 +338,27 @@ impl StealthProfile {
             ),
         }
     }
+}
+
+pub(crate) fn pick_pseudo_random_index(len: usize) -> usize {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    if len <= 1 {
+        return 0;
+    }
+    static COUNTER: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let n = COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+    let mut x = n ^ nanos.rotate_left(17);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    (x as usize) % len
 }
 
 /// Aligns viewport and screen dimensions via `Emulation.setDeviceMetricsOverride` (`width x height`).
@@ -619,5 +891,31 @@ mod tests {
         assert!(is_valid_iana_timezone("UTC"));
         assert!(!is_valid_iana_timezone(""));
         assert!(!is_valid_iana_timezone("America/New York; drop"));
+    }
+
+    #[test]
+    fn resolves_all_stealth_presets_and_random_selectors() {
+        assert_eq!(StealthProfile::PRESET_NAMES.len(), 18);
+        for name in StealthProfile::PRESET_NAMES {
+            let p = StealthProfile::from_preset(name, "159.0.8154.6").unwrap();
+            assert!(p.viewport_width >= 1366);
+            assert!(p.viewport_height >= 768);
+            assert!(!p.webgl_renderer.is_empty());
+            assert!(!p.user_agent().contains("HeadlessChrome"));
+        }
+        for sel in [
+            "auto",
+            "default",
+            "random",
+            "random_host",
+            "random_all",
+            "random_win",
+            "random_mac",
+            "random_linux",
+        ] {
+            let p = StealthProfile::from_preset(sel, "159.0.8154.6").unwrap();
+            assert!(p.viewport_width >= 1366);
+        }
+        assert!(StealthProfile::from_preset("nonexistent_profile", "159.0.8154.6").is_err());
     }
 }

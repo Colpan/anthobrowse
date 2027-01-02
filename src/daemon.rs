@@ -301,6 +301,9 @@ pub struct DaemonCrawlRequest {
     pub strict_steps: bool,
     #[serde(default)]
     pub viewport_width: Option<u32>,
+    /// Optional named browser stealth preset (e.g. `"win11_desktop_1080"`, `"mac_m3_pro"`, `"random"`).
+    #[serde(default)]
+    pub profile: Option<String>,
     #[serde(default)]
     pub screenshot: Option<DaemonScreenshotSpec>,
     /// When `true`, exports Chrome cookies (including `HttpOnly`), matching `User-Agent`, and
@@ -367,6 +370,7 @@ impl Default for DaemonCrawlRequest {
             steps: Vec::new(),
             strict_steps: false,
             viewport_width: None,
+            profile: None,
             timezone: None,
             screenshot: None,
             export_session: false,
@@ -645,6 +649,7 @@ async fn execute_crawl_attempt(
         block_private_network: req.block_private_network,
         viewport_width: req.viewport_width,
         timezone: req.timezone.clone(),
+        profile: req.profile.clone(),
         extra_blocked_urls: req.extra_blocked_urls,
         capture_url_patterns: req.capture_url_patterns,
         context_key: req.context_key.clone(),

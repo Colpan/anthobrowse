@@ -141,6 +141,9 @@ pub struct SessionOptions {
     /// `"auto"` (opt-in cached GeoIP lookup through the session's proxy). `None` inherits the
     /// host OS / `TZ` timezone with zero network calls.
     pub timezone: Option<String>,
+    /// Optional named browser stealth preset (e.g. `"win11_desktop_1080"`, `"mac_m3_pro"`,
+    /// `"linux_amd_1440"`, `"random"`, `"random_host"`). Ignored when `stealth` is explicitly set.
+    pub profile: Option<String>,
 }
 
 /// Serializable browser/HTTP cookie for two-way Browser ↔ HTTP session handoff.
@@ -261,6 +264,7 @@ impl Default for SessionOptions {
             extra_headers: std::collections::BTreeMap::new(),
             initial_cookies: Vec::new(),
             timezone: None,
+            profile: None,
         }
     }
 }
@@ -985,9 +989,11 @@ impl CrawlSession {
         slot_available: Option<Arc<Notify>>,
         asset_cache: Option<Arc<SharedAssetCache>>,
     ) -> Result<Self> {
-        let mut profile = opts
-            .stealth
-            .unwrap_or_else(|| StealthProfile::default_for_version(&worker.chrome_version));
+        let mut profile = match (opts.stealth, opts.profile.as_deref()) {
+            (Some(s), _) => s,
+            (None, Some(name)) => StealthProfile::from_preset(name, &worker.chrome_version)?,
+            (None, None) => StealthProfile::default_for_version(&worker.chrome_version),
+        };
         if let Some(vw) = opts.viewport_width.filter(|&w| w > 0) {
             profile.viewport_width = vw;
         }
